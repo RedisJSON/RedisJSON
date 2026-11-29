@@ -20,7 +20,7 @@ import yaml
 
 
 def escape_dataset_unicode(text):
-    # redisbench-admin 0.12.39 decodes redis-benchmark's echoed command as ASCII.
+    # redisbench-admin decodes redis-benchmark's echoed command as ASCII.
     # Escape only non-ASCII JSON characters; retain formatting, numbers and values.
     return re.sub(r"[^\x00-\x7f]", lambda match: json.dumps(match[0])[1:-1], text)
 
