@@ -1,1 +1,1 @@
-redisbench-admin==0.12.39
+redisbench-admin==0.12.40
