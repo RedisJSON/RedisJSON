@@ -2006,9 +2006,28 @@ impl<'i, UPTG: UserPathTrackerGenerator> PathCalculator<'i, UPTG> {
         path_tracker: Option<PathTracker<'l, 'k>>,
         calc_data: &mut PathCalculatorData<'_, 'j, S, UPTG::PT>,
     ) -> ControlFlow<()> {
+        // These selectors match nothing on a scalar, so scalar descendants can be skipped.
+        let needs_container = matches!(
+            pairs.peek().map(|p| p.as_rule()),
+            Some(
+                Rule::literal
+                    | Rule::all
+                    | Rule::string_list
+                    | Rule::numbers_list
+                    | Rule::numbers_range
+                    | Rule::filter
+            )
+        );
         match json.get_type() {
             SelectValueType::Object => {
                 for (key, val) in value_ref_items!(json) {
+                    let is_container = matches!(
+                        val.get_type(),
+                        SelectValueType::Object | SelectValueType::Array
+                    );
+                    if !is_container && needs_container {
+                        continue;
+                    }
                     let path_tracker = path_tracker.as_ref().map(|pt| create_str_tracker(key, pt));
                     self.calc_internal(
                         pairs.clone(),
@@ -2016,14 +2035,25 @@ impl<'i, UPTG: UserPathTrackerGenerator> PathCalculator<'i, UPTG> {
                         path_tracker.clone(),
                         calc_data,
                     )?;
-                    self.calc_full_scan(pairs.clone(), val, path_tracker, calc_data)?;
+                    if is_container {
+                        self.calc_full_scan(pairs.clone(), val, path_tracker, calc_data)?;
+                    }
                 }
             }
             SelectValueType::Array => {
                 for (i, v) in value_ref_values!(json).enumerate() {
+                    let is_container = matches!(
+                        v.get_type(),
+                        SelectValueType::Object | SelectValueType::Array
+                    );
+                    if !is_container && needs_container {
+                        continue;
+                    }
                     let path_tracker = path_tracker.as_ref().map(|pt| create_index_tracker(i, pt));
                     self.calc_internal(pairs.clone(), v.clone(), path_tracker.clone(), calc_data)?;
-                    self.calc_full_scan(pairs.clone(), v, path_tracker, calc_data)?;
+                    if is_container {
+                        self.calc_full_scan(pairs.clone(), v, path_tracker, calc_data)?;
+                    }
                 }
             }
             _ => {}
