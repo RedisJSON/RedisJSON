@@ -5,7 +5,7 @@ use std::ops::ControlFlow;
 
 use json_path::{
     calc_once, calc_once_paths, calc_once_projection, compile,
-    json_path::{PTrackerElement, Query},
+    json_path::{PTracker, PTrackerElement, Query},
     select_value::{is_equal, SelectValue, SelectValueType, ValueRef},
     visit_once_with_paths,
 };
@@ -474,35 +474,37 @@ impl<'a, V: SelectValue + 'a> KeyValue<'a, V> {
             let tracker = matched
                 .path_tracker
                 .expect("stored match has a path tracker");
-            let capacity = 1 + tracker
-                .elements
-                .iter()
-                .map(|element| match element {
-                    PTrackerElement::Key(key) => key.len() + 4,
-                    PTrackerElement::Index(_) => 22,
-                })
-                .sum::<usize>();
-            let mut path_bytes = Vec::with_capacity(capacity);
-            path_bytes.push(b'$');
-            for element in tracker.elements {
-                path_bytes.push(b'[');
-                match element {
-                    PTrackerElement::Key(key) => {
-                        serde_json::to_writer(&mut path_bytes, &key)
-                            .expect("serializing a string to a Vec cannot fail");
-                    }
-                    PTrackerElement::Index(index) => {
-                        write!(path_bytes, "{index}").expect("writing to a Vec cannot fail");
-                    }
-                }
-                path_bytes.push(b']');
-            }
-            paths.push(Value::String(
-                String::from_utf8(path_bytes).expect("JSON path is UTF-8"),
-            ));
+            paths.push(Value::String(Self::format_path(tracker)));
             ControlFlow::<()>::Continue(())
         });
         Ok(paths)
+    }
+
+    fn format_path(tracker: PTracker) -> String {
+        let capacity = 1 + tracker
+            .elements
+            .iter()
+            .map(|element| match element {
+                PTrackerElement::Key(key) => key.len() + 4,
+                PTrackerElement::Index(_) => 22,
+            })
+            .sum::<usize>();
+        let mut path_bytes = Vec::with_capacity(capacity);
+        path_bytes.push(b'$');
+        for element in tracker.elements {
+            path_bytes.push(b'[');
+            match element {
+                PTrackerElement::Key(key) => {
+                    serde_json::to_writer(&mut path_bytes, &key)
+                        .expect("serializing a string to a Vec cannot fail");
+                }
+                PTrackerElement::Index(index) => {
+                    write!(path_bytes, "{index}").expect("writing to a Vec cannot fail");
+                }
+            }
+            path_bytes.push(b']');
+        }
+        String::from_utf8(path_bytes).expect("JSON path is UTF-8")
     }
 
     pub fn get_type(&self, path: &str) -> RedisResult<String> {
