@@ -219,8 +219,22 @@ fn object_suffix(query: &mut Query) -> Vec<String> {
     keys
 }
 
-/// SET cannot add object fields below an existing scalar or array.
+/// SET rejects out-of-range array indexes and non-object field parents.
 pub(crate) fn validate_set_parent<V: SelectValue>(mut query: Query, root: &V) -> RedisResult<()> {
+    // Check intermediate indexes too, regardless of the final selector.
+    let mut prefix = query.clone();
+    let mut parent = prefix.clone();
+    while let Some((_, token)) = parent.pop_last() {
+        if token == JsonPathToken::Number
+            && calc_once_with_paths(parent.clone(), root)
+                .iter()
+                .any(|matched| matched.res.as_ref().get_type() == SelectValueType::Array)
+            && calc_once_paths(prefix, root).is_empty()
+        {
+            return Err(RedisError::Str("ERR array index out of range"));
+        }
+        prefix = parent.clone();
+    }
     let keys = object_suffix(&mut query);
     for matched in calc_once_with_paths(query, root) {
         let mut node = matched.res.as_ref();

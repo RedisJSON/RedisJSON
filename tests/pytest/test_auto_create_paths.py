@@ -419,6 +419,27 @@ def test_all_cases_with_auto_create_enabled():
         _check(env, c, c.on, c.doc_on, c.doc2_on, 'ON')
 
 
+def test_set_out_of_range_intermediate_index():
+    env = _env(False)
+    doc = '[{"a":[1,2]},{"a":2}]'
+    for enabled in ('no', 'yes'):
+        env.expect('CONFIG', 'SET', 'json-auto-create-deep-paths', enabled).ok()
+        for path in ('$[5].a', '$[5].a[0]', '$[5].a[3]',
+                     '$[0].a[5].b'):
+            for option in ((), ('NX',)):
+                env.expect('JSON.SET', KEY, '$', doc).ok()
+                env.expect('JSON.SET', KEY, path, '3', *option).raiseError().contains(
+                    'array index out of range')
+                env.expect('JSON.GET', KEY).equal(doc)
+            env.expect('JSON.SET', KEY, path, '3', 'XX').equal(None)
+            env.expect('JSON.GET', KEY).equal(doc)
+        # Valid negative indexes and missing object fields retain their behavior.
+        env.expect('JSON.SET', KEY, '$[-1].a', '3').ok()
+        env.expect('JSON.GET', KEY).equal('[{"a":[1,2]},{"a":3}]')
+        env.expect('JSON.SET', KEY, '$[0].missing.field', '3').equal(
+            'OK' if enabled == 'yes' else None)
+
+
 def test_config_set_toggles_at_runtime():
     env = _env(False)
     env.expect('CONFIG', 'SET', 'json-auto-create-deep-paths', 'yes').ok()
