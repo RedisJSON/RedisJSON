@@ -171,9 +171,13 @@ impl<'a, V: SelectValue + 'a> KeyValue<'a, V> {
         }
     }
 
-    fn read_results<const PATHS: bool>(&self, query: Query, legacy: bool) -> Option<Values<'_, V>> {
-        if PATHS {
-            Some(Values::Computed(self.path_results(query)))
+    fn read_results<const PATHS: bool>(
+        &self,
+        query: Query,
+        legacy: bool,
+    ) -> RedisResult<Option<Values<'_, V>>> {
+        Ok(if PATHS {
+            Some(Values::Computed(self.path_results(query)?))
         } else if query.is_projection() {
             Some(Values::Computed(calc_once_projection(
                 query,
@@ -186,7 +190,7 @@ impl<'a, V: SelectValue + 'a> KeyValue<'a, V> {
             } else {
                 Some(Values::Multi(results))
             }
-        }
+        })
     }
 
     fn results_to_resp3(results: Values<'_, V>, format: &ReplyFormatOptions) -> RedisValue {
@@ -209,21 +213,21 @@ impl<'a, V: SelectValue + 'a> KeyValue<'a, V> {
         // memory efficient and we're using it anyway. See https://github.com/serde-rs/json/issues/635.
         let mut missing_path = None;
         let path_len = paths.len();
-        let temp_doc =
-            paths
-                .into_iter()
-                .fold(HashMap::with_capacity(path_len), |mut acc, path: Path| {
-                    // If we can't compile the path, we can't continue
-                    if let Ok(query) = compile(path.get_path()) {
-                        let value = self.read_results::<PATHS>(query, is_legacy);
+        let temp_doc = paths.into_iter().try_fold(
+            HashMap::with_capacity(path_len),
+            |mut acc, path: Path| {
+                // If we can't compile the path, we can't continue
+                if let Ok(query) = compile(path.get_path()) {
+                    let value = self.read_results::<PATHS>(query, is_legacy)?;
 
-                        if value.is_none() && missing_path.is_none() {
-                            missing_path = Some(path.get_original().to_string());
-                        }
-                        acc.insert(path.get_original(), value);
+                    if value.is_none() && missing_path.is_none() {
+                        missing_path = Some(path.get_original().to_string());
                     }
-                    acc
-                });
+                    acc.insert(path.get_original(), value);
+                }
+                Ok::<_, redis_module::RedisError>(acc)
+            },
+        )?;
         if missing_path.is_some() {
             return Err(err_invalid_path());
         }
@@ -268,7 +272,7 @@ impl<'a, V: SelectValue + 'a> KeyValue<'a, V> {
         // it as an empty array, so RESP3 errors consistently with the RESP2 path.
         let q = compile(path.get_path())?;
         let results = self
-            .read_results::<PATHS>(q, false)
+            .read_results::<PATHS>(q, false)?
             .ok_or_else(err_invalid_path)?;
         Ok(Self::results_to_resp3(results, format))
     }
@@ -280,7 +284,7 @@ impl<'a, V: SelectValue + 'a> KeyValue<'a, V> {
         is_legacy: bool,
     ) -> RedisResult {
         let results = self
-            .read_results::<PATHS>(compile(path)?, is_legacy)
+            .read_results::<PATHS>(compile(path)?, is_legacy)?
             .ok_or_else(err_invalid_path)?;
         Ok(Self::serialize_object(&results, format)?.into())
     }
@@ -459,16 +463,13 @@ impl<'a, V: SelectValue + 'a> KeyValue<'a, V> {
         }
     }
 
-    fn path_results(&self, query: Query) -> Vec<Value> {
+    fn path_results(&self, query: Query) -> RedisResult<Vec<Value>> {
         if query.is_projection() {
-            return calc_once_projection(query, self.val.as_ref())
-                .into_iter()
-                .map(|_| Value::Null)
-                .collect();
+            return Err(err_projection_readonly());
         }
         let mut paths = Vec::new();
         let _ = visit_once_with_paths(query, self.val.as_ref(), |matched| {
-            // SAFETY: projections are handled above; visit_once_with_paths enables
+            // SAFETY: projections are rejected above; visit_once_with_paths enables
             // path tracking for every stored match, including the root.
             let tracker = matched
                 .path_tracker
@@ -501,7 +502,7 @@ impl<'a, V: SelectValue + 'a> KeyValue<'a, V> {
             ));
             ControlFlow::<()>::Continue(())
         });
-        paths
+        Ok(paths)
     }
 
     pub fn get_type(&self, path: &str) -> RedisResult<String> {

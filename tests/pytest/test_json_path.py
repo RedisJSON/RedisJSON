@@ -29,7 +29,15 @@ def check_paths(protocol):
     env.expect('JSON.PATH', 'string{test}', '$').raiseError().contains('wrong Redis type')
     env.expect('JSON.PATH').raiseError().contains('wrong number')
     env.expect('JSON.PATH', key, '$[').raiseError()
-    env.assertEqual(paths('$.items[0].price + 1'), [None])
+    for projection in ['$.items[0].price + 1', '$.absent + 1']:
+        formats = [()] if protocol == 2 else [(), ('FORMAT', 'EXPAND'), ('FORMAT', 'EXPAND1')]
+        for options in formats:
+            for queries in [(projection,), ('$.items[*].price', projection), (projection, '$')]:
+                env.expect('JSON.PATH', key, *options, *queries).raiseError().contains('projection')
+                # Like GET, a missing key returns null before projection validation.
+                env.expect('JSON.PATH', 'missing{test}', *options, *queries).equal(None)
+    # Value-returning reads still support computed results.
+    env.expect('JSON.GET', key, '$.items[0].price + 1').equal('[11]')
     env.assertEqual(paths('$.items[0].price', '$.absent'), {'$.items[0].price': [expected[0]], '$.absent': []})
     env.assertEqual(paths('$.items[*].price', '$.items[*].price'), {'$.items[*].price': expected})
     env.assertEqual(paths('INDENT', '  ', 'NEWLINE', '\n', 'SPACE', ' ', '$.items[*].price'), expected)
@@ -46,7 +54,6 @@ def check_paths(protocol):
         env.expect('JSON.PATH', key, 'FORMAT', 'EXPAND').equal([['$']])
         env.expect('JSON.PATH', key, 'FORMAT', 'EXPAND', '$.items[*].price', '$.absent').equal([expected, []])
         env.expect('JSON.PATH', key, 'FORMAT', 'EXPAND1', '$.items[*].price').equal([[json.dumps(p) for p in expected]])
-        env.expect('JSON.PATH', key, 'FORMAT', 'EXPAND', '$.items[0].price + 1').equal([[None]])
     else:
         env.expect('JSON.PATH', key, 'FORMAT', 'EXPAND', '$').raiseError()
     pipe = env.getConnection().pipeline(transaction=True)
