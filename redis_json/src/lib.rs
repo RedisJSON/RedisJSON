@@ -44,8 +44,9 @@ use crate::commands::{
     json_del_command_impl, json_exist_command_impl, json_get_command_impl, json_merge_command_impl,
     json_mget_command_impl, json_mset_command_impl, json_num_incrby_command_impl,
     json_num_multby_command_impl, json_num_powby_command_impl, json_obj_keys_command_impl,
-    json_obj_len_command_impl, json_resp_command_impl, json_set_command_impl,
-    json_str_append_command_impl, json_str_len_command_impl, json_type_command_impl,
+    json_obj_len_command_impl, json_pexpireat_command_impl, json_resp_command_impl,
+    json_set_command_impl, json_str_append_command_impl, json_str_len_command_impl,
+    json_type_command_impl,
 };
 use crate::redisjson::Format;
 
@@ -60,6 +61,7 @@ pub mod ivalue_manager;
 mod key_value;
 pub mod manager;
 pub mod number;
+pub mod path_expiration;
 pub mod rdb_persistence;
 #[doc(hidden)]
 pub use rdb_persistence::{
@@ -242,6 +244,12 @@ macro_rules! redis_json_module_create {
             }
         );
 
+        json_pexpireat_command!(
+            pub fn json_pexpireat(ctx: &Context, args: Vec<RedisString>) -> RedisResult {
+                json_command!(json_pexpireat_command_impl)(ctx, args)
+            }
+        );
+
         json_type_command!(
             pub fn json_type(ctx: &Context, args: Vec<RedisString>) -> RedisResult {
                 json_command!(json_type_command_impl)(ctx, args)
@@ -404,7 +412,7 @@ macro_rules! redis_json_module_create {
                 return Status::Err;
             }
             ctx.log_notice("Initialized shared string cache, thread safe: true.");
-            if $crate::init_rdb_persistence(ctx) != Status::Ok {
+            if $crate::path_expiration::init(ctx) != Status::Ok || $crate::init_rdb_persistence(ctx) != Status::Ok {
                 return Status::Err;
             }
             // Mirror Redis core's `hide-user-data-from-log` so our trace logs
