@@ -834,7 +834,7 @@ def testClearScalar(env):
     r.assertEqual(r.execute_command('JSON.GET', 'test', '$.int'), '[0]')
 
     r.assertEqual(r.execute_command('JSON.CLEAR', 'test', '$.num'), 1)
-    r.assertEqual(r.execute_command('JSON.GET', 'test', '$.num'), '[0]')
+    r.assertEqual(r.execute_command('JSON.GET', 'test', '$.num'), '[0.0]')
 
     r.assertEqual(r.execute_command('JSON.CLEAR', 'test', '$..a'), 1)
     r.assertEqual(r.execute_command('JSON.GET', 'test', '$..a'), '[0]')
@@ -849,6 +849,17 @@ def testClearScalar(env):
 
     # Do not clear null scalar
     r.assertEqual(r.execute_command('JSON.CLEAR', 'test', '$.NoneType'), 0)
+
+
+def testClearPreservesNumericType(env):
+    for delta, expected in [('6', '0'), ('-6', '0'), ('6.2', '0.0')]:
+        for initial, path in [('4', '.'), ('{"field":4}', '.field')]:
+            env.expect('JSON.SET', 'test', '.', initial).ok()
+            env.cmd('JSON.NUMINCRBY', 'test', path, delta)
+            env.expect('JSON.CLEAR', 'test', path).equal(1)
+            env.expect('JSON.GET', 'test', path).equal(expected)
+            env.expect('JSON.CLEAR', 'test', path).equal(0)
+            env.expect('JSON.GET', 'test', path).equal(expected)
 
 
 def testArrayCRUD(env):

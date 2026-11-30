@@ -664,6 +664,10 @@ impl<'a> WriteHolder<IValue, IValue> for IValueKeyHolderWrite<'a> {
                     arr.clear();
                     Ok(1)
                 }
+                DestructuredMut::Number(n) if n.has_decimal_point() => {
+                    *n = INumber::try_from(0.0).unwrap();
+                    Ok(1)
+                }
                 DestructuredMut::Number(n) => {
                     *n = INumber::from(0);
                     Ok(1)
