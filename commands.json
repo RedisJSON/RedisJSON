@@ -49,6 +49,36 @@
     "since": "99.99.99",
     "group": "json"
   },
+  "JSON.PEXPIREAT": {
+    "summary": "Set expiry for JSON path using an absolute Unix timestamp (milliseconds)",
+    "complexity": "O(L + N*M) for total path length L, N paths and M stored expirations, excluding member-name comparison costs",
+    "arguments": [
+      { "name": "key", "type": "key" },
+      { "name": "unix-time-milliseconds", "type": "unix-time" },
+      {
+        "name": "condition",
+        "type": "oneof",
+        "optional": true,
+        "arguments": [
+          { "name": "nx", "type": "pure-token", "token": "NX" },
+          { "name": "xx", "type": "pure-token", "token": "XX" },
+          { "name": "gt", "type": "pure-token", "token": "GT" },
+          { "name": "lt", "type": "pure-token", "token": "LT" }
+        ]
+      },
+      {
+        "name": "paths",
+        "type": "block",
+        "token": "PATHS",
+        "arguments": [
+          { "name": "numpaths", "type": "integer" },
+          { "name": "path", "type": "string", "multiple": true }
+        ]
+      }
+    ],
+    "since": "99.99.99",
+    "group": "json"
+  },
   "JSON.GET": {
     "summary": "Gets the value at one or more paths in JSON serialized form",
     "complexity": "O(N) when path is evaluated to a single value where N is the size of the value, O(N) when path is evaluated to multiple values, where N is the size of the key",
