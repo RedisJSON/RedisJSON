@@ -266,6 +266,128 @@ pub fn json_exist_command_impl<M: Manager>(
     Ok(RedisValue::Integer(i64::from(exists)))
 }
 
+#[macro_export]
+#[rustfmt::skip]
+macro_rules! json_pexpireat_command {
+    ($item:item) => {
+        #[::redis_module_macros::command({
+            name: "json.pexpireat",
+            flags: [Write, DenyOOM],
+            acl_categories: [Write, Single("json")],
+            arity: -6,
+            since: "99.99.99",
+            summary: "Set expiry for JSON path using an absolute Unix timestamp (milliseconds)",
+            key_spec: [{
+                flags: [ReadWrite, Update],
+                begin_search: Index({ index: 1 }),
+                find_keys: Range({ last_key: 0, steps: 1, limit: 0 }),
+            }],
+            args: [
+                { name: "key", arg_type: Key, key_spec_index: 0 },
+                { name: "unix-time-milliseconds", arg_type: UnixTime },
+                {
+                    name: "condition", arg_type: OneOf, flags: [Optional],
+                    subargs: [
+                        { name: "nx", arg_type: PureToken, token: "NX" },
+                        { name: "xx", arg_type: PureToken, token: "XX" },
+                        { name: "gt", arg_type: PureToken, token: "GT" },
+                        { name: "lt", arg_type: PureToken, token: "LT" },
+                    ]
+                },
+                {
+                    name: "paths", arg_type: Block, token: "PATHS",
+                    subargs: [
+                        { name: "numpaths", arg_type: Integer },
+                        { name: "path", arg_type: String, flags: [Multiple] },
+                    ]
+                },
+            ]
+        })]
+        $item
+    };
+}
+
+pub fn json_pexpireat_command_impl<M: Manager>(
+    manager: M,
+    ctx: &Context,
+    args: Vec<RedisString>,
+) -> RedisResult {
+    use crate::path_expiration::{self, Condition};
+
+    fn parse_paths(
+        args: &mut impl ExactSizeIterator<Item = RedisString>,
+        doc: Option<&impl SelectValue>,
+        paths: &mut Vec<Option<Vec<String>>>,
+    ) -> RedisResult<()> {
+        if !paths.is_empty() {
+            return Err(RedisError::Str(
+                "ERR PATHS keyword specified multiple times",
+            ));
+        }
+        let count = args.next_i64()?;
+        if !(1..=i64::from(i32::MAX)).contains(&count) {
+            return Err(RedisError::Str("ERR invalid number of paths"));
+        }
+        if count as usize > args.len() {
+            return Err(RedisError::WrongArity);
+        }
+        for _ in 0..count {
+            let path = Path::new(args.next_str()?);
+            let query = compile(path.get_path())?;
+            // Array indexes and slices shift after deletion/expiration and therefore are not idempotent:
+            // repeating the same deletion can remove other elements. We reject such paths to avoid confusion.
+            // Idempotent wildcards and content filters may be supported later (note: not all filters stay idempotent).
+            // Like an invalid HPEXPIREAT argument, an unsupported selector rejects the whole command
+            // before any expiry is recorded; only a valid path with no match gets -2.
+            let members = root_key_chain(query.clone())?.ok_or(RedisError::Str(
+                "ERR path expiration requires a non-empty chain of object member names",
+            ))?;
+            paths.push(
+                doc.is_some_and(|doc| json_path::exists(query, doc))
+                    .then_some(members),
+            );
+        }
+        Ok(())
+    }
+
+    if args.len() < 6 {
+        return Err(RedisError::WrongArity);
+    }
+    let mut args = args.into_iter().skip(1);
+    let key = args.next_arg()?;
+    let timestamp = args.next_i64()?;
+    if !(0..=path_expiration::MAX_TIMESTAMP as i64).contains(&timestamp) {
+        return Err(RedisError::Str("ERR invalid expire time"));
+    }
+
+    let holder = manager.open_key_read(ctx, &key)?;
+    let doc = holder.get_value()?;
+    let mut paths = Vec::new();
+    let mut condition = None;
+    while let Some(arg) = args.next() {
+        let token = arg.try_as_str()?;
+        if token.eq_ignore_ascii_case("PATHS") {
+            parse_paths(&mut args, doc, &mut paths)?;
+        } else if let Some(flag) = Condition::parse(token) {
+            if condition.is_some_and(|prev| prev != flag) {
+                return Err(RedisError::Str("ERR multiple condition flags specified"));
+            }
+            condition = Some(flag);
+        } else {
+            return Err(RedisError::Str("ERR syntax error"));
+        }
+    }
+    if paths.is_empty() {
+        return Err(RedisError::Str("ERR missing PATHS argument"));
+    }
+    drop(holder);
+    let replies = path_expiration::apply(ctx, &key, paths, timestamp as u64, condition)?;
+    if replies.contains(&1) {
+        manager.apply_changes(ctx);
+    }
+    Ok(replies.into())
+}
+
 pub fn json_get_command_impl<M: Manager>(
     manager: M,
     ctx: &Context,

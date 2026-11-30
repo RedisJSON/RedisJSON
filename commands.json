@@ -51,7 +51,6 @@
   },
   "JSON.PEXPIREAT": {
     "summary": "Set expiry for JSON path using an absolute Unix timestamp (milliseconds)",
-    "complexity": "O(L + N*M) for total path length L, N paths and M stored expirations, excluding member-name comparison costs",
     "arguments": [
       { "name": "key", "type": "key" },
       { "name": "unix-time-milliseconds", "type": "unix-time" },
