@@ -1254,3 +1254,37 @@ def test_arrappend_depth_errors_are_atomic_auto_create_on():
 
 def test_arrappend_depth_errors_are_atomic_auto_create_off():
     _check_arrappend_depth_atomicity(_env(False), False)
+
+
+def test_arrappend_failures_preserve_replica_and_aof():
+    env = _env(True)
+    env.skipOnCluster()
+    if not env.useSlaves and not env.useAof:
+        env.skip()
+        return
+    deep = '[' * 125 + '0' + ']' * 125
+    expected = {}
+    for i, (doc, path) in enumerate([
+        ('{"a":[],"b":{"c":[]}}', '$..*'),
+        ('{"a":[],"b":{"c":[]}}', '..*'),
+        ('{"a":{},"b":{"c":{"y":[]}}}', '$..y'),
+    ]):
+        key = f'arrappend-failure:{i}{{s}}'
+        env.expect('JSON.SET', key, '$', doc).ok()
+        env.expect('JSON.ARRAPPEND', key, path, deep).raiseError().contains('recursion limit exceeded')
+        env.expect('JSON.GET', key).equal(doc)
+        expected[key] = doc
+    # A successful write after failures must still be propagated and replayed.
+    key = 'arrappend-success{s}'
+    env.expect('JSON.SET', key, '$', '{"a":{"y":[1]},"b":{}}').ok()
+    env.expect('JSON.ARRAPPEND', key, '$.*.y', '{"n":[2]}').equal([2, 1])
+    expected[key] = '{"a":{"y":[1,{"n":[2]}]},"b":{"y":[{"n":[2]}]}}'
+    if env.useSlaves:
+        env.expect('WAIT', 1, 10000).equal(1)
+        replica = env.getSlaveConnection()
+        for key, doc in expected.items():
+            env.assertEqual(replica.execute_command('JSON.GET', key), doc)
+    if env.useAof:
+        env.cmd('DEBUG', 'LOADAOF')
+        for key, doc in expected.items():
+            env.expect('JSON.GET', key).equal(doc)
