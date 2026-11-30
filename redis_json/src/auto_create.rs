@@ -709,14 +709,9 @@ fn node_at<'a, V: SelectValue>(node: &'a V, path: &[String]) -> Option<&'a V> {
 /// What a created leaf starts out as, for the commands that need something of
 /// their own type to act on.
 #[derive(Debug, Clone, Copy)]
-pub(crate) enum Seed<'a, O> {
-    /// `JSON.ARRAPPEND`
-    EmptyArray { items: &'a [O] },
-    /// ARRINSERT at index zero, which is valid for both existing and new arrays.
-    /// Unlike EmptyArray, this validates every target's insertion depth even when
-    /// no paths need creating, so a later depth error cannot leave earlier arrays
-    /// modified. Reuses the operand depth already computed by the command.
-    InsertArray { operand_depth: usize },
+pub(crate) enum Seed<'a> {
+    /// Validate all array targets before mutation, reusing the command's operand depth.
+    Array { operand_depth: usize },
     /// `JSON.NUMINCRBY` -- `0 + n == n`. `MULTBY`/`POWBY` get no seed at all:
     /// `0 * n` and `0 ^ n` would fabricate a wrong answer.
     Zero { increment: &'a str },
@@ -724,12 +719,10 @@ pub(crate) enum Seed<'a, O> {
     EmptyString { suffix: &'a str },
 }
 
-impl<O> Seed<'_, O> {
+impl Seed<'_> {
     fn accepts(&self, value_type: SelectValueType) -> bool {
         match self {
-            Self::EmptyArray { .. } | Self::InsertArray { .. } => {
-                value_type == SelectValueType::Array
-            }
+            Self::Array { .. } => value_type == SelectValueType::Array,
             Self::Zero { .. } => {
                 matches!(value_type, SelectValueType::Long | SelectValueType::Double)
             }
@@ -739,7 +732,7 @@ impl<O> Seed<'_, O> {
 
     const fn as_json(&self) -> &'static str {
         match self {
-            Self::EmptyArray { .. } | Self::InsertArray { .. } => "[]",
+            Self::Array { .. } => "[]",
             Self::Zero { .. } => "0",
             Self::EmptyString { .. } => "\"\"",
         }
@@ -750,7 +743,7 @@ impl<O> Seed<'_, O> {
     /// has already parsed it.
     fn operand(&self) -> Option<&str> {
         match self {
-            Self::EmptyArray { .. } | Self::InsertArray { .. } => None,
+            Self::Array { .. } => None,
             Self::Zero { increment } => Some(increment),
             Self::EmptyString { suffix } => Some(suffix),
         }
@@ -773,19 +766,21 @@ impl<O> Seed<'_, O> {
         }
     }
 
-    fn check_array_depth<V: SelectValue>(&self, paths: &[Option<Vec<String>>]) -> RedisResult<()>
-    where
-        O: Borrow<V>,
-    {
-        if let Self::EmptyArray { items } = self {
-            if let Some(depth) = paths.iter().flatten().map(Vec::len).max() {
-                for value in *items {
-                    check_depth::<V>(value.borrow(), depth + 1)?;
-                }
+    fn check_array_depth(&self, paths: &[Option<Vec<String>>]) -> RedisResult<()> {
+        if let Self::Array { operand_depth } = self {
+            for path in paths.iter().flatten() {
+                validate_array_depth(path.len(), *operand_depth)?;
             }
         }
         Ok(())
     }
+}
+
+pub(crate) fn validate_array_depth(target_depth: usize, operand_depth: usize) -> RedisResult<()> {
+    if target_depth + 1 + operand_depth >= MAX_DEPTH {
+        return Err(err_recursion_limit_exceeded());
+    }
+    Ok(())
 }
 
 /// Create the missing object levels of `path` and leave `seed` at each new
@@ -809,7 +804,7 @@ pub(crate) fn seed_missing_paths<M: Manager>(
     ctx: &Context,
     command: &str,
     path: &str,
-    seed: Seed<'_, M::O>,
+    seed: Seed<'_>,
 ) -> RedisResult<Vec<Option<Vec<String>>>> {
     let root = key.get_value()?.ok_or_else(RedisError::nonexistent_key)?;
     let query = compile(path)?;
@@ -817,14 +812,16 @@ pub(crate) fn seed_missing_paths<M: Manager>(
         return Err(err_projection_readonly());
     }
     if !auto_create_enabled() {
-        return Ok(calc_once_with_paths(query, root)
+        let paths = calc_once_with_paths(query, root)
             .into_iter()
             .map(|matched| {
                 seed.accepts(matched.res.get_type())
                     // SAFETY: we know that the path tracker is not None
                     .then(|| matched.path_tracker.unwrap().to_string_path())
             })
-            .collect());
+            .collect::<Vec<_>>();
+        seed.check_array_depth(&paths)?;
+        return Ok(paths);
     }
     // Parse the seed once for detached preparation; a seed cannot fail to parse.
     let value = manager.from_str(seed.as_json(), Format::JSON, true, None)?;
@@ -837,15 +834,7 @@ pub(crate) fn seed_missing_paths<M: Manager>(
                 .then_some(target.path),
         );
     })?;
-    if let Seed::InsertArray { operand_depth } = &seed {
-        if paths
-            .iter()
-            .flatten()
-            .any(|path| path.len() + 1 + operand_depth >= MAX_DEPTH)
-        {
-            return Err(err_recursion_limit_exceeded());
-        }
-    }
+    seed.check_array_depth(&paths)?;
     if additions.as_ref().is_ok_and(Vec::is_empty) {
         return Ok(paths);
     }
@@ -853,7 +842,6 @@ pub(crate) fn seed_missing_paths<M: Manager>(
     // creates nothing keeps whatever reply it has always given for an operand
     // it cannot use.
     seed.check_operand()?;
-    seed.check_array_depth::<M::V>(&paths)?;
     if let Seed::Zero { increment } = &seed {
         validate_increments(root, &paths, increment)?;
     }

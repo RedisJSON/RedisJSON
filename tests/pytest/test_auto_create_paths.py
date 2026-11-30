@@ -1221,3 +1221,36 @@ def test_arrinsert_failures_preserve_replica_and_aof():
         env.cmd('DEBUG', 'LOADAOF')
         for key, doc in expected.items():
             env.expect('JSON.GET', key).equal(doc)
+
+
+def _check_arrappend_depth_atomicity(env, auto_create):
+    deep = '[' * 125 + '0' + ']' * 125
+    cases = [
+        ('{"a":[],"b":{"c":[]}}', '$..*'),
+        ('{"a":[],"b":{"c":[]}}', '..*'),
+        ('{"a":{"y":[]},"b":{"c":{"y":[]}}}', '$..y'),
+        ('{"a":{},"b":{"c":{"y":[]}}}', '$..y'),
+    ]
+    if auto_create:
+        cases.append(('{"a":{},"b":{"c":{}}}', '$..y'))
+    for doc, path in cases:
+        # A later operand can be the one that exceeds the limit.
+        for operands in ((deep,), ('1', deep), (deep, '1')):
+            env.expect('JSON.SET', KEY, '$', doc).ok()
+            env.expect('JSON.ARRAPPEND', KEY, path, *operands).raiseError().contains('recursion limit exceeded')
+            env.expect('JSON.GET', KEY).equal(doc)
+    # The boundary just below the limit still succeeds at both depths.
+    valid = '[' * 124 + '0' + ']' * 124
+    env.expect('JSON.SET', KEY, '$', '{"a":[],"b":{"c":[]}}').ok()
+    env.expect('JSON.ARRAPPEND', KEY, '$..*', valid).equal([1, None, 1])
+    env.expect('JSON.SET', KEY, '$', '{"a":[],"b":[]}').ok()
+    env.expect('JSON.ARRAPPEND', KEY, "$['a','a','b']", '1').equal([1, 2, 1])
+    env.expect('JSON.GET', KEY).equal('{"a":[1,1],"b":[1]}')
+
+
+def test_arrappend_depth_errors_are_atomic_auto_create_on():
+    _check_arrappend_depth_atomicity(_env(True), True)
+
+
+def test_arrappend_depth_errors_are_atomic_auto_create_off():
+    _check_arrappend_depth_atomicity(_env(False), False)
