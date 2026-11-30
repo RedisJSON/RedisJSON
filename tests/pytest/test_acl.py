@@ -15,7 +15,7 @@ def test_acl_json_commands(env):
         'json.del', 'json.get', 'json.mget', 'json.set', 'json.mset', 'json.type', 'json.numincrby', 'json.toggle',
         'json.nummultby', 'json.numpowby', 'json.strappend', 'json.strlen', 'json.arrappend', 'json.arrindex',
         'json.arrinsert', 'json.arrlen', 'json.arrpop', 'json.arrtrim', 'json.objkeys', 'json.objlen', 'json.clear',
-        'json.debug', 'json.forget', 'json.resp', 'json.merge', 'json.exist',
+        'json.debug', 'json.forget', 'json.resp', 'json.merge', 'json.exist', 'json.pexpireat',
     ]
 
     # Use a set since the order of the response is not consistent.
@@ -64,7 +64,7 @@ def test_acl_non_default_user(env):
 
     WRITE_JSON_COMMANDS = [
         'json.del', 'json.set', 'json.merge', 'json.clear', 'json.forget', 'json.strappend',
-        'json.arrappend', 'json.arrinsert', 'json.arrpop', 'json.arrtrim',
+        'json.arrappend', 'json.arrinsert', 'json.arrpop', 'json.arrtrim', 'json.pexpireat',
     ]
 
     # `testusr` should now be able to run `write` commands
