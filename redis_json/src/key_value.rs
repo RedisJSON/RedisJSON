@@ -495,8 +495,7 @@ impl<'a, V: SelectValue + 'a> KeyValue<'a, V> {
             path_bytes.push(b'[');
             match element {
                 PTrackerElement::Key(key) => {
-                    serde_json::to_writer(&mut path_bytes, &key)
-                        .expect("serializing a string to a Vec cannot fail");
+                    Self::write_normalized_name(&mut path_bytes, &key);
                 }
                 PTrackerElement::Index(index) => {
                     write!(path_bytes, "{index}").expect("writing to a Vec cannot fail");
@@ -505,6 +504,27 @@ impl<'a, V: SelectValue + 'a> KeyValue<'a, V> {
             path_bytes.push(b']');
         }
         String::from_utf8(path_bytes).expect("JSON path is UTF-8")
+    }
+
+    fn write_normalized_name(path_bytes: &mut Vec<u8>, key: &str) {
+        // RFC 9535 §2.7: single quotes and only the required escapes.
+        path_bytes.push(b'\'');
+        for byte in key.bytes() {
+            match byte {
+                b'\'' => path_bytes.extend_from_slice(b"\\'"),
+                b'\\' => path_bytes.extend_from_slice(b"\\\\"),
+                b'\x08' => path_bytes.extend_from_slice(b"\\b"),
+                b'\x0c' => path_bytes.extend_from_slice(b"\\f"),
+                b'\n' => path_bytes.extend_from_slice(b"\\n"),
+                b'\r' => path_bytes.extend_from_slice(b"\\r"),
+                b'\t' => path_bytes.extend_from_slice(b"\\t"),
+                0..=0x1f => {
+                    write!(path_bytes, "\\u{byte:04x}").expect("writing to a Vec cannot fail")
+                }
+                _ => path_bytes.push(byte),
+            }
+        }
+        path_bytes.push(b'\'');
     }
 
     pub fn get_type(&self, path: &str) -> RedisResult<String> {

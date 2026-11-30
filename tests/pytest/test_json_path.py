@@ -12,13 +12,13 @@ def check_paths(protocol):
         return json.loads(env.cmd('JSON.PATH', key, *args))
     env.assertEqual(paths(), ['$'])
     env.assertEqual(paths('$'), ['$'])
-    expected = ['$["items"][0]["price"]', '$["items"][2]["price"]', '$["items"][3]["price"]']
+    expected = ["$['items'][0]['price']", "$['items'][2]['price']", "$['items'][3]['price']"]
     env.assertEqual(paths('$.items[*].price'), expected)
     for legacy in ['.', '.items[*].price', 'items', '$a']:
         for target in [key, 'missing{test}']:
             env.expect('JSON.PATH', target, legacy).raiseError().contains('legacy')
         env.expect('JSON.PATH', key, '$', legacy).raiseError().contains('legacy')
-    env.assertEqual(paths('$["$a"]'), ['$["$a"]'])
+    env.assertEqual(paths('$["$a"]'), ["$['$a']"])
     env.expect('JSON.GET', key, '.items[*].price').equal('10')
     env.expect('JSON.GET', key, '$a').equal('8')
     env.assertEqual(paths('$.items[3,0,3].price'), [expected[2], expected[0], expected[2]])
@@ -70,3 +70,27 @@ def test_json_path_resp2():
 
 def test_json_path_resp3():
     check_paths(3)
+
+
+
+def test_json_path_normalized_names():
+    env = Env(decodeResponses=True)
+    key = 'normalized{test}'
+    cases = [
+        ('', "$['']"),
+        ('name', "$['name']"),
+        ('a"b', "$['a\"b']"),
+        ("it's", r"$['it\'s']"),
+        ('a\\b', r"$['a\\b']"),
+        ('שלום😀/\u007f\u0085\u2028', "$['שלום😀/\u007f\u0085\u2028']"),
+    ]
+    short_escapes = {8: r'\b', 9: r'\t', 10: r'\n', 12: r'\f', 13: r'\r'}
+    for code in range(32):
+        escaped = short_escapes.get(code, f'\\u{code:04x}')
+        cases.append((chr(code), "$['" + escaped + "']"))
+    for name, expected in cases:
+        env.expect('JSON.SET', key, '$', json.dumps({name: 1})).ok()
+        env.assertEqual(json.loads(env.cmd('JSON.PATH', key, '$.*')), [expected])
+        # Control-character escapes are not decoded by the current path parser.
+        if not any(ord(c) < 32 for c in name):
+            env.expect('JSON.GET', key, expected).equal('[1]')
