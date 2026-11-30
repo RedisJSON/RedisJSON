@@ -468,6 +468,8 @@ impl<'a, V: SelectValue + 'a> KeyValue<'a, V> {
         }
         let mut paths = Vec::new();
         let _ = visit_once_with_paths(query, self.val.as_ref(), |matched| {
+            // SAFETY: projections are handled above; visit_once_with_paths enables
+            // path tracking for every stored match, including the root.
             let tracker = matched
                 .path_tracker
                 .expect("stored match has a path tracker");
