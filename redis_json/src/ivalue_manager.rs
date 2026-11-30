@@ -511,19 +511,19 @@ impl<'a> WriteHolder<IValue, IValue> for IValueKeyHolderWrite<'a> {
         }
     }
 
-    fn arr_append(&mut self, path: Vec<String>, args: Vec<IValue>) -> RedisResult<usize> {
+    fn arr_append(
+        &mut self,
+        path: Vec<String>,
+        args: Vec<IValue>,
+        operand_depth: usize,
+    ) -> RedisResult<usize> {
         self.do_op(path, |v, depth| {
             let PathValue::IValue(v) = v else {
                 return Err(crate::manager::err_bad_object());
             };
             v.as_array_mut()
                 .map(|arr| {
-                    if args
-                        .iter()
-                        .any(|arg| depth + 1 + arg.calculate_value_depth() >= MAX_DEPTH)
-                    {
-                        return Err(err_recursion_limit_exceeded());
-                    }
+                    crate::auto_create::validate_array_depth(depth, operand_depth)?;
 
                     arr.try_extend(args)
                         .map_err(|e| RedisError::String(e.to_string()))?;

@@ -166,3 +166,13 @@ Run from `tests/benchmarks` after placing the raw result files there; merged
 python3 update_kpis.py --margin 0.05
 python3 update_kpis.py --self-test   # checks raise/never-lower behaviour
 ```
+
+
+## ARRAPPEND regression workloads
+
+`json_arrappend_multi_existing.yml`, `json_arrappend_auto_create_existing.yml`,
+and `json_arrappend_nested_operand.yml` cover shared depth validation with
+multiple targets, auto-creation enabled, and a nested operand respectively.
+Like the ARRINSERT workloads, each Lua request resets the document before the
+append, keeping array sizes fixed. Reported throughput includes reset and Lua
+costs, rather than measuring ARRAPPEND alone.

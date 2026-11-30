@@ -49,7 +49,13 @@ pub trait WriteHolder<O: Clone, V: SelectValue> {
     fn pow_by(&mut self, path: Vec<String>, num: &str) -> RedisResult<Number>;
     fn bool_toggle(&mut self, path: Vec<String>) -> RedisResult<bool>;
     fn str_append(&mut self, path: Vec<String>, val: String) -> RedisResult<usize>;
-    fn arr_append(&mut self, path: Vec<String>, args: Vec<O>) -> RedisResult<usize>;
+    /// Append using the maximum depth already calculated for `args`.
+    fn arr_append(
+        &mut self,
+        path: Vec<String>,
+        args: Vec<O>,
+        operand_depth: usize,
+    ) -> RedisResult<usize>;
     fn arr_insert(&mut self, path: Vec<String>, args: &[O], index: i64) -> RedisResult<usize>;
     /// Insert using the maximum depth already calculated for `args`.
     /// Each backend must implement this method explicitly to reuse the supplied depth.

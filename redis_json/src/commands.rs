@@ -2223,6 +2223,11 @@ pub fn json_arr_append_command_impl<M: Manager>(
         })?;
 
     let mut redis_key = manager.open_key_write(ctx, key)?;
+    let operand_depth = args
+        .iter()
+        .map(|arg| arg.borrow().calculate_value_depth())
+        .max()
+        .unwrap_or(0);
     // An empty array is what makes the append below work unchanged.
     let paths = seed_missing_paths(
         &manager,
@@ -2230,7 +2235,7 @@ pub fn json_arr_append_command_impl<M: Manager>(
         ctx,
         "json.arrappend",
         path.get_path(),
-        Seed::EmptyArray { items: &args },
+        Seed::Array { operand_depth },
     )?;
 
     if path.is_legacy() {
@@ -2240,9 +2245,10 @@ pub fn json_arr_append_command_impl<M: Manager>(
             ctx,
             paths.into_iter().flatten().collect(),
             args,
+            operand_depth,
         )
     } else {
-        json_arr_append_impl(manager, &mut redis_key, ctx, paths, args)
+        json_arr_append_impl(manager, &mut redis_key, ctx, paths, args, operand_depth)
     }
 }
 
@@ -2252,18 +2258,19 @@ fn json_arr_append_legacy<M: Manager>(
     ctx: &Context,
     mut paths: Vec<Vec<String>>,
     args: Vec<M::O>,
+    operand_depth: usize,
 ) -> RedisResult {
     if paths.is_empty() {
         Err(err_invalid_path_or("not an array"))
     } else if paths.len() == 1 {
-        let res = redis_key.arr_append(paths.pop().unwrap(), args)?;
+        let res = redis_key.arr_append(paths.pop().unwrap(), args, operand_depth)?;
         redis_key.notify_keyspace_event(ctx, "json.arrappend")?;
         manager.apply_changes(ctx);
         Ok(res.into())
     } else {
         let mut res = 0;
         for p in paths {
-            res = redis_key.arr_append(p, args.clone())?;
+            res = redis_key.arr_append(p, args.clone(), operand_depth)?;
         }
         redis_key.notify_keyspace_event(ctx, "json.arrappend")?;
         manager.apply_changes(ctx);
@@ -2277,6 +2284,7 @@ fn json_arr_append_impl<M: Manager>(
     ctx: &Context,
     paths: Vec<Option<Vec<String>>>,
     args: Vec<M::O>,
+    operand_depth: usize,
 ) -> RedisResult {
     let mut res = vec![];
     let mut need_notify = false;
@@ -2284,7 +2292,7 @@ fn json_arr_append_impl<M: Manager>(
         res.push(match p {
             Some(p) => {
                 need_notify = true;
-                (redis_key.arr_append(p, args.clone())? as i64).into()
+                (redis_key.arr_append(p, args.clone(), operand_depth)? as i64).into()
             }
             _ => RedisValue::Null,
         });
@@ -2490,7 +2498,7 @@ pub fn json_arr_insert_command_impl<M: Manager>(
             ctx,
             "json.arrinsert",
             path.get_path(),
-            Seed::InsertArray { operand_depth },
+            Seed::Array { operand_depth },
         )?
     } else {
         let root = redis_key
@@ -2503,9 +2511,7 @@ pub fn json_arr_insert_command_impl<M: Manager>(
                     return Ok(None);
                 }
                 let _ = crate::array_index::insertion_index(index, value.len().unwrap())?;
-                if target.len() + 1 + operand_depth >= json_path::select_value::MAX_DEPTH {
-                    return Err(crate::manager::err_recursion_limit_exceeded());
-                }
+                crate::auto_create::validate_array_depth(target.len(), operand_depth)?;
                 Ok(Some(target))
             })
             .collect::<RedisResult<Vec<_>>>()?
