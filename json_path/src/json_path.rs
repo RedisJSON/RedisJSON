@@ -2006,9 +2006,17 @@ impl<'i, UPTG: UserPathTrackerGenerator> PathCalculator<'i, UPTG> {
         path_tracker: Option<PathTracker<'l, 'k>>,
         calc_data: &mut PathCalculatorData<'_, 'j, S, UPTG::PT>,
     ) -> ControlFlow<()> {
+        // The selectors after `..` match nothing on a scalar, so skip scalar descendants.
         match json.get_type() {
             SelectValueType::Object => {
                 for (key, val) in value_ref_items!(json) {
+                    let is_container = matches!(
+                        val.get_type(),
+                        SelectValueType::Object | SelectValueType::Array
+                    );
+                    if !is_container {
+                        continue;
+                    }
                     let path_tracker = path_tracker.as_ref().map(|pt| create_str_tracker(key, pt));
                     self.calc_internal(
                         pairs.clone(),
@@ -2021,6 +2029,13 @@ impl<'i, UPTG: UserPathTrackerGenerator> PathCalculator<'i, UPTG> {
             }
             SelectValueType::Array => {
                 for (i, v) in value_ref_values!(json).enumerate() {
+                    let is_container = matches!(
+                        v.get_type(),
+                        SelectValueType::Object | SelectValueType::Array
+                    );
+                    if !is_container {
+                        continue;
+                    }
                     let path_tracker = path_tracker.as_ref().map(|pt| create_index_tracker(i, pt));
                     self.calc_internal(pairs.clone(), v.clone(), path_tracker.clone(), calc_data)?;
                     self.calc_full_scan(pairs.clone(), v, path_tracker, calc_data)?;
