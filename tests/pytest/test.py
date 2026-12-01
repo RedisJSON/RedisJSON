@@ -2246,6 +2246,7 @@ def testGetKeysAndAppend(env):
     # multiple append arguments are each appended in order; the document is unchanged
     r.expect('JSON.GET', 'd3', '$.arr.append(9,10)').equal('[1,2,3,9,10]')
     r.expect('JSON.GET', 'd3', '$.arr.append($.other,9)').equal('[1,2,3,[4,5],9]')
+    r.expect('JSON.GET', 'd3', '$.arr.append($.other[*],9)').equal('[1,2,3,[4,5],9]')
     r.expect('JSON.GET', 'd3', '$.arr.append(9,$.missing)').equal('[]')
     r.expect('JSON.GET', 'd3', '$').equal('[{"arr":[1,2,3],"other":[4,5]}]')
 
