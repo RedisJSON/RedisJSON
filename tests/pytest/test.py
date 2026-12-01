@@ -1538,6 +1538,18 @@ def testMultiPathResults(env):
     env.expect("JSON.GET", "k", '.*[0,2]').equal('1')
 
 
+def testMultiPathGetInvalidSyntaxErrors(env):
+    # A malformed path in a RESP2 multi-path JSON.GET must error, not be silently dropped
+    env.expect("JSON.SET", "k", '$', '{"a":1}').ok()
+    env.expect("JSON.GET", "k", '$.a[').raiseError()
+    env.expect("JSON.GET", "k", '$.a', '$.a[').raiseError()
+    env.expect("JSON.GET", "k", '$.a[', '$.a').raiseError()
+    env.expect("JSON.GET", "k", '$.a', '$.missing', '$.a[').raiseError()
+
+    # A valid path with no matches still appears with an empty result
+    env.assertEqual(json.loads(env.cmd("JSON.GET", "k", '$.a', '$.missing')), {"$.a": [1], "$.missing": []})
+
+
 def testMSET(env):
     env.expect("JSON.MSET", "a{s}", '$', '"a_val"').ok()
     env.expect("JSON.GET", "a{s}", '$').equal('["a_val"]')
