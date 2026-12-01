@@ -607,6 +607,14 @@ def testSetBSON(env):
     r.assertOk(r.execute_command('JSON.SET', 'test', '.', bson, 'FORMAT', 'BSON'))
     r.expect('JSON.GET', 'test', *docs['values'].keys()).raiseError()
 
+def testSetBSONTrailingBytes(env):
+    # The argument must be exactly one BSON document: bytes past its declared length are rejected
+    valid = bytes.fromhex('0c0000001061000100000000')  # {"a": 1}, declared length 12
+    env.expect('JSON.SET', 'valid', '$', valid, 'FORMAT', 'BSON').ok()
+    env.expect('JSON.SET', 'trailing', '$', valid + b'X', 'FORMAT', 'BSON').raiseError()
+    env.expect('JSON.SET', 'trailing', '$', valid + valid, 'FORMAT', 'BSON').raiseError()
+    env.expect('EXISTS', 'trailing').equal(0)
+
 def testMgetCommand(env):
     """Test REJSON.MGET command"""
     r = env

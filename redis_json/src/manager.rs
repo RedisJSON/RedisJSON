@@ -158,3 +158,7 @@ pub fn err_not_a_number() -> RedisError {
 pub fn err_bad_object() -> RedisError {
     RedisError::Str("ERR bad object type")
 }
+
+pub fn err_bson_trailing_bytes() -> RedisError {
+    RedisError::Str("ERR malformed BSON: unexpected bytes after the document")
+}
