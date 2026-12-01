@@ -1386,30 +1386,19 @@ pub fn prepare_paths_for_updating(paths: &mut Vec<Vec<String>>) {
     paths.sort_by(|v1, v2| compare_paths_for_mutation(v1, v2));
     // Remove paths which are nested by others (on each sub-tree only top most ancestor should be deleted)
     // (TODO: Add a mode in which the jsonpath selector will already skip nested paths)
-    let mut string_paths = paths.iter().map(|v| v.join(",")).collect_vec();
-    string_paths.sort_by(|a, b| {
-        let i_a = a.parse::<usize>();
-        let i_b = b.parse::<usize>();
-        match (i_a, i_b) {
-            (Ok(i1), Ok(i2)) => i1.cmp(&i2),
-            _ => a.cmp(b),
-        }
-    });
-
-    #[allow(clippy::skip_while_next)]
-    paths.retain(|v| {
-        let path = v.join(",");
-        string_paths
-            .iter()
-            .skip_while(|p| {
-                // Check if path is a proper nested path of p
-                // A path is nested if it starts with p followed by a comma, or if it equals p
-                !path.starts_with(*p) || (path.len() > p.len() && !path[p.len()..].starts_with(","))
-            })
-            .next()
-            .map(|found| path == *found)
-            .unwrap_or(false)
-    });
+    let is_nested: Vec<bool> = paths
+        .iter()
+        .map(|path| {
+            // Check if path is a proper nested path of p
+            // A path is nested if its segments start with all of p's segments (compared per
+            // segment, so a member name containing a comma is not mistaken for nesting)
+            paths
+                .iter()
+                .any(|p| p.len() < path.len() && path.starts_with(p))
+        })
+        .collect();
+    let mut is_nested = is_nested.into_iter();
+    paths.retain(|_| !is_nested.next().expect("one flag per path"));
 }
 
 ///
@@ -3635,5 +3624,15 @@ mod tests {
         let pathes_expected = pathes.clone().into_iter().rev().collect::<Vec<_>>();
         prepare_paths_for_updating(&mut pathes);
         assert_eq!(pathes, pathes_expected);
+    }
+
+    #[test]
+    fn test_prepare_paths_for_updating_keeps_comma_named_siblings() {
+        let path = |segments: &[&str]| segments.iter().map(|s| s.to_string()).collect_vec();
+        let mut paths = vec![path(&["a"]), path(&["a,b"]), path(&["a", "b"])];
+        prepare_paths_for_updating(&mut paths);
+        // `a,b` is a sibling of `a`, not nested under it; `a`/`b` is nested and dropped
+        paths.sort();
+        assert_eq!(paths, vec![path(&["a"]), path(&["a,b"])]);
     }
 }
