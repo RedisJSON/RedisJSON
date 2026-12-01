@@ -8,7 +8,8 @@
  */
 
 use crate::manager::{
-    err_invalid_path, err_json, err_recursion_limit_exceeded, Manager, ReadHolder, WriteHolder,
+    err_bson_trailing_bytes, err_invalid_path, err_json, err_recursion_limit_exceeded, Manager,
+    ReadHolder, WriteHolder,
 };
 use crate::number::number_op_result;
 use crate::redisjson::normalize_arr_start_index;
@@ -818,10 +819,15 @@ impl<'a> Manager for RedisIValueJsonKeyManager<'a> {
                     .map_err(|e| RedisError::String(e.to_string()))?;
                 Ok(result)
             }
-            Format::BSON => from_document(
-                Document::from_reader(&mut Cursor::new(val.as_bytes()))
-                    .map_err(|e| RedisError::String(e.to_string()))?,
-            )
+            Format::BSON => from_document({
+                let mut cursor = Cursor::new(val.as_bytes());
+                let document = Document::from_reader(&mut cursor)
+                    .map_err(|e| RedisError::String(e.to_string()))?;
+                if cursor.position() != val.len() as u64 {
+                    return Err(err_bson_trailing_bytes());
+                }
+                document
+            })
             .map_or_else(
                 |e| Err(RedisError::String(e.to_string())),
                 |docs: Document| {
