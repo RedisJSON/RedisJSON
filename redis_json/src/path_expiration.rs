@@ -7,7 +7,13 @@ pub(crate) const MAX_TIMESTAMP: u64 = (1 << 46) - 1;
 const VERSION: c_int = 1;
 static CLASS: AtomicI32 = AtomicI32::new(-1);
 type MemberPath = Vec<String>;
-type Entries = Vec<(u64, MemberPath)>;
+type Entries = Vec<Entry>;
+
+#[derive(Clone)]
+struct Entry {
+    deadline_ms: u64,
+    path: MemberPath,
+}
 
 #[derive(Clone, Copy, PartialEq)]
 pub(crate) enum Condition {
@@ -31,29 +37,29 @@ impl Condition {
     }
 }
 
-fn set(entries: &mut Entries, timestamp: u64, path: MemberPath, cond: Option<Condition>) -> bool {
-    let mut i = if let Some(i) = entries.iter().position(|(_, p)| *p == path) {
-        let old = entries[i].0;
+fn set(entries: &mut Entries, deadline_ms: u64, path: MemberPath, cond: Option<Condition>) -> bool {
+    let mut i = if let Some(i) = entries.iter().position(|entry| entry.path == path) {
+        let old = entries[i].deadline_ms;
         if cond == Some(Condition::Nx)
-            || (cond == Some(Condition::Gt) && timestamp <= old)
-            || (cond == Some(Condition::Lt) && timestamp >= old)
+            || (cond == Some(Condition::Gt) && deadline_ms <= old)
+            || (cond == Some(Condition::Lt) && deadline_ms >= old)
         {
             return false;
         }
-        entries[i].0 = timestamp;
+        entries[i].deadline_ms = deadline_ms;
         i
     } else {
         if matches!(cond, Some(Condition::Xx | Condition::Gt)) {
             return false;
         }
-        entries.push((timestamp, path));
+        entries.push(Entry { deadline_ms, path });
         entries.len() - 1
     };
-    while i > 0 && entries[i - 1].0 > timestamp {
+    while i > 0 && entries[i - 1].deadline_ms > deadline_ms {
         entries.swap(i, i - 1);
         i -= 1;
     }
-    while i + 1 < entries.len() && entries[i + 1].0 < timestamp {
+    while i + 1 < entries.len() && entries[i + 1].deadline_ms < deadline_ms {
         entries.swap(i, i + 1);
         i += 1;
     }
@@ -109,25 +115,32 @@ pub(crate) fn apply(
     Ok(replies)
 }
 
-fn decode(mut bytes: &[u8]) -> Option<Entries> {
-    let entries: Entries = ciborium::from_reader(&mut bytes).ok()?;
+fn valid_entries(entries: &[Entry]) -> bool {
     let mut seen = HashSet::new();
-    (bytes.is_empty()
-        && entries.windows(2).all(|w| w[0].0 <= w[1].0)
-        && entries
-            .iter()
-            .all(|(ts, p)| *ts <= MAX_TIMESTAMP && !p.is_empty() && seen.insert(p)))
-    .then_some(entries)
+    entries.is_sorted_by_key(|entry| entry.deadline_ms)
+        && entries.iter().all(|entry| {
+            entry.deadline_ms <= MAX_TIMESTAMP && !entry.path.is_empty() && seen.insert(&entry.path)
+        })
+}
+
+fn load_entries(io: *mut raw::RedisModuleIO) -> Option<Entries> {
+    let mut entries = Entries::new();
+    for _ in 0..raw::load_unsigned(io).ok()? {
+        let deadline_ms = raw::load_unsigned(io).ok()?;
+        let mut path = MemberPath::new();
+        for _ in 0..raw::load_unsigned(io).ok()? {
+            path.push(raw::load_string_buffer(io).ok()?.to_string().ok()?);
+        }
+        entries.push(Entry { deadline_ms, path });
+    }
+    valid_entries(&entries).then_some(entries)
 }
 
 unsafe extern "C" fn load(io: *mut raw::RedisModuleIO, slot: *mut u64, version: c_int) -> c_int {
-    let Ok(bytes) = raw::load_string_buffer(io) else {
-        return -1;
-    };
     if version != VERSION {
-        return 0;
+        return -1;
     }
-    let Some(entries) = decode(bytes.as_ref()) else {
+    let Some(entries) = load_entries(io) else {
         return -1;
     };
     if entries.is_empty() {
@@ -141,10 +154,14 @@ unsafe extern "C" fn load(io: *mut raw::RedisModuleIO, slot: *mut u64, version: 
 unsafe extern "C" fn save(io: *mut raw::RedisModuleIO, _: *mut c_void, slot: *mut u64) {
     // SAFETY: Redis calls save only for a live, nonzero slot owned by this class.
     let entries = unsafe { &*(*slot as *const Entries) };
-    let mut bytes = Vec::new();
-    ciborium::into_writer(entries, &mut bytes)
-        .expect("serializing strings and integers into Vec cannot fail");
-    raw::save_slice(io, &bytes);
+    raw::save_unsigned(io, entries.len() as u64);
+    for entry in entries {
+        raw::save_unsigned(io, entry.deadline_ms);
+        raw::save_unsigned(io, entry.path.len() as u64);
+        for segment in &entry.path {
+            raw::save_slice(io, segment.as_bytes());
+        }
+    }
 }
 
 unsafe extern "C" fn free(_: *const c_char, slot: u64) {
