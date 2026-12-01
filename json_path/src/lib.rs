@@ -1943,6 +1943,27 @@ mod json_path_tests {
             perform_projection_multi("$.arr.append($.obj.keys())", &xdoc),
             vec![json!(1), json!(2), json!(3), json!(["k1", "k2"])]
         );
+        // multiple arguments are each appended, in order, as one element apiece
+        assert_eq!(
+            perform_projection_multi("$.arr.append(9,10)", &xdoc),
+            vec![json!(1), json!(2), json!(3), json!(9), json!(10)]
+        );
+        assert_eq!(
+            perform_projection_multi(r#"$.arr.append($.other, "s", {"k":1})"#, &xdoc),
+            vec![
+                json!(1),
+                json!(2),
+                json!(3),
+                json!([4, 5]),
+                json!("s"),
+                json!({"k": 1})
+            ]
+        );
+        // any Nothing argument makes the whole result Nothing
+        assert_eq!(
+            perform_projection_multi("$.arr.append(9, $.missing)", &xdoc),
+            Vec::<Value>::new()
+        );
     }
 
     #[test]
