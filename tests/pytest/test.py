@@ -1546,6 +1546,18 @@ def testMultiPathResults(env):
     env.expect("JSON.GET", "k", '.*[0,2]').equal('1')
 
 
+def testMultiPathGetInvalidSyntaxErrors(env):
+    # A malformed path in a RESP2 multi-path JSON.GET must error, not be silently dropped
+    env.expect("JSON.SET", "k", '$', '{"a":1}').ok()
+    env.expect("JSON.GET", "k", '$.a[').raiseError()
+    env.expect("JSON.GET", "k", '$.a', '$.a[').raiseError()
+    env.expect("JSON.GET", "k", '$.a[', '$.a').raiseError()
+    env.expect("JSON.GET", "k", '$.a', '$.missing', '$.a[').raiseError()
+
+    # A valid path with no matches still appears with an empty result
+    env.assertEqual(json.loads(env.cmd("JSON.GET", "k", '$.a', '$.missing')), {"$.a": [1], "$.missing": []})
+
+
 def testMSET(env):
     env.expect("JSON.MSET", "a{s}", '$', '"a_val"').ok()
     env.expect("JSON.GET", "a{s}", '$').equal('["a_val"]')
@@ -2239,6 +2251,12 @@ def testGetKeysAndAppend(env):
     r.expect('JSON.GET', 'd3', '$.arr.append($.missing)').equal('[]')
     # a multi-value append argument is wrapped as one element (not spread)
     r.expect('JSON.GET', 'd3', '$.arr.append($.other)').equal('[1,2,3,[4,5]]')
+    # multiple append arguments are each appended in order; the document is unchanged
+    r.expect('JSON.GET', 'd3', '$.arr.append(9,10)').equal('[1,2,3,9,10]')
+    r.expect('JSON.GET', 'd3', '$.arr.append($.other,9)').equal('[1,2,3,[4,5],9]')
+    r.expect('JSON.GET', 'd3', '$.arr.append($.other[*],9)').equal('[1,2,3,[4,5],9]')
+    r.expect('JSON.GET', 'd3', '$.arr.append(9,$.missing)').equal('[]')
+    r.expect('JSON.GET', 'd3', '$').equal('[{"arr":[1,2,3],"other":[4,5]}]')
 
 def testMerge(env):
     # Test JSON.MERGE
