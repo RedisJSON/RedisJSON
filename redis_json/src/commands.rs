@@ -2941,7 +2941,7 @@ pub fn json_arr_pop_command_impl<M: Manager>(
         None => (Path::default(), i64::MAX),
         Some(s) => {
             let path = Path::new(s.try_as_str()?);
-            let index = args.next_i64().unwrap_or(-1);
+            let index = args.next().map_or(Ok(-1), |arg| arg.parse_integer())?;
             (path, index)
         }
     };
