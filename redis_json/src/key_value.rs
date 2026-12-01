@@ -217,14 +217,13 @@ impl<'a, V: SelectValue + 'a> KeyValue<'a, V> {
             HashMap::with_capacity(path_len),
             |mut acc, path: Path| {
                 // If we can't compile the path, we can't continue
-                if let Ok(query) = compile(path.get_path()) {
-                    let value = self.read_results::<PATHS>(query, is_legacy)?;
+                let query = compile(path.get_path())?;
+                let value = self.read_results::<PATHS>(query, is_legacy)?;
 
-                    if value.is_none() && missing_path.is_none() {
-                        missing_path = Some(path.get_original().to_string());
-                    }
-                    acc.insert(path.get_original(), value);
+                if value.is_none() && missing_path.is_none() {
+                    missing_path = Some(path.get_original().to_string());
                 }
+                acc.insert(path.get_original(), value);
                 Ok::<_, redis_module::RedisError>(acc)
             },
         )?;
