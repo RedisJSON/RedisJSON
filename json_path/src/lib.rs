@@ -1959,6 +1959,11 @@ mod json_path_tests {
                 json!({"k": 1})
             ]
         );
+        // a multi-node path argument is wrapped as one element, alongside other arguments
+        assert_eq!(
+            perform_projection_multi("$.arr.append($.other[*], 9)", &xdoc),
+            vec![json!(1), json!(2), json!(3), json!([4, 5]), json!(9)]
+        );
         // any Nothing argument makes the whole result Nothing
         assert_eq!(
             perform_projection_multi("$.arr.append(9, $.missing)", &xdoc),
