@@ -35,10 +35,10 @@ itertools = "0.13"
 json_path = { path = "../json_path" }
 linkme = "0.3"
 lazy_static = "1"
-ciborium = { git = "https://github.com/RedisJSON/ciborium", branch = "main" }
 
 [dev-dependencies]
 ctor = "0.1.26"
+ciborium = { git = "https://github.com/RedisJSON/ciborium", branch = "main" }
 
 [features]
 as-library = []
