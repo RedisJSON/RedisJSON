@@ -282,6 +282,14 @@ impl<'a, V: SelectValue + 'a> KeyValue<'a, V> {
         format: &ReplyFormatOptions,
         is_legacy: bool,
     ) -> RedisResult {
+        // Debug experiment: restore GET's serialization path from before #1707.
+        if !PATHS {
+            return if is_legacy {
+                Ok(self.to_string_single(path, format)?.into())
+            } else {
+                Ok(self.to_string_multi(path, format)?.into())
+            };
+        }
         let results = self
             .read_results::<PATHS>(compile(path)?, is_legacy)?
             .ok_or_else(err_invalid_path)?;
