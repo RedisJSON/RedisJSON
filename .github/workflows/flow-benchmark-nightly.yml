@@ -92,6 +92,10 @@ jobs:
               cd benchmark-build
               toolchain=$(python -c 'import tomllib; print(tomllib.load(open("rust-toolchain.toml", "rb"))["toolchain"]["channel"])')
               rustup toolchain install "$toolchain" --profile minimal
+              # Measure candidate function alignment against the unchanged baseline.
+              if [ "$source" = benchmark-master ]; then
+                export RUSTFLAGS='-C llvm-args=-align-all-functions=6'
+              fi
               cargo +"$toolchain" build --locked --release -p redis_json --target-dir target
             )
             mv benchmark-build "$source"
