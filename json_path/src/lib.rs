@@ -21,6 +21,7 @@ use crate::select_value::{SelectValue, ValueRef};
 // `json_path` module so the standalone `jsonpath` binary (which includes that
 // module directly) shares the same gate, and re-exported here for the module.
 pub use crate::json_path::{hide_user_data_from_log, set_hide_user_data_from_log};
+pub use crate::json_path::{path_cache_stats, PathCacheStats};
 
 /// Create a `PathCalculator` object. The path calculator can be re-used
 /// to calculate json paths on different JSONs.
@@ -92,6 +93,13 @@ pub fn calc_once<'j, 'p, S: SelectValue>(q: Query<'j>, json: &'p S) -> Vec<Value
                 .into_iter()
                 .collect();
         }
+        QueryRoot::Ir(path) => {
+            return calculator
+                .calc_with_paths_on_ir(ValueRef::Borrowed(json), &path)
+                .into_iter()
+                .map(|e| e.res)
+                .collect();
+        }
     };
     calculator
         .calc_with_paths_on_root(ValueRef::Borrowed(json), root)
@@ -116,6 +124,11 @@ pub fn exists<S: SelectValue>(q: Query<'_>, json: &S) -> bool {
         QueryRoot::Static(steps) => calculator
             .calc_static(&steps, ValueRef::Borrowed(json))
             .is_some(),
+        QueryRoot::Ir(path) => calculator
+            .visit_with_paths_on_ir(ValueRef::Borrowed(json), &path, &mut |_| {
+                std::ops::ControlFlow::Break(())
+            })
+            .is_break(),
     }
 }
 
@@ -150,6 +163,7 @@ pub fn calc_once_with_paths<'p, S: SelectValue>(
             .calc_static(&steps, ValueRef::Borrowed(json))
             .into_iter()
             .collect(),
+        QueryRoot::Ir(path) => calculator.calc_with_paths_on_ir(ValueRef::Borrowed(json), &path),
     }
 }
 
@@ -174,6 +188,9 @@ pub fn visit_once_with_paths<'p, S: SelectValue, B>(
                 Some(matched) => visit(matched),
                 None => std::ops::ControlFlow::Continue(()),
             }
+        }
+        QueryRoot::Ir(path) => {
+            calculator.visit_with_paths_on_ir(ValueRef::Borrowed(json), &path, &mut visit)
         }
     }
 }
@@ -215,6 +232,24 @@ mod json_path_tests {
                 !crate::exists(crate::compile(path).unwrap(), &doc),
                 "{path}"
             );
+        }
+    }
+
+    #[test]
+    fn exists_answers_from_the_cached_form() {
+        let doc = json!({"items": [{"qty": 1}, {"qty": 7}]});
+        for (path, expected) in [
+            ("$.items[?(@.qty>5)]", true),
+            ("$.items[?(@.qty>50)]", false),
+        ] {
+            // A non-static path is cached on its second compile and served from it after.
+            for _ in 0..3 {
+                assert_eq!(crate::exists(crate::compile(path).unwrap(), &doc), expected);
+            }
+            assert!(matches!(
+                crate::compile(path).unwrap().root,
+                json_path::QueryRoot::Ir(_)
+            ));
         }
     }
 

@@ -24,6 +24,7 @@ use std::fmt::Debug;
 use std::ops::ControlFlow;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
+use std::sync::Arc;
 
 /// Cached mirror of Redis' `hide-user-data-from-log` server config.
 ///
@@ -169,6 +170,64 @@ pub enum QueryRoot<'i> {
     /// A static path (`$`, `$.a.b`, `$[7]`, `$.a['b'][0]`): scanned without pest.
     /// It selects at most one node.
     Static(Vec<StaticStep<'i>>),
+    /// An owned form of a non-static path (see [`PathIr`]), shared with the compiled-path
+    /// cache. It borrows nothing from the path string.
+    Ir(IrPath),
+}
+
+/// One segment of a path in owned form: the pest `root` children, one for one.
+#[derive(Debug)]
+enum IrSeg {
+    /// `..`: the next segment applies to this node and to every descendant.
+    FullScan,
+    /// `*`: every member or element.
+    All,
+    /// `.key` (`Rule::literal`).
+    Key(Box<str>),
+    /// `['a']`, `["a",'b']` (`Rule::string_list`), unescaped.
+    Strings(Vec<Box<str>>),
+    /// `[n]`, `[n,m]` (`Rule::numbers_list`). `first_text` is the first index as written
+    /// (for `pop_last`); `values` are parsed as the interpreter parses them.
+    Indexes {
+        first_text: Box<str>,
+        values: Vec<i64>,
+    },
+    /// A slice (`Rule::numbers_range`).
+    Range(IrRange),
+    /// A filter the fast path evaluates (see [`FastFilter`]).
+    Filter(FastFilter),
+}
+
+/// A slice, as `calc_range` reads it: `None` bounds are the start / the end of the array.
+#[derive(Debug)]
+struct IrRange {
+    start: Option<i64>,
+    end: Option<i64>,
+    step: usize,
+}
+
+/// A whole path in owned form. Every valid path whose segments are keys, indexes, unions,
+/// slices, `*`, `..` and filters the fast path can lower has one; a path with any other
+/// filter, and every projection, keeps its pest tree. It holds no reference to the path
+/// string and no `Rc`, so it can be shared between threads and kept in the compiled-path
+/// cache.
+#[derive(Debug)]
+pub struct PathIr {
+    segs: Vec<IrSeg>,
+}
+
+/// A [`PathIr`] and how many of its leading segments are still part of the query
+/// (`pop_last` / `pop_last_object_key` shorten the query without copying the path).
+#[derive(Debug, Clone)]
+pub struct IrPath {
+    ir: Arc<PathIr>,
+    len: usize,
+}
+
+impl IrPath {
+    fn segs(&self) -> &[IrSeg] {
+        &self.ir.segs[..self.len]
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -211,6 +270,23 @@ impl<'i> Query<'i> {
                     StaticStep::Index { text, .. } => (text.to_string(), JsonPathToken::Number),
                 })
             }
+            QueryRoot::Ir(path) => {
+                // Like `next_back` on the pest tree: the segment is consumed even when it
+                // is not a key or an index.
+                let last = path.segs().last()?;
+                let popped = match last {
+                    IrSeg::Key(key) => Some((key.to_string(), JsonPathToken::String)),
+                    IrSeg::Indexes { first_text, .. } => {
+                        Some((first_text.to_string(), JsonPathToken::Number))
+                    }
+                    IrSeg::Strings(keys) => keys
+                        .first()
+                        .map(|key| (key.to_string(), JsonPathToken::String)),
+                    _ => None,
+                };
+                path.len -= 1;
+                return popped;
+            }
         };
         root.next_back().and_then(|last| match last.as_rule() {
             Rule::literal => Some((last.as_str().to_string(), JsonPathToken::String)),
@@ -252,6 +328,17 @@ impl<'i> Query<'i> {
                 self.is_static = None;
                 self.size = None;
                 return Some(key.to_string());
+            }
+            QueryRoot::Ir(path) => {
+                let key = match path.segs().last()? {
+                    IrSeg::Key(key) => key.to_string(),
+                    IrSeg::Strings(keys) if keys.len() == 1 => keys[0].to_string(),
+                    _ => return None,
+                };
+                path.len -= 1;
+                self.is_static = None;
+                self.size = None;
+                return Some(key);
             }
         };
         let mut remaining = root.clone();
@@ -301,6 +388,18 @@ impl<'i> Query<'i> {
                 self.is_static = Some(true);
                 return true;
             }
+            QueryRoot::Ir(path) => {
+                let segs = path.segs();
+                let is_static = segs.iter().all(|seg| match seg {
+                    IrSeg::Key(_) => true,
+                    IrSeg::Strings(keys) => keys.len() <= 1,
+                    IrSeg::Indexes { values, .. } => values.len() <= 1,
+                    _ => false,
+                });
+                self.size = Some(segs.len());
+                self.is_static = Some(is_static);
+                return is_static;
+            }
         };
         let mut size = 0;
         let mut is_static = true;
@@ -336,6 +435,7 @@ impl<'i> Query<'i> {
         match &self.root {
             QueryRoot::Pest(root) => root.clone(),
             QueryRoot::Static(_) => panic!("static path has no pest segments"),
+            QueryRoot::Ir(_) => panic!("a path in owned form has no pest segments"),
         }
     }
 
@@ -1386,6 +1486,276 @@ fn parse_index(s: &str) -> i64 {
     })
 }
 
+/// Parse a slice step as usize, saturating to usize::MAX on overflow (see
+/// `PathCalculator::parse_step`).
+fn parse_step(s: &str) -> usize {
+    s.parse::<usize>().unwrap_or(usize::MAX)
+}
+
+/// An index counted from the start (`i >= 0`) or the end (`i < 0`) of an array of `n`
+/// elements, clamped to `0..=n` (see `PathCalculator::calc_abs_index`).
+fn calc_abs_index(i: i64, n: usize) -> usize {
+    if i >= 0 {
+        (i as usize).min(n)
+    } else {
+        (i + n as i64).max(0) as usize
+    }
+}
+
+/// Paths the compiled-path cache of one thread holds.
+const PATH_CACHE_ENTRIES: usize = 64;
+/// A longer path is compiled every time.
+const PATH_CACHE_MAX_PATH_BYTES: usize = 256;
+/// A path whose key plus owned form takes more heap than this is compiled every time, so
+/// the cache of one thread holds at most 64 x 1,024 bytes besides its fixed tables.
+const PATH_CACHE_MAX_ENTRY_BYTES: usize = 1024;
+
+struct PathCacheEntry {
+    /// `PathCache::tick` at the last hit or at the insert: the smallest is evicted.
+    used: u64,
+    bytes: usize,
+    path: Box<str>,
+    ir: Arc<PathIr>,
+}
+
+/// Counters of the calling thread's compiled-path cache (see [`path_cache_stats`]).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct PathCacheStats {
+    /// Compiles answered from the cache.
+    pub hits: u64,
+    /// Compiles of a non-static path that was not in the cache.
+    pub misses: u64,
+    /// Paths added, and paths removed to make room.
+    pub inserts: u64,
+    pub evictions: u64,
+    /// Paths not added because they exceed the size limits.
+    pub oversize: u64,
+    /// Paths held now, and the heap bytes of their keys and owned forms.
+    pub entries: usize,
+    pub bytes: usize,
+}
+
+/// The compiled-path cache of one thread: path string -> owned form, for the paths
+/// `lower_path` accepts. It holds the 64 most recently used such paths that were compiled
+/// at least twice in a short while. A path is looked up by its exact bytes, so two
+/// spellings of one path are two entries.
+///
+/// A path enters on its second compile, not its first: `seen` is a ring of the hashes of
+/// the last 64 paths that missed for the first time, and only a miss that finds its own
+/// hash there is lowered and inserted. A workload whose paths never repeat therefore pays
+/// one hash and two short scans per compile and never builds an owned form.
+///
+/// The hash has fixed constants. Two paths with one hash are still told apart by their
+/// bytes; at worst the second is admitted on its first compile.
+struct PathCache {
+    tick: u64,
+    stats: PathCacheStats,
+    /// Hashes of the last paths that missed without being admitted, oldest overwritten.
+    seen: [u64; PATH_CACHE_ENTRIES],
+    seen_next: usize,
+    /// `hashes[i]` is the hash of `slots[i].path`; scanned on every lookup.
+    hashes: Vec<u64>,
+    slots: Vec<PathCacheEntry>,
+}
+
+thread_local! {
+    static PATH_CACHE: RefCell<PathCache> = const {
+        RefCell::new(PathCache {
+            tick: 0,
+            stats: PathCacheStats {
+                hits: 0,
+                misses: 0,
+                inserts: 0,
+                evictions: 0,
+                oversize: 0,
+                entries: 0,
+                bytes: 0,
+            },
+            seen: [0; PATH_CACHE_ENTRIES],
+            seen_next: 0,
+            hashes: Vec::new(),
+            slots: Vec::new(),
+        })
+    };
+}
+
+fn path_cache_hash(path: &str) -> u64 {
+    const K: u64 = 0x9E37_79B9_7F4A_7C15;
+    let mut h = K ^ path.len() as u64;
+    for chunk in path.as_bytes().chunks(8) {
+        let mut word = [0u8; 8];
+        word[..chunk.len()].copy_from_slice(chunk);
+        h = (h ^ u64::from_le_bytes(word)).wrapping_mul(K);
+        h ^= h >> 29;
+    }
+    h
+}
+
+/// Run `f` on the calling thread's cache. `None` while the thread is shutting down (its
+/// thread-locals are gone): the caller then compiles as if the cache were empty.
+fn with_path_cache<R>(f: impl FnOnce(&mut PathCache) -> R) -> Option<R> {
+    PATH_CACHE.try_with(|cache| f(&mut cache.borrow_mut())).ok()
+}
+
+/// What the cache knows about a path about to be compiled.
+enum PathCacheLookup {
+    /// Compiled before and still held.
+    Hit(Arc<PathIr>),
+    /// Missed again within the last 64 first-time misses: worth lowering and inserting.
+    Admit,
+    /// Not held, and either too long or seen for the first time.
+    Miss,
+}
+
+fn path_cache_lookup(path: &str) -> PathCacheLookup {
+    if path.len() > PATH_CACHE_MAX_PATH_BYTES {
+        return PathCacheLookup::Miss;
+    }
+    let hash = path_cache_hash(path);
+    with_path_cache(|cache| {
+        cache.tick += 1;
+        for (i, _) in cache.hashes.iter().enumerate().filter(|(_, h)| **h == hash) {
+            let entry = &mut cache.slots[i];
+            if *entry.path == *path {
+                entry.used = cache.tick;
+                cache.stats.hits += 1;
+                return PathCacheLookup::Hit(Arc::clone(&entry.ir));
+            }
+        }
+        cache.stats.misses += 1;
+        if cache.seen.contains(&hash) {
+            PathCacheLookup::Admit
+        } else {
+            cache.seen[cache.seen_next] = hash;
+            cache.seen_next = (cache.seen_next + 1) % PATH_CACHE_ENTRIES;
+            PathCacheLookup::Miss
+        }
+    })
+    .unwrap_or(PathCacheLookup::Miss)
+}
+
+/// Add an admitted path (see [`PathCacheLookup::Admit`]), evicting the least recently used
+/// one when the cache is full.
+fn path_cache_insert(path: &str, ir: &Arc<PathIr>) {
+    let bytes = path.len() + ir.heap_bytes();
+    let hash = path_cache_hash(path);
+    with_path_cache(|cache| {
+        if bytes > PATH_CACHE_MAX_ENTRY_BYTES {
+            cache.stats.oversize += 1;
+            return;
+        }
+        cache.tick += 1;
+        let entry = PathCacheEntry {
+            used: cache.tick,
+            bytes,
+            path: path.into(),
+            ir: Arc::clone(ir),
+        };
+        if cache.slots.len() < PATH_CACHE_ENTRIES {
+            if cache.slots.is_empty() {
+                cache.hashes.reserve_exact(PATH_CACHE_ENTRIES);
+                cache.slots.reserve_exact(PATH_CACHE_ENTRIES);
+            }
+            cache.hashes.push(hash);
+            cache.slots.push(entry);
+        } else {
+            let Some((lru, _)) = cache
+                .slots
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, entry)| entry.used)
+            else {
+                return;
+            };
+            cache.stats.evictions += 1;
+            cache.stats.entries -= 1;
+            cache.stats.bytes -= cache.slots[lru].bytes;
+            cache.hashes[lru] = hash;
+            cache.slots[lru] = entry;
+        }
+        cache.stats.inserts += 1;
+        cache.stats.entries += 1;
+        cache.stats.bytes += bytes;
+    });
+}
+
+/// Counters and current size of the calling thread's compiled-path cache.
+#[must_use]
+#[allow(dead_code)] // The standalone binary does not report them.
+pub fn path_cache_stats() -> PathCacheStats {
+    with_path_cache(|cache| cache.stats).unwrap_or_default()
+}
+
+impl FastOperand {
+    fn heap_bytes(&self) -> usize {
+        match self {
+            FastOperand::Current(steps) => {
+                steps.capacity() * std::mem::size_of::<FastStep>()
+                    + steps
+                        .iter()
+                        .map(|step| match step {
+                            FastStep::Key(key) => key.len(),
+                            FastStep::Index(_) => 0,
+                        })
+                        .sum::<usize>()
+            }
+            FastOperand::Const(FastConst::Str(s)) => s.len(),
+            FastOperand::Const(_) => 0,
+        }
+    }
+}
+
+impl FastNode {
+    fn heap_bytes(&self) -> usize {
+        match self {
+            FastNode::Test(test) => {
+                test.lhs.heap_bytes() + test.cmp.as_ref().map_or(0, |(_, rhs)| rhs.heap_bytes())
+            }
+            FastNode::Group(filter) => filter.heap_bytes(),
+            FastNode::Not(node) => std::mem::size_of::<FastNode>() + node.heap_bytes(),
+        }
+    }
+}
+
+impl FastFilter {
+    fn heap_bytes(&self) -> usize {
+        self.groups.capacity() * std::mem::size_of::<Vec<FastNode>>()
+            + self
+                .groups
+                .iter()
+                .map(|group| {
+                    group.capacity() * std::mem::size_of::<FastNode>()
+                        + group.iter().map(FastNode::heap_bytes).sum::<usize>()
+                })
+                .sum::<usize>()
+    }
+}
+
+impl PathIr {
+    /// Heap bytes this path holds (requested sizes), the `Arc` block included.
+    fn heap_bytes(&self) -> usize {
+        2 * std::mem::size_of::<usize>()
+            + std::mem::size_of::<PathIr>()
+            + self.segs.capacity() * std::mem::size_of::<IrSeg>()
+            + self
+                .segs
+                .iter()
+                .map(|seg| match seg {
+                    IrSeg::FullScan | IrSeg::All | IrSeg::Range(_) => 0,
+                    IrSeg::Key(key) => key.len(),
+                    IrSeg::Strings(keys) => {
+                        keys.capacity() * std::mem::size_of::<Box<str>>()
+                            + keys.iter().map(|key| key.len()).sum::<usize>()
+                    }
+                    IrSeg::Indexes { first_text, values } => {
+                        first_text.len() + values.capacity() * std::mem::size_of::<i64>()
+                    }
+                    IrSeg::Filter(filter) => filter.heap_bytes(),
+                })
+                .sum::<usize>()
+    }
+}
+
 pub(crate) fn compile(path: &str) -> Result<Query<'_>, QueryCompilationError> {
     if let Some(steps) = scan_static_path(path) {
         return Ok(Query {
@@ -1395,6 +1765,22 @@ pub(crate) fn compile(path: &str) -> Result<Query<'_>, QueryCompilationError> {
             projection: None,
         });
     }
+    // A path compiled before on this thread, and still in the cache: no pest.
+    let admit = match path_cache_lookup(path) {
+        PathCacheLookup::Hit(ir) => {
+            return Ok(Query {
+                root: QueryRoot::Ir(IrPath {
+                    len: ir.segs.len(),
+                    ir,
+                }),
+                is_static: None,
+                size: None,
+                projection: None,
+            });
+        }
+        PathCacheLookup::Admit => true,
+        PathCacheLookup::Miss => false,
+    };
     const MAX_NESTING_DEPTH: usize = 128;
     if max_bracket_depth(path) > MAX_NESTING_DEPTH {
         return Err(QueryCompilationError {
@@ -1422,7 +1808,20 @@ pub(crate) fn compile(path: &str) -> Result<Query<'_>, QueryCompilationError> {
                 .into_inner();
             match classify_query(&expr, &empty) {
                 QueryClass::Path(root) => Ok(Query {
-                    root: QueryRoot::Pest(root),
+                    // A path compiled for the second time gets its owned form, which
+                    // evaluates without the parse tree and is what the cache keeps. A
+                    // path it cannot express, like one seen once, keeps its pest tree.
+                    root: match admit.then(|| lower_path(&root)).flatten() {
+                        Some(ir) => {
+                            let ir = Arc::new(ir);
+                            path_cache_insert(path, &ir);
+                            QueryRoot::Ir(IrPath {
+                                len: ir.segs.len(),
+                                ir,
+                            })
+                        }
+                        None => QueryRoot::Pest(root),
+                    },
                     is_static: None,
                     size: None,
                     projection: None,
@@ -2030,49 +2429,337 @@ enum FastCmp {
 
 /// One step of a singular `@` query: an object key (`.k`, `['k']`) or an array index (`[n]`).
 #[derive(Debug)]
-enum FastStep<'i> {
-    Key(Cow<'i, str>),
+enum FastStep {
+    Key(Box<str>),
     Index(i64),
+}
+
+/// A scalar literal of a lowered filter, converted once (see `lower_filter_operand`).
+#[derive(Debug)]
+enum FastConst {
+    Integer(i64),
+    Float(f64),
+    Str(Box<str>),
+    Bool(bool),
+    Null,
+    Invalid,
+}
+
+impl FastConst {
+    /// The literal as the interpreter's `evaluate_single_term` yields it. A string is a
+    /// borrowed `Str` whether or not it had escapes; `Str` and `String` compare alike.
+    fn term<'a, 'j, S: SelectValue>(&'a self) -> TermEvaluationResult<'a, 'j, S> {
+        match self {
+            FastConst::Integer(i) => TermEvaluationResult::Integer(*i),
+            FastConst::Float(f) => TermEvaluationResult::Float(*f),
+            FastConst::Str(s) => TermEvaluationResult::Str(s),
+            FastConst::Bool(b) => TermEvaluationResult::Bool(*b),
+            FastConst::Null => TermEvaluationResult::Null,
+            FastConst::Invalid => TermEvaluationResult::Invalid,
+        }
+    }
 }
 
 /// A filter operand the fast path evaluates without the interpreter.
 #[derive(Debug)]
-enum FastOperand<'i, 'j, S: SelectValue> {
+enum FastOperand {
     /// `@` followed by zero or more single-key / single-index steps.
-    Current(Vec<FastStep<'i>>),
-    /// A scalar literal, parsed once per container (number, string, bool, null).
-    Const(TermEvaluationResult<'i, 'j, S>),
+    Current(Vec<FastStep>),
+    /// A scalar literal (number, string, bool, null).
+    Const(FastConst),
 }
 
-/// A `single_filter` lowered once per container: `lhs` alone is an existence test,
-/// `lhs op rhs` is a comparison.
+/// A lowered `single_filter`: `lhs` alone is an existence test, `lhs op rhs` is a
+/// comparison.
 #[derive(Debug)]
-struct FastTest<'i, 'j, S: SelectValue> {
-    lhs: FastOperand<'i, 'j, S>,
-    cmp: Option<(FastCmp, FastOperand<'i, 'j, S>)>,
+struct FastTest {
+    lhs: FastOperand,
+    cmp: Option<(FastCmp, FastOperand)>,
 }
 
 /// One operand of `&&` / `||` in a lowered filter.
 #[derive(Debug)]
-enum FastNode<'i, 'j, S: SelectValue> {
-    Test(FastTest<'i, 'j, S>),
+enum FastNode {
+    Test(FastTest),
     /// A parenthesized filter, `(...)`.
-    Group(FastFilter<'i, 'j, S>),
+    Group(FastFilter),
     /// `!` applied to a test or a parenthesized filter.
-    Not(Box<FastNode<'i, 'j, S>>),
+    Not(Box<FastNode>),
 }
 
 /// A filter whose tests compare singular `@` queries and scalar literals, joined by
-/// `&&`, `||`, `!` and parentheses. It is built once per filtered container ("lowered")
-/// from the parse tree, so evaluating a candidate walks no parse pairs, builds no
-/// sub-query context and re-parses no literal. Anything else (`$`, functions,
-/// arithmetic, methods, regex, set operators, array/object literals, non-singular `@`
-/// queries) is not lowered and the whole filter runs through the interpreter unchanged.
+/// `&&`, `||`, `!` and parentheses, in owned form ("lowered"): evaluating a candidate
+/// walks no parse pairs, builds no sub-query context and re-parses no literal. It is
+/// built once per path when the whole path has an owned form ([`PathIr`]), otherwise once
+/// per filtered container. Anything else (`$`, functions, arithmetic, methods, regex, set
+/// operators, array/object literals, non-singular `@` queries) is not lowered and the
+/// whole filter runs through the interpreter unchanged.
 /// `groups` is the filter in disjunctive form: OR over groups, AND within a group,
 /// which is exactly the AND-before-OR precedence of `evaluate_filter`.
 #[derive(Debug)]
-struct FastFilter<'i, 'j, S: SelectValue> {
-    groups: Vec<Vec<FastNode<'i, 'j, S>>>,
+struct FastFilter {
+    groups: Vec<Vec<FastNode>>,
+}
+
+/// Lower one filter operand (an `arith_expr`) when it is a bare `@` query made of single
+/// keys / single indexes, or a scalar literal. The literal is converted exactly as
+/// `evaluate_single_term` converts it. `None` keeps the filter on the interpreter.
+fn lower_filter_operand(expr: Pair<'_, Rule>) -> Option<FastOperand> {
+    // arith_expr -> one arith_term -> one arith_factor -> one primary: no arithmetic
+    // operator, no unary sign, no method / `~` suffix, no parentheses.
+    let mut terms = expr.into_inner();
+    let term = terms.next()?;
+    if terms.next().is_some() {
+        return None;
+    }
+    let mut factors = term.into_inner();
+    let factor = factors.next()?;
+    if factors.next().is_some() {
+        return None;
+    }
+    let mut prims = factor.into_inner();
+    let prim = prims.next()?;
+    if prims.next().is_some() {
+        return None;
+    }
+    match prim.as_rule() {
+        Rule::from_current => {
+            let mut steps = Vec::new();
+            if let Some(root) = prim.into_inner().next() {
+                let segs = root.into_inner();
+                steps.reserve_exact(segs.clone().count());
+                for seg in segs {
+                    let step = match seg.as_rule() {
+                        Rule::literal => FastStep::Key(seg.as_str().into()),
+                        Rule::string_list => {
+                            let mut names = seg.into_inner();
+                            let name = names.next()?;
+                            if names.next().is_some() {
+                                return None;
+                            }
+                            FastStep::Key(unescape_string_value(name).into())
+                        }
+                        Rule::numbers_list => {
+                            let mut indexes = seg.into_inner();
+                            let index = indexes.next()?;
+                            if indexes.next().is_some() {
+                                return None;
+                            }
+                            FastStep::Index(parse_index(index.as_str()))
+                        }
+                        // `..`, `*`, ranges and nested filters are not singular.
+                        _ => return None,
+                    };
+                    steps.push(step);
+                }
+            }
+            Some(FastOperand::Current(steps))
+        }
+        Rule::decimal => Some(FastOperand::Const(
+            if let Ok(i) = prim.as_str().parse::<i64>() {
+                FastConst::Integer(i)
+            } else if let Ok(f) = prim.as_str().parse::<f64>() {
+                FastConst::Float(f)
+            } else {
+                FastConst::Invalid
+            },
+        )),
+        Rule::boolean_true => Some(FastOperand::Const(FastConst::Bool(true))),
+        Rule::boolean_false => Some(FastOperand::Const(FastConst::Bool(false))),
+        Rule::null => Some(FastOperand::Const(FastConst::Null)),
+        Rule::string_value | Rule::string_value_escape_1 | Rule::string_value_escape_2 => Some(
+            FastOperand::Const(FastConst::Str(unescape_string_value(prim).into())),
+        ),
+        // `$` operands, functions, array/object literals: interpreter.
+        _ => None,
+    }
+}
+
+/// Lower a `single_filter`: a comparison with one of `> >= < <= == !=` between two
+/// lowerable operands, or an existence test on a lowerable `@` query.
+fn lower_single_filter(single: Pair<'_, Rule>) -> Option<FastTest> {
+    let mut inner = single.into_inner();
+    let lhs = lower_filter_operand(inner.next()?)?;
+    let Some(op) = inner.next() else {
+        // A bare literal used as a test keeps the interpreter's truthiness rules.
+        return matches!(lhs, FastOperand::Current(_)).then_some(FastTest { lhs, cmp: None });
+    };
+    let cmp = match op.as_rule() {
+        Rule::gt => FastCmp::Gt,
+        Rule::ge => FastCmp::Ge,
+        Rule::lt => FastCmp::Lt,
+        Rule::le => FastCmp::Le,
+        Rule::eq => FastCmp::Eq,
+        Rule::ne => FastCmp::Ne,
+        _ => return None,
+    };
+    let rhs = lower_filter_operand(inner.next()?)?;
+    Some(FastTest {
+        lhs,
+        cmp: Some((cmp, rhs)),
+    })
+}
+
+/// Lower one operand of `&&` / `||` (see `evaluate_filter_operand`).
+fn lower_filter_node(part: Pair<'_, Rule>) -> Option<FastNode> {
+    match part.as_rule() {
+        Rule::single_filter => Some(FastNode::Test(lower_single_filter(part)?)),
+        Rule::filter => {
+            let mut filter = lower_filter(&part)?;
+            // `(test)` is the test: no group around a single operand.
+            if let [group] = filter.groups.as_mut_slice() {
+                if group.len() == 1 {
+                    return group.pop();
+                }
+            }
+            Some(FastNode::Group(filter))
+        }
+        Rule::negation => Some(FastNode::Not(Box::new(lower_filter_node(
+            part.into_inner().next()?,
+        )?))),
+        _ => None,
+    }
+}
+
+/// Lower a whole `filter`. `None` if any part needs the interpreter.
+fn lower_filter(filter: &Pair<'_, Rule>) -> Option<FastFilter> {
+    // Most filters are one test: start both vectors at one element.
+    let mut groups: Vec<Vec<FastNode>> = Vec::with_capacity(1);
+    let mut group = Vec::with_capacity(1);
+    for part in filter.clone().into_inner() {
+        match part.as_rule() {
+            Rule::and => {}
+            Rule::or => groups.push(std::mem::replace(&mut group, Vec::with_capacity(1))),
+            _ => group.push(lower_filter_node(part)?),
+        }
+    }
+    groups.push(group);
+    if groups.iter().any(Vec::is_empty) {
+        return None;
+    }
+    Some(FastFilter { groups })
+}
+
+/// Lower a slice to the bounds `calc_range` computes from it.
+fn lower_range(range: Pair<'_, Rule>) -> Option<IrRange> {
+    let spec = range.into_inner().next()?;
+    let rule = spec.as_rule();
+    let mut it = spec.into_inner();
+    let (start, end) = match rule {
+        Rule::right_range => (None, Some(parse_index(it.next()?.as_str()))),
+        Rule::all_range => (None, None),
+        Rule::left_range => (Some(parse_index(it.next()?.as_str())), None),
+        Rule::full_range => {
+            let start = parse_index(it.next()?.as_str());
+            (Some(start), Some(parse_index(it.next()?.as_str())))
+        }
+        _ => return None,
+    };
+    let step = it.next().map_or(1, |s| parse_step(s.as_str()));
+    Some(IrRange { start, end, step })
+}
+
+/// Lower the segments of a compiled path to their owned form, one segment for one pest
+/// `root` child. `None` when a filter needs the interpreter (or a segment is not one the
+/// interpreter handles): the path then keeps its pest tree.
+fn lower_path(root: &Pairs<'_, Rule>) -> Option<PathIr> {
+    let mut segs = Vec::with_capacity(root.clone().count());
+    for seg in root.clone() {
+        segs.push(match seg.as_rule() {
+            Rule::full_scan => IrSeg::FullScan,
+            Rule::all => IrSeg::All,
+            Rule::literal => IrSeg::Key(seg.as_str().into()),
+            Rule::string_list => IrSeg::Strings(
+                seg.into_inner()
+                    .map(|name| unescape_string_value(name).into())
+                    .collect(),
+            ),
+            Rule::numbers_list => {
+                let mut indexes = seg.into_inner();
+                let first_text: Box<str> = indexes.next()?.as_str().into();
+                let mut values = vec![parse_index(&first_text)];
+                values.extend(indexes.map(|index| parse_index(index.as_str())));
+                IrSeg::Indexes { first_text, values }
+            }
+            Rule::numbers_range => IrSeg::Range(lower_range(seg)?),
+            Rule::filter => IrSeg::Filter(lower_filter(&seg)?),
+            _ => return None,
+        });
+    }
+    Some(PathIr { segs })
+}
+
+/// Resolve a singular `@` query against a candidate with direct key / index lookups.
+/// Mirrors `calc_literal`, `calc_strings` and `calc_indexes` for a single name/index.
+fn fast_resolve<'j, S: SelectValue>(
+    steps: &[FastStep],
+    json: &ValueRef<'j, S>,
+) -> Option<ValueRef<'j, S>> {
+    let mut cur = json.clone();
+    for step in steps {
+        cur = match step {
+            FastStep::Key(key) => value_ref_get_key!(cur, key.as_ref())?,
+            FastStep::Index(i) => {
+                if cur.get_type() != SelectValueType::Array {
+                    return None;
+                }
+                let n = cur.len()?;
+                value_ref_get_index!(cur, calc_abs_index(*i, n))?
+            }
+        };
+    }
+    Some(cur)
+}
+
+fn fast_operand<'a, 'j, S: SelectValue>(
+    operand: &'a FastOperand,
+    json: &ValueRef<'j, S>,
+) -> TermEvaluationResult<'a, 'j, S> {
+    match operand {
+        FastOperand::Const(c) => c.term(),
+        FastOperand::Current(steps) => match fast_resolve(steps, json) {
+            Some(v) => TermEvaluationResult::Value(v),
+            None => TermEvaluationResult::Invalid,
+        },
+    }
+}
+
+fn fast_test<S: SelectValue>(test: &FastTest, json: &ValueRef<'_, S>) -> bool {
+    match &test.cmp {
+        // Existence: any selected node counts (`path_exists`).
+        None => match &test.lhs {
+            FastOperand::Current(steps) => fast_resolve(steps, json).is_some(),
+            FastOperand::Const(_) => false, // not lowered
+        },
+        Some((cmp, rhs)) => {
+            let lhs = fast_operand(&test.lhs, json);
+            let rhs = fast_operand(rhs, json);
+            match cmp {
+                FastCmp::Gt => lhs.gt(&rhs),
+                FastCmp::Ge => lhs.ge(&rhs),
+                FastCmp::Lt => lhs.lt(&rhs),
+                FastCmp::Le => lhs.le(&rhs),
+                FastCmp::Eq => lhs.eq(&rhs),
+                FastCmp::Ne => lhs.ne(&rhs),
+            }
+        }
+    }
+}
+
+fn fast_node<S: SelectValue>(node: &FastNode, json: &ValueRef<'_, S>) -> bool {
+    match node {
+        FastNode::Test(test) => fast_test(test, json),
+        FastNode::Group(filter) => fast_filter(filter, json),
+        FastNode::Not(node) => !fast_node(node, json),
+    }
+}
+
+/// Evaluate a lowered filter on one candidate: OR over groups, AND within a group.
+fn fast_filter<S: SelectValue>(filter: &FastFilter, json: &ValueRef<'_, S>) -> bool {
+    filter
+        .groups
+        .iter()
+        .any(|group| group.iter().all(|node| fast_node(node, json)))
 }
 
 /* This struct is used to calculate a json path on a json object.
@@ -2349,11 +3036,7 @@ impl<'i, UPTG: UserPathTrackerGenerator> PathCalculator<'i, UPTG> {
     }
 
     fn calc_abs_index(i: i64, n: usize) -> usize {
-        if i >= 0 {
-            (i as usize).min(n)
-        } else {
-            (i + n as i64).max(0) as usize
-        }
+        calc_abs_index(i, n)
     }
 
     /// Parse a string as i64, saturating to i64::MAX or i64::MIN on overflow
@@ -2368,7 +3051,7 @@ impl<'i, UPTG: UserPathTrackerGenerator> PathCalculator<'i, UPTG> {
     /// grammar (`pos_number` rule) guarantees only ASCII digits reach here, so
     /// overflow is the only reason parsing can fail.
     fn parse_step(s: &str) -> usize {
-        s.parse::<usize>().unwrap_or(usize::MAX)
+        parse_step(s)
     }
 
     fn calc_indexes<'j: 'i, 'k, 'l, S: SelectValue>(
@@ -2895,218 +3578,6 @@ impl<'i, UPTG: UserPathTrackerGenerator> PathCalculator<'i, UPTG> {
         first_result
     }
 
-    /// Lower one filter operand (an `arith_expr`) when it is a bare `@` query made of
-    /// single keys / single indexes, or a scalar literal. The literal is converted exactly
-    /// as `evaluate_single_term` converts it. `None` keeps the filter on the interpreter.
-    fn lower_filter_operand<'j, S: SelectValue>(
-        expr: Pair<'i, Rule>,
-    ) -> Option<FastOperand<'i, 'j, S>> {
-        // arith_expr -> one arith_term -> one arith_factor -> one primary: no arithmetic
-        // operator, no unary sign, no method / `~` suffix, no parentheses.
-        let mut terms = expr.into_inner();
-        let term = terms.next()?;
-        if terms.next().is_some() {
-            return None;
-        }
-        let mut factors = term.into_inner();
-        let factor = factors.next()?;
-        if factors.next().is_some() {
-            return None;
-        }
-        let mut prims = factor.into_inner();
-        let prim = prims.next()?;
-        if prims.next().is_some() {
-            return None;
-        }
-        match prim.as_rule() {
-            Rule::from_current => {
-                let mut steps = Vec::new();
-                if let Some(root) = prim.into_inner().next() {
-                    for seg in root.into_inner() {
-                        let step = match seg.as_rule() {
-                            Rule::literal => FastStep::Key(Cow::Borrowed(seg.as_str())),
-                            Rule::string_list => {
-                                let mut names = seg.into_inner();
-                                let name = names.next()?;
-                                if names.next().is_some() {
-                                    return None;
-                                }
-                                FastStep::Key(unescape_string_value(name))
-                            }
-                            Rule::numbers_list => {
-                                let mut indexes = seg.into_inner();
-                                let index = indexes.next()?;
-                                if indexes.next().is_some() {
-                                    return None;
-                                }
-                                FastStep::Index(Self::parse_index(index.as_str()))
-                            }
-                            // `..`, `*`, ranges and nested filters are not singular.
-                            _ => return None,
-                        };
-                        steps.push(step);
-                    }
-                }
-                Some(FastOperand::Current(steps))
-            }
-            Rule::decimal => Some(FastOperand::Const(
-                if let Ok(i) = prim.as_str().parse::<i64>() {
-                    TermEvaluationResult::Integer(i)
-                } else if let Ok(f) = prim.as_str().parse::<f64>() {
-                    TermEvaluationResult::Float(f)
-                } else {
-                    TermEvaluationResult::Invalid
-                },
-            )),
-            Rule::boolean_true => Some(FastOperand::Const(TermEvaluationResult::Bool(true))),
-            Rule::boolean_false => Some(FastOperand::Const(TermEvaluationResult::Bool(false))),
-            Rule::null => Some(FastOperand::Const(TermEvaluationResult::Null)),
-            Rule::string_value | Rule::string_value_escape_1 | Rule::string_value_escape_2 => {
-                Some(FastOperand::Const(match unescape_string_value(prim) {
-                    Cow::Borrowed(s) => TermEvaluationResult::Str(s),
-                    Cow::Owned(s) => TermEvaluationResult::String(s),
-                }))
-            }
-            // `$` operands, functions, array/object literals: interpreter.
-            _ => None,
-        }
-    }
-
-    /// Lower a `single_filter`: a comparison with one of `> >= < <= == !=` between two
-    /// lowerable operands, or an existence test on a lowerable `@` query.
-    fn lower_single_filter<'j, S: SelectValue>(
-        single: Pair<'i, Rule>,
-    ) -> Option<FastTest<'i, 'j, S>> {
-        let mut inner = single.into_inner();
-        let lhs = Self::lower_filter_operand(inner.next()?)?;
-        let Some(op) = inner.next() else {
-            // A bare literal used as a test keeps the interpreter's truthiness rules.
-            return matches!(lhs, FastOperand::Current(_)).then_some(FastTest { lhs, cmp: None });
-        };
-        let cmp = match op.as_rule() {
-            Rule::gt => FastCmp::Gt,
-            Rule::ge => FastCmp::Ge,
-            Rule::lt => FastCmp::Lt,
-            Rule::le => FastCmp::Le,
-            Rule::eq => FastCmp::Eq,
-            Rule::ne => FastCmp::Ne,
-            _ => return None,
-        };
-        let rhs = Self::lower_filter_operand(inner.next()?)?;
-        Some(FastTest {
-            lhs,
-            cmp: Some((cmp, rhs)),
-        })
-    }
-
-    /// Lower one operand of `&&` / `||` (see `evaluate_filter_operand`).
-    fn lower_filter_node<'j, S: SelectValue>(part: Pair<'i, Rule>) -> Option<FastNode<'i, 'j, S>> {
-        match part.as_rule() {
-            Rule::single_filter => Some(FastNode::Test(Self::lower_single_filter(part)?)),
-            Rule::filter => Some(FastNode::Group(Self::lower_filter(&part)?)),
-            Rule::negation => Some(FastNode::Not(Box::new(Self::lower_filter_node(
-                part.into_inner().next()?,
-            )?))),
-            _ => None,
-        }
-    }
-
-    /// Lower a whole `filter`, once per filtered container. `None` if any part needs the
-    /// interpreter.
-    fn lower_filter<'j, S: SelectValue>(filter: &Pair<'i, Rule>) -> Option<FastFilter<'i, 'j, S>> {
-        let mut groups: Vec<Vec<FastNode<'i, 'j, S>>> = Vec::new();
-        let mut group = Vec::new();
-        for part in filter.clone().into_inner() {
-            match part.as_rule() {
-                Rule::and => {}
-                Rule::or => groups.push(std::mem::take(&mut group)),
-                _ => group.push(Self::lower_filter_node(part)?),
-            }
-        }
-        groups.push(group);
-        if groups.iter().any(Vec::is_empty) {
-            return None;
-        }
-        Some(FastFilter { groups })
-    }
-
-    /// Resolve a singular `@` query against a candidate with direct key / index lookups.
-    /// Mirrors `calc_literal`, `calc_strings` and `calc_indexes` for a single name/index.
-    fn fast_resolve<'j, S: SelectValue>(
-        steps: &[FastStep<'i>],
-        json: &ValueRef<'j, S>,
-    ) -> Option<ValueRef<'j, S>> {
-        let mut cur = json.clone();
-        for step in steps {
-            cur = match step {
-                FastStep::Key(key) => value_ref_get_key!(cur, key.as_ref())?,
-                FastStep::Index(i) => {
-                    if cur.get_type() != SelectValueType::Array {
-                        return None;
-                    }
-                    let n = cur.len()?;
-                    value_ref_get_index!(cur, Self::calc_abs_index(*i, n))?
-                }
-            };
-        }
-        Some(cur)
-    }
-
-    fn fast_operand<'a, 'j, S: SelectValue>(
-        operand: &'a FastOperand<'i, 'j, S>,
-        json: &ValueRef<'j, S>,
-    ) -> Cow<'a, TermEvaluationResult<'i, 'j, S>> {
-        match operand {
-            FastOperand::Const(c) => Cow::Borrowed(c),
-            FastOperand::Current(steps) => Cow::Owned(match Self::fast_resolve(steps, json) {
-                Some(v) => TermEvaluationResult::Value(v),
-                None => TermEvaluationResult::Invalid,
-            }),
-        }
-    }
-
-    fn fast_test<'j, S: SelectValue>(test: &FastTest<'i, 'j, S>, json: &ValueRef<'j, S>) -> bool {
-        match &test.cmp {
-            // Existence: any selected node counts (`path_exists`).
-            None => match &test.lhs {
-                FastOperand::Current(steps) => Self::fast_resolve(steps, json).is_some(),
-                FastOperand::Const(_) => false, // not lowered
-            },
-            Some((cmp, rhs)) => {
-                let lhs = Self::fast_operand(&test.lhs, json);
-                let rhs = Self::fast_operand(rhs, json);
-                let (lhs, rhs): (&TermEvaluationResult<'i, 'j, S>, _) = (&lhs, &rhs);
-                match cmp {
-                    FastCmp::Gt => lhs.gt(rhs),
-                    FastCmp::Ge => lhs.ge(rhs),
-                    FastCmp::Lt => lhs.lt(rhs),
-                    FastCmp::Le => lhs.le(rhs),
-                    FastCmp::Eq => lhs.eq(rhs),
-                    FastCmp::Ne => lhs.ne(rhs),
-                }
-            }
-        }
-    }
-
-    fn fast_node<'j, S: SelectValue>(node: &FastNode<'i, 'j, S>, json: &ValueRef<'j, S>) -> bool {
-        match node {
-            FastNode::Test(test) => Self::fast_test(test, json),
-            FastNode::Group(filter) => Self::fast_filter(filter, json),
-            FastNode::Not(node) => !Self::fast_node(node, json),
-        }
-    }
-
-    /// Evaluate a lowered filter on one candidate: OR over groups, AND within a group.
-    fn fast_filter<'j, S: SelectValue>(
-        filter: &FastFilter<'i, 'j, S>,
-        json: &ValueRef<'j, S>,
-    ) -> bool {
-        filter
-            .groups
-            .iter()
-            .any(|group| group.iter().all(|node| Self::fast_node(node, json)))
-    }
-
     fn populate_path_tracker(pt: &PathTracker<'_, '_>, upt: &mut UPTG::PT) {
         if let Some(parent) = pt.parent {
             Self::populate_path_tracker(parent, upt)
@@ -3171,7 +3642,7 @@ impl<'i, UPTG: UserPathTrackerGenerator> PathCalculator<'i, UPTG> {
                         {
                             // Classify the filter once for this container; candidates of a
                             // lowered filter never touch the parse tree again.
-                            let fast = Self::lower_filter(&curr);
+                            let fast = lower_filter(&curr);
                             if fast.is_none() && json.len().is_some_and(|len| len > 1) {
                                 calc_data.root_cache.get_or_insert_with(Default::default);
                             }
@@ -3193,7 +3664,7 @@ impl<'i, UPTG: UserPathTrackerGenerator> PathCalculator<'i, UPTG> {
                                     let v = item.value();
                                     trace_user_data!("calc_internal v {:?}", &v);
                                     let keep = match &fast {
-                                        Some(fast) => Self::fast_filter(fast, &v),
+                                        Some(fast) => fast_filter(fast, &v),
                                         None => self.evaluate_filter(
                                             curr.clone().into_inner(),
                                             v.clone(),
@@ -3216,7 +3687,7 @@ impl<'i, UPTG: UserPathTrackerGenerator> PathCalculator<'i, UPTG> {
                                     let v = item.value();
                                     trace_user_data!("calc_internal v {:?}", &v);
                                     let keep = match &fast {
-                                        Some(fast) => Self::fast_filter(fast, &v),
+                                        Some(fast) => fast_filter(fast, &v),
                                         None => self.evaluate_filter(
                                             curr.clone().into_inner(),
                                             v.clone(),
@@ -3325,7 +3796,227 @@ impl<'i, UPTG: UserPathTrackerGenerator> PathCalculator<'i, UPTG> {
         match root {
             QueryRoot::Pest(root) => self.calc_with_paths_on_root(json, root.clone()),
             QueryRoot::Static(steps) => self.calc_static(steps, json).into_iter().collect(),
+            QueryRoot::Ir(path) => self.calc_with_paths_on_ir(json, path),
         }
+    }
+
+    /// `calc_with_paths_on_root` for a path in owned form.
+    pub fn calc_with_paths_on_ir<'j, S: SelectValue>(
+        &self,
+        json: ValueRef<'j, S>,
+        path: &IrPath,
+    ) -> Vec<CalculationResult<'j, S, UPTG::PT>> {
+        let mut results = Vec::new();
+        let tracker = self
+            .tracker_generator
+            .as_ref()
+            .map(|_| create_empty_tracker());
+        let _ = self.calc_ir(path.segs(), json, tracker, &mut |matched| {
+            results.push(matched);
+            ControlFlow::Continue(())
+        });
+        results
+    }
+
+    /// `visit_with_paths_on_root` for a path in owned form.
+    #[allow(dead_code)] // The standalone binary only uses the collecting API.
+    pub fn visit_with_paths_on_ir<'j, S: SelectValue, B>(
+        &self,
+        json: ValueRef<'j, S>,
+        path: &IrPath,
+        visit: &mut impl FnMut(CalculationResult<'j, S, UPTG::PT>) -> ControlFlow<B>,
+    ) -> ControlFlow<B> {
+        let mut outcome = ControlFlow::Continue(());
+        let tracker = self
+            .tracker_generator
+            .as_ref()
+            .map(|_| create_empty_tracker());
+        let _ = self.calc_ir(
+            path.segs(),
+            json,
+            tracker,
+            &mut |matched| match visit(matched) {
+                ControlFlow::Continue(()) => ControlFlow::Continue(()),
+                ControlFlow::Break(value) => {
+                    outcome = ControlFlow::Break(value);
+                    ControlFlow::Break(())
+                }
+            },
+        );
+        outcome
+    }
+
+    /// `calc_full_scan` for a path in owned form.
+    fn calc_ir_full_scan<'j, 'k, 'l, S: SelectValue, F>(
+        &self,
+        segs: &[IrSeg],
+        json: ValueRef<'j, S>,
+        path_tracker: Option<PathTracker<'l, 'k>>,
+        emit: &mut F,
+    ) -> ControlFlow<()>
+    where
+        F: FnMut(CalculationResult<'j, S, UPTG::PT>) -> ControlFlow<()>,
+    {
+        // As in `calc_full_scan`: the selectors after `..` match nothing on a scalar, so
+        // skip scalar descendants.
+        match json.get_type() {
+            SelectValueType::Object => {
+                for (key, val) in value_ref_items!(json) {
+                    if !matches!(
+                        val.get_type(),
+                        SelectValueType::Object | SelectValueType::Array
+                    ) {
+                        continue;
+                    }
+                    let path_tracker = path_tracker.as_ref().map(|pt| create_str_tracker(key, pt));
+                    self.calc_ir(segs, val.clone(), path_tracker.clone(), emit)?;
+                    self.calc_ir_full_scan(segs, val, path_tracker, emit)?;
+                }
+            }
+            SelectValueType::Array => {
+                for (i, v) in value_ref_values!(json).enumerate() {
+                    if !matches!(
+                        v.get_type(),
+                        SelectValueType::Object | SelectValueType::Array
+                    ) {
+                        continue;
+                    }
+                    let path_tracker = path_tracker.as_ref().map(|pt| create_index_tracker(i, pt));
+                    self.calc_ir(segs, v.clone(), path_tracker.clone(), emit)?;
+                    self.calc_ir_full_scan(segs, v, path_tracker, emit)?;
+                }
+            }
+            _ => {}
+        }
+        ControlFlow::Continue(())
+    }
+
+    /// `calc_internal` for a path in owned form: the same nodes, in the same order, with
+    /// the same path trackers, as the interpreter selects on the pest tree the segments
+    /// were lowered from. Each arm mirrors the interpreter function named beside it.
+    fn calc_ir<'j, 'k, 'l, S: SelectValue, F>(
+        &self,
+        segs: &[IrSeg],
+        json: ValueRef<'j, S>,
+        path_tracker: Option<PathTracker<'l, 'k>>,
+        emit: &mut F,
+    ) -> ControlFlow<()>
+    where
+        F: FnMut(CalculationResult<'j, S, UPTG::PT>) -> ControlFlow<()>,
+    {
+        let Some((curr, segs)) = segs.split_first() else {
+            return emit(CalculationResult {
+                res: json,
+                path_tracker: path_tracker.map(|pt| self.generate_path(pt)),
+            });
+        };
+        match curr {
+            IrSeg::FullScan => {
+                self.calc_ir(segs, json.clone(), path_tracker.clone(), emit)?;
+                self.calc_ir_full_scan(segs, json, path_tracker, emit)?;
+            }
+            // calc_all
+            IrSeg::All => match json.get_type() {
+                SelectValueType::Object => {
+                    for (key, val) in value_ref_items!(json) {
+                        let new_tracker =
+                            path_tracker.as_ref().map(|pt| create_str_tracker(key, pt));
+                        self.calc_ir(segs, val, new_tracker, emit)?;
+                    }
+                }
+                SelectValueType::Array => {
+                    for (i, v) in value_ref_values!(json).enumerate() {
+                        let new_tracker =
+                            path_tracker.as_ref().map(|pt| create_index_tracker(i, pt));
+                        self.calc_ir(segs, v, new_tracker, emit)?;
+                    }
+                }
+                _ => {}
+            },
+            // calc_literal
+            IrSeg::Key(key) => {
+                if let Some(val) = value_ref_get_key!(json, key) {
+                    let new_tracker = path_tracker
+                        .as_ref()
+                        .map(|pt| create_str_tracker(Cow::Borrowed(&**key), pt));
+                    self.calc_ir(segs, val, new_tracker, emit)?;
+                }
+            }
+            // calc_strings
+            IrSeg::Strings(keys) => {
+                for key in keys {
+                    if let Some(val) = value_ref_get_key!(json, key) {
+                        let new_tracker = path_tracker
+                            .as_ref()
+                            .map(|pt| create_str_tracker(Cow::Borrowed(&**key), pt));
+                        self.calc_ir(segs, val, new_tracker, emit)?;
+                    }
+                }
+            }
+            // calc_indexes
+            IrSeg::Indexes { values, .. } => {
+                if json.get_type() != SelectValueType::Array {
+                    return ControlFlow::Continue(());
+                }
+                let Some(n) = json.len() else {
+                    return ControlFlow::Continue(());
+                };
+                for value in values {
+                    let i = calc_abs_index(*value, n);
+                    if let Some(e) = value_ref_get_index!(json, i) {
+                        let new_tracker =
+                            path_tracker.as_ref().map(|pt| create_index_tracker(i, pt));
+                        self.calc_ir(segs, e, new_tracker, emit)?;
+                    }
+                }
+            }
+            // calc_range
+            IrSeg::Range(range) => {
+                if json.get_type() != SelectValueType::Array {
+                    return ControlFlow::Continue(());
+                }
+                let Some(n) = json.len() else {
+                    return ControlFlow::Continue(());
+                };
+                let start = range.start.map_or(0, |i| calc_abs_index(i, n));
+                let end = range.end.map_or(n, |i| calc_abs_index(i, n));
+                for i in (start..end).step_by(range.step) {
+                    if let Some(e) = value_ref_get_index!(json, i) {
+                        let new_tracker =
+                            path_tracker.as_ref().map(|pt| create_index_tracker(i, pt));
+                        self.calc_ir(segs, e, new_tracker, emit)?;
+                    }
+                }
+            }
+            // The `Rule::filter` arm of calc_internal, for a lowered filter.
+            IrSeg::Filter(filter) => {
+                let json_type = json.get_type();
+                if json_type == SelectValueType::Array || json_type == SelectValueType::Object {
+                    let unified_iter = if json_type == SelectValueType::Object {
+                        UnifiedIter::Object(value_ref_items!(json))
+                    } else {
+                        UnifiedIter::Array(value_ref_values!(json).enumerate())
+                    };
+                    if let Some(pt) = path_tracker {
+                        for item in unified_iter {
+                            let v = item.value();
+                            if fast_filter(filter, &v) {
+                                let new_tracker = Some(item.create_tracker(&pt));
+                                self.calc_ir(segs, v, new_tracker, emit)?;
+                            }
+                        }
+                    } else {
+                        for item in unified_iter {
+                            let v = item.value();
+                            if fast_filter(filter, &v) {
+                                self.calc_ir(segs, v, None, emit)?;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        ControlFlow::Continue(())
     }
 
     /// Walk a static path with direct key / index lookups: the same nodes, in the same
@@ -3701,5 +4392,272 @@ mod json_path_compiler_tests {
 
         let query = compile("$.[\"foo\"].bar[1]");
         assert_eq!(query.unwrap().size(), 3);
+    }
+}
+
+#[cfg(test)]
+mod path_cache_tests {
+    use super::{
+        compile, path_cache_stats, QueryRoot, PATH_CACHE_ENTRIES, PATH_CACHE_MAX_ENTRY_BYTES,
+        PATH_CACHE_MAX_PATH_BYTES,
+    };
+    use serde_json::{json, Value};
+
+    // Each test runs on its own thread, so each starts with an empty cache.
+
+    fn doc() -> Value {
+        json!({"items": [
+            {"qty": 1, "name": "a", "k y": 1},
+            {"qty": 7, "name": "b"},
+            {"qty": 9, "name": "c"}
+        ]})
+    }
+
+    fn calc<'j>(q: &super::Query<'_>, doc: &'j Value) -> Vec<super::ValueRef<'j, Value>> {
+        super::PathCalculator::<super::DummyTrackerGenerator>::create(q).calc(doc)
+    }
+
+    fn get(path: &str, doc: &Value) -> Vec<Value> {
+        calc(&compile(path).unwrap(), doc)
+            .into_iter()
+            .map(|v| v.inner_cloned())
+            .collect()
+    }
+
+    #[test]
+    fn a_path_enters_on_its_second_compile_and_hits_from_the_third() {
+        let doc = doc();
+        let path = "$.items[?(@.qty>5)].name";
+        // First sight: the pest tree, nothing built for the cache.
+        assert!(matches!(compile(path).unwrap().root, QueryRoot::Pest(_)));
+        assert_eq!(get(path, &doc), vec![json!("b"), json!("c")]);
+        let second = path_cache_stats();
+        assert_eq!((second.hits, second.misses, second.inserts), (0, 2, 1));
+        for _ in 0..3 {
+            assert!(matches!(compile(path).unwrap().root, QueryRoot::Ir(_)));
+            assert_eq!(get(path, &doc), vec![json!("b"), json!("c")]);
+        }
+        let later = path_cache_stats();
+        assert_eq!((later.hits, later.misses, later.inserts), (6, 2, 1));
+        assert_eq!((later.entries, later.bytes), (1, second.bytes));
+    }
+
+    #[test]
+    fn a_path_compiled_once_is_never_lowered() {
+        let doc = doc();
+        for i in 0..1000 {
+            let path = format!("$.items[?(@.qty>{i})].name");
+            assert!(matches!(compile(&path).unwrap().root, QueryRoot::Pest(_)));
+            assert_eq!(
+                get(&path, &doc).len(),
+                [1, 7, 9].iter().filter(|q| **q > i).count()
+            );
+        }
+        let stats = path_cache_stats();
+        // Two compiles of each path in a row: the second is admitted.
+        assert_eq!((stats.hits, stats.misses, stats.inserts), (0, 2000, 1000));
+        let before = path_cache_stats();
+        for i in 1000..2000 {
+            let path = format!("$.items[?(@.qty>{i})].name");
+            assert!(matches!(compile(&path).unwrap().root, QueryRoot::Pest(_)));
+        }
+        let after = path_cache_stats();
+        assert_eq!(after.misses - before.misses, 1000);
+        assert_eq!(
+            (after.inserts, after.entries),
+            (before.inserts, before.entries)
+        );
+    }
+
+    #[test]
+    fn static_paths_projections_and_errors_stay_out() {
+        let doc = doc();
+        assert_eq!(get("$.items[1].name", &doc), vec![json!("b")]);
+        assert!(compile("$.items.length()").unwrap().is_projection());
+        assert!(compile("$.items[?(@.qty>").is_err());
+        assert!(compile("$.items[?(@.qty>").is_err());
+        // An interpreted filter (`$` operand) keeps its pest tree and is not cached.
+        let q = compile("$.items[?(@.qty>$.items[0].qty)].name").unwrap();
+        assert!(matches!(q.root, QueryRoot::Pest(_)));
+        let stats = path_cache_stats();
+        assert_eq!((stats.hits, stats.inserts, stats.entries), (0, 0, 0));
+    }
+
+    #[test]
+    fn spellings_of_one_path_are_separate_entries() {
+        let doc = doc();
+        let spellings = [
+            "$.items[?(@.qty>5)].name",
+            "$.items[?(@.qty > 5)].name",
+            "$.items[?( @.qty>5 )].name",
+            "$.items[?@.qty>5].name",
+            "$.items[?(@['qty']>5)].name",
+            "$.items[?(@[\"qty\"]>5)].name",
+            "$.items[?(@.qty>5)]['name']",
+            "$.items[?(@.qty>5)][\"name\"]",
+            "$['items'][?(@.qty>5)].name",
+            "$ .items[?(@.qty>5)].name",
+        ];
+        for round in 0..4usize {
+            for path in spellings {
+                assert_eq!(get(path, &doc), vec![json!("b"), json!("c")], "{path}");
+            }
+            // Round 0 is every spelling's first sight, round 1 inserts it, then hits.
+            let stats = path_cache_stats();
+            assert_eq!(stats.entries, if round == 0 { 0 } else { spellings.len() });
+            assert_eq!(
+                stats.hits as usize,
+                round.saturating_sub(1) * spellings.len()
+            );
+        }
+        // One byte apart is another path with another result.
+        assert_eq!(
+            get("$.items[?(@.qty>6)].name", &doc),
+            vec![json!("b"), json!("c")]
+        );
+        assert_eq!(get("$.items[?(@.qty>7)].name", &doc), vec![json!("c")]);
+        assert_eq!(
+            get("$.items[?(@.qty>=7)].name", &doc),
+            vec![json!("b"), json!("c")]
+        );
+        assert_eq!(get("$.items[?(@.qty<7)].name", &doc), vec![json!("a")]);
+        // A quoted key is the key as written; `.k y` is not that key.
+        assert_eq!(get("$.items[?(@['k y']==1)].name", &doc), vec![json!("a")]);
+        assert_eq!(get("$.items[*]['k y']", &doc), vec![json!(1)]);
+    }
+
+    #[test]
+    fn the_cache_is_bounded_and_evicts() {
+        let doc = doc();
+        let capacity = PATH_CACHE_ENTRIES;
+        let path = |i: usize| format!("$.items[?(@.qty>{i})].name");
+        let expected = |i: usize| -> Vec<Value> {
+            [(1, "a"), (7, "b"), (9, "c")]
+                .iter()
+                .filter(|(qty, _)| *qty > i)
+                .map(|(_, name)| json!(name))
+                .collect()
+        };
+        // Up to the capacity, every path stays: no eviction, all hits from the third pass.
+        for pass in 0..4usize {
+            for i in 0..capacity {
+                assert_eq!(get(&path(1000 + i), &doc), expected(1000 + i));
+            }
+            let stats = path_cache_stats();
+            assert_eq!(stats.evictions, 0);
+            assert_eq!(stats.entries, if pass == 0 { 0 } else { capacity });
+            assert_eq!(stats.hits as usize, pass.max(1) * capacity - capacity);
+        }
+        for round in 0..3 {
+            for i in 0..10 * capacity {
+                assert_eq!(get(&path(i % 12 + round), &doc), expected(i % 12 + round));
+                // Twice in a row, so the path is admitted and something is evicted.
+                assert_eq!(get(&path(i), &doc), expected(i), "{i}");
+                assert_eq!(get(&path(i), &doc), expected(i), "{i}");
+                let stats = path_cache_stats();
+                assert!(stats.entries <= capacity);
+                assert!(stats.bytes <= stats.entries * PATH_CACHE_MAX_ENTRY_BYTES);
+                assert_eq!(stats.inserts - stats.evictions, stats.entries as u64);
+            }
+        }
+        let stats = path_cache_stats();
+        assert!(stats.evictions > 20 * capacity as u64);
+        assert!(stats.hits > 0);
+        // An evicted path compiles again and gives the same result.
+        assert_eq!(get(&path(8), &doc), vec![json!("c")]);
+    }
+
+    #[test]
+    fn long_and_large_paths_are_not_cached() {
+        let doc = doc();
+        let long = format!(
+            "$.items[?(@.qty>5)].name{}",
+            " ".repeat(PATH_CACHE_MAX_PATH_BYTES)
+        );
+        for _ in 0..3 {
+            assert_eq!(get(&long, &doc), vec![json!("b"), json!("c")]);
+        }
+        assert_eq!(path_cache_stats().entries, 0);
+        // Short to write, large in owned form: 80 wildcards.
+        let wide = format!("$.items{}", "[*]".repeat(80));
+        assert!(wide.len() <= PATH_CACHE_MAX_PATH_BYTES);
+        for _ in 0..3 {
+            assert!(get(&wide, &doc).is_empty());
+        }
+        let stats = path_cache_stats();
+        assert_eq!((stats.entries, stats.hits, stats.oversize), (0, 0, 2));
+    }
+
+    #[test]
+    fn popping_a_cached_query_leaves_the_cache_entry_whole() {
+        let doc = doc();
+        let path = "$.items[?(@.qty>5)].name";
+        let _ = compile(path).unwrap();
+        let mut q = compile(path).unwrap();
+        assert!(matches!(q.root, QueryRoot::Ir(_)));
+        assert_eq!(q.size(), 3);
+        assert_eq!(q.pop_last_object_key(), Some("name".to_string()));
+        assert_eq!(q.size(), 2);
+        assert_eq!(calc(&q, &doc).len(), 2);
+        let mut q = compile(path).unwrap();
+        assert!(matches!(q.root, QueryRoot::Ir(_)));
+        assert_eq!(q.size(), 3);
+        assert!(!q.is_static());
+        assert_eq!(get(path, &doc), vec![json!("b"), json!("c")]);
+    }
+
+    #[test]
+    fn a_trailing_recursive_descent_skips_scalars_like_the_interpreter() {
+        // Popping `name` from `$..name` leaves `..` last, which selects containers only.
+        let doc = doc();
+        let path = "$..name";
+        let popped = |q: &mut super::Query<'_>| {
+            assert_eq!(q.pop_last_object_key(), Some("name".to_string()));
+            calc(q, &doc)
+                .into_iter()
+                .map(|v| v.inner_cloned())
+                .collect::<Vec<_>>()
+        };
+        let mut pest = compile(path).unwrap();
+        assert!(matches!(pest.root, QueryRoot::Pest(_)));
+        let expected = popped(&mut pest);
+        assert_eq!(expected.len(), 5); // the root, `items` and its three objects
+        let mut ir = compile(path).unwrap();
+        assert!(matches!(ir.root, QueryRoot::Ir(_)));
+        assert_eq!(popped(&mut ir), expected);
+    }
+
+    #[test]
+    fn each_thread_has_its_own_cache() {
+        let doc = doc();
+        let path = "$.items[*].name";
+        for _ in 0..3 {
+            assert_eq!(get(path, &doc).len(), 3);
+        }
+        assert_eq!(path_cache_stats().hits, 1);
+        // A query compiled here can be evaluated and dropped on another thread: the owned
+        // form is shared through an `Arc` and is immutable.
+        let ir = match compile(path).unwrap().root {
+            QueryRoot::Ir(ir) => ir,
+            _ => panic!("expected the owned form"),
+        };
+        std::thread::spawn(move || {
+            let doc = doc;
+            assert_eq!(path_cache_stats().entries, 0);
+            let q = super::Query {
+                root: QueryRoot::Ir(ir),
+                is_static: None,
+                size: None,
+                projection: None,
+            };
+            assert_eq!(calc(&q, &doc).len(), 3);
+            assert_eq!(get(path, &doc).len(), 3);
+            assert_eq!(get(path, &doc).len(), 3);
+            let stats = path_cache_stats();
+            assert_eq!((stats.hits, stats.misses, stats.entries), (0, 2, 1));
+        })
+        .join()
+        .unwrap();
+        assert_eq!(path_cache_stats().entries, 1);
     }
 }
