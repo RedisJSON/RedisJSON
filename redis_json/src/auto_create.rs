@@ -806,8 +806,21 @@ pub(crate) fn seed_missing_paths<M: Manager>(
     path: &str,
     seed: Seed<'_>,
 ) -> RedisResult<Vec<Option<Vec<String>>>> {
-    let root = key.get_value()?.ok_or_else(RedisError::nonexistent_key)?;
+    key.get_value()?.ok_or_else(RedisError::nonexistent_key)?;
     let query = compile(path)?;
+    seed_missing_paths_compiled(manager, key, ctx, command, query, seed)
+}
+
+/// [`seed_missing_paths`] for a path the caller has already compiled.
+pub(crate) fn seed_missing_paths_compiled<M: Manager>(
+    manager: &M,
+    key: &mut M::WriteHolder,
+    ctx: &Context,
+    command: &str,
+    query: Query,
+    seed: Seed<'_>,
+) -> RedisResult<Vec<Option<Vec<String>>>> {
+    let root = key.get_value()?.ok_or_else(RedisError::nonexistent_key)?;
     if query.is_projection() {
         return Err(err_projection_readonly());
     }

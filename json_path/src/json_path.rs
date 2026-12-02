@@ -162,6 +162,50 @@ pub enum StaticStep<'i> {
     Index { text: &'i str, value: i64 },
 }
 
+/// One segment of a path whose matches all sit at the same depth (see
+/// [`Query::write_steps`]).
+#[allow(dead_code)] // The standalone binary does not write.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WriteStep<'a> {
+    /// `.key`: one object member.
+    Key(&'a str),
+    /// `['a','b']`: object members, in the order written (repeats included).
+    Keys(&'a [Box<str>]),
+    /// `[n]`, `[n,m]`: array elements, in the order written; resolve each with
+    /// [`WriteStep::abs_index`].
+    Indexes(&'a [i64]),
+    /// `*`: every member or element, in order.
+    All,
+    /// A slice of an array (see [`WriteStep::range_indexes`]).
+    Range {
+        start: Option<i64>,
+        end: Option<i64>,
+        step: usize,
+    },
+}
+
+#[allow(dead_code)]
+impl WriteStep<'_> {
+    /// The element an index written in a path selects in an array of `len` elements, as
+    /// the evaluator resolves it (a result `>= len` selects nothing).
+    #[must_use]
+    pub fn abs_index(index: i64, len: usize) -> usize {
+        calc_abs_index(index, len)
+    }
+
+    /// The elements a slice selects in an array of `len` elements, in order.
+    pub fn range_indexes(
+        start: Option<i64>,
+        end: Option<i64>,
+        step: usize,
+        len: usize,
+    ) -> impl Iterator<Item = usize> {
+        let start = start.map_or(0, |i| calc_abs_index(i, len));
+        let end = end.map_or(len, |i| calc_abs_index(i, len));
+        (start..end).step_by(step)
+    }
+}
+
 /// The segments of a compiled path.
 #[derive(Debug, Clone)]
 pub enum QueryRoot<'i> {
@@ -451,6 +495,53 @@ impl<'i> Query<'i> {
         self.size = Some(size);
         self.is_static = Some(is_static);
         is_static
+    }
+
+    /// The segments of a path whose matches are all at the same depth, for a write that
+    /// mutates each match in one walk instead of collecting concrete paths first: `None`
+    /// for a projection, for a path with `..` or a filter, and for a path the
+    /// compiled-path cache has not lowered (the caller then evaluates it as before).
+    ///
+    /// Every match of such a path is a distinct position at depth `len()` (or the same
+    /// position again, for a repeated union member), so mutating one match cannot add,
+    /// remove or reorder another. The steps select the same nodes, in the same order, as
+    /// `calc_once_with_paths` on this query.
+    #[allow(dead_code)]
+    pub fn write_steps(&mut self) -> Option<Vec<WriteStep<'_>>> {
+        if self.projection.is_some() {
+            return None;
+        }
+        self.take_admission();
+        match &self.root {
+            QueryRoot::Pest(_) => None,
+            QueryRoot::Static(steps) => Some(
+                steps
+                    .iter()
+                    .map(|step| match step {
+                        StaticStep::Key(key) => WriteStep::Key(key),
+                        StaticStep::Index { value, .. } => {
+                            WriteStep::Indexes(std::slice::from_ref(value))
+                        }
+                    })
+                    .collect(),
+            ),
+            QueryRoot::Ir(path) => path
+                .segs()
+                .iter()
+                .map(|seg| match seg {
+                    IrSeg::FullScan | IrSeg::Filter(_) => None,
+                    IrSeg::All => Some(WriteStep::All),
+                    IrSeg::Key(key) => Some(WriteStep::Key(key)),
+                    IrSeg::Strings(keys) => Some(WriteStep::Keys(keys)),
+                    IrSeg::Indexes { values, .. } => Some(WriteStep::Indexes(values)),
+                    IrSeg::Range(range) => Some(WriteStep::Range {
+                        start: range.start,
+                        end: range.end,
+                        step: range.step,
+                    }),
+                })
+                .collect(),
+        }
     }
 
     /// Whether this query is a projection (a computed expression such as `$.a + 1` or
