@@ -2017,6 +2017,17 @@ enum CmpResult {
 }
 
 impl<'i, 'j, S: SelectValue> TermEvaluationResult<'i, 'j, S> {
+    /// The value of a `decimal` literal: an integer when it fits in i64, else a float.
+    fn parse_decimal(s: &str) -> Self {
+        if let Ok(i) = s.parse::<i64>() {
+            TermEvaluationResult::Integer(i)
+        } else if let Ok(f) = s.parse::<f64>() {
+            TermEvaluationResult::Float(f)
+        } else {
+            TermEvaluationResult::Invalid
+        }
+    }
+
     fn cmp(&self, s: &Self) -> CmpResult {
         match (self, s) {
             (TermEvaluationResult::Integer(n1), TermEvaluationResult::Integer(n2)) => {
@@ -3161,15 +3172,7 @@ impl<'i, UPTG: UserPathTrackerGenerator> PathCalculator<'i, UPTG> {
         calc_data: &mut PathCalculatorData<'_, 'j, S, UPTG::PT>,
     ) -> TermEvaluationResult<'i, 'j, S> {
         match term.as_rule() {
-            Rule::decimal => {
-                if let Ok(i) = term.as_str().parse::<i64>() {
-                    TermEvaluationResult::Integer(i)
-                } else if let Ok(f) = term.as_str().parse::<f64>() {
-                    TermEvaluationResult::Float(f)
-                } else {
-                    TermEvaluationResult::Invalid
-                }
-            }
+            Rule::decimal => TermEvaluationResult::parse_decimal(term.as_str()),
             Rule::boolean_true => TermEvaluationResult::Bool(true),
             Rule::boolean_false => TermEvaluationResult::Bool(false),
             Rule::null => TermEvaluationResult::Null,
@@ -3641,9 +3644,12 @@ impl<'i, UPTG: UserPathTrackerGenerator> PathCalculator<'i, UPTG> {
                             || json_type == SelectValueType::Object
                         {
                             // Classify the filter once for this container; candidates of a
-                            // lowered filter never touch the parse tree again.
-                            let fast = lower_filter(&curr);
-                            if fast.is_none() && json.len().is_some_and(|len| len > 1) {
+                            // lowered filter never touch the parse tree again. Lowering walks
+                            // the filter's parse tree about as far as one interpreted candidate
+                            // does, so it only pays off from the second candidate on.
+                            let many = json.len().is_some_and(|len| len > 1);
+                            let fast = if many { lower_filter(&curr) } else { None };
+                            if fast.is_none() && many {
                                 calc_data.root_cache.get_or_insert_with(Default::default);
                             }
                             /* lets expend the array, this is how most json path engines work.
