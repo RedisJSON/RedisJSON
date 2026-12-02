@@ -36,9 +36,9 @@ jobs:
           BASELINE_BRANCH: ${{ inputs.baseline_branch }}
         run: |
           echo 'baseline=ff232903f6057b64f97e5e9b24453adaed30c375' >> "$GITHUB_OUTPUT"
-          echo 'candidate=789c17e85309d631fb6077141109419c4190f87c' >> "$GITHUB_OUTPUT"
+          echo 'candidate=e92f54e3bcb45c23271be6b5275bacb49ca2fdd6' >> "$GITHUB_OUTPUT"
           echo 'skip=false' >> "$GITHUB_OUTPUT"
-          echo 'Debug: 789c17e8 versus fixed baseline ff23290; Yelp and Yahoo2 only.' >> "$GITHUB_STEP_SUMMARY"
+          echo 'Debug: e92f54e3 with 64-byte function alignment versus unchanged ff23290; Yelp and Yahoo2 only.' >> "$GITHUB_STEP_SUMMARY"
 
   build:
     needs: resolve
@@ -83,7 +83,7 @@ jobs:
       - name: Install build and benchmark tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y build-essential libclang-dev
+          sudo apt-get install -y build-essential libclang-dev llvm
           python -m pip install -r benchmark-driver/tests/benchmarks/requirements.txt
 
       - name: Build both pinned revisions
@@ -96,10 +96,59 @@ jobs:
               cd benchmark-build
               toolchain=$(python -c 'import tomllib; print(tomllib.load(open("rust-toolchain.toml", "rb"))["toolchain"]["channel"])')
               rustup toolchain install "$toolchain" --profile minimal
+              # Debug only: keep #1718 intact and change candidate code alignment.
+              if [ "$source" = benchmark-master ]; then
+                export RUSTFLAGS='-C llvm-args=-align-all-functions=6'
+              fi
               cargo +"$toolchain" build --locked --release -p redis_json --target-dir target
             )
             mv benchmark-build "$source"
           done
+
+      - name: Verify and record string-loop alignment
+        run: |
+          mkdir -p alignment
+          for label in baseline master; do
+            llvm-objdump -d --demangle --no-show-raw-insn "benchmark-$label/target/release/librejson.so" > "alignment/$label.asm"
+          done
+          python - <<'PYTHON'
+          import hashlib, re
+          from pathlib import Path
+          baseline = Path('benchmark-baseline/target/release/librejson.so')
+          assert hashlib.sha256(baseline.read_bytes()).hexdigest() == '2ac8f9b608724f3e6d96cadbc63b18d568f33937fe080815e93805b852a9d3fb', 'Baseline binary differs from previous AWS runs'
+          report = []
+          for label in ('baseline', 'master'):
+              text = Path(f'alignment/{label}.asm').read_text()
+              loops = []
+              for block in re.split(r'\n(?=[0-9a-f]+ <)', text):
+                  if 'serde_json::ser::format_escaped_str' not in block.split('\n')[0]:
+                      continue
+                  instructions = [(int(a, 16), op.strip()) for a, op in re.findall(r'^\s*([0-9a-f]+):\s+(.+)$', block, re.M)]
+                  for index, (start, op) in enumerate(instructions):
+                      if not op.startswith('leaq') or '(%r15,%r12)' not in op.replace(' ', ''):
+                          continue
+                      for j in range(index + 1, min(index + 16, len(instructions) - 1)):
+                          branch = re.match(r'je\s+0x([0-9a-f]+)', instructions[j][1])
+                          if branch and int(branch[1], 16) == start:
+                              end = instructions[j + 1][0] - 1
+                              loops.append((start, end))
+                              break
+              assert len(loops) == 3, (label, loops)
+              for start, end in loops:
+                  fits = start // 64 == end // 64
+                  report.append(f'{label}: {start:#x}..{end:#x}, offset={start % 64}, fits={fits}')
+                  if label == 'master':
+                      assert fits, 'Candidate hot loop still crosses a 64-byte boundary'
+          Path('alignment/report.txt').write_text('\n'.join(report) + '\n')
+          print('\n'.join(report))
+          PYTHON
+          cat alignment/report.txt >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v6
+        if: always()
+        with:
+          name: alignment-${{ github.run_id }}
+          path: alignment/
 
       - name: Package shared builds and distribute all workloads
         env:
