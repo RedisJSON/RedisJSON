@@ -3502,6 +3502,7 @@ pub fn json_debug_command_impl<M: Manager>(
     match args.next_str()?.to_uppercase().as_str() {
         "MEMORY" => {
             let key = args.next_arg()?;
+            crate::path_expiration::sweep(&manager, ctx, &key)?;
             let path = args.next_str().map(Path::new).unwrap_or_default();
 
             let key = manager.open_key_read(ctx, &key)?;

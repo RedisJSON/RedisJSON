@@ -191,7 +191,8 @@ macro_rules! redis_json_module_create {
         use $crate::c_api::create_rmstring;
 
         macro_rules! json_command {
-            ($cmd:ident) => {
+            ($cmd:ident) => { json_command!($cmd, true) };
+            ($cmd:ident, $single_key:expr) => {
                 |ctx: &Context, args: Vec<RedisString>| -> RedisResult {
                     $($pre_command_function_expr(ctx, &args)?;)?
                     run_on_manager!(
@@ -199,7 +200,14 @@ macro_rules! redis_json_module_create {
                             $( $condition => $manager_ident { $($field: $value),* } ),*
                             _ => $default_manager
                         },
-                        run: |mngr|$cmd(mngr, ctx, args),
+                        run: |mngr| {
+                            if $single_key {
+                                if let Some(key) = args.get(1) {
+                                    $crate::path_expiration::sweep(&mngr, ctx, key)?;
+                                }
+                            }
+                            $cmd(mngr, ctx, args)
+                        },
                     )
                 }
             };
@@ -228,13 +236,15 @@ macro_rules! redis_json_module_create {
 
         json_mset_command!(
             pub fn json_mset(ctx: &Context, args: Vec<RedisString>) -> RedisResult {
-                json_command!(json_mset_command_impl)(ctx, args)
+                // TODO(MOD-20230): Sweep path expirations for each JSON.MSET key.
+                json_command!(json_mset_command_impl, false)(ctx, args)
             }
         );
 
         json_mget_command!(
             pub fn json_mget(ctx: &Context, args: Vec<RedisString>) -> RedisResult {
-                json_command!(json_mget_command_impl)(ctx, args)
+                // TODO(MOD-20230): Sweep path expirations for each JSON.MGET key.
+                json_command!(json_mget_command_impl, false)(ctx, args)
             }
         );
 
@@ -362,7 +372,7 @@ macro_rules! redis_json_module_create {
 
         json_debug_command!(
             pub fn json_debug(ctx: &Context, args: Vec<RedisString>) -> RedisResult {
-                json_command!(json_debug_command_impl)(ctx, args)
+                json_command!(json_debug_command_impl, false)(ctx, args)
             }
         );
 

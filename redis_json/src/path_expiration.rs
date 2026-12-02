@@ -1,3 +1,5 @@
+use crate::manager::{Manager, WriteHolder};
+use json_path::select_value::SelectValue;
 use redis_module::{key::RedisKey, raw, Context, RedisError, RedisResult, RedisString, Status};
 use std::collections::HashSet;
 use std::ffi::{c_char, c_int, c_void};
@@ -64,6 +66,63 @@ fn set(entries: &mut Entries, deadline_ms: u64, path: MemberPath, cond: Option<C
         i += 1;
     }
     true
+}
+
+fn sweep_due(
+    entries: &mut Entries,
+    now: u64,
+    mut delete: impl FnMut(&[String]) -> RedisResult<()>,
+) -> RedisResult<()> {
+    let mut processed = 0;
+    let result = entries
+        .iter()
+        .take_while(|entry| entry.deadline_ms <= now)
+        .try_for_each(|entry| {
+            delete(&entry.path)?;
+            processed += 1;
+            Ok(())
+        });
+    entries.drain(..processed);
+    result
+}
+
+fn member_exists<V: SelectValue>(value: &V, path: &[String]) -> bool {
+    path.split_first().is_none_or(|(name, rest)| {
+        value
+            .get_key(name)
+            .is_some_and(|child| member_exists(child.as_ref(), rest))
+    })
+}
+
+pub fn sweep<M: Manager>(manager: &M, ctx: &Context, key: &RedisString) -> RedisResult<()> {
+    let id = CLASS.load(Ordering::Relaxed);
+    if id < 0 {
+        return Ok(());
+    }
+    let mode = raw::KeyMode::READ
+        | raw::KeyMode::from_bits_retain(raw::REDISMODULE_OPEN_KEY_NOEFFECTS as c_int);
+    let handle = raw::open_key(ctx.get_raw(), key.inner, mode);
+    // SAFETY: the guard owns the read handle, including the null handle for an absent key.
+    let _guard = unsafe { RedisKey::from_raw_parts(ctx.get_raw(), handle) };
+    let mut slot = 0;
+    // SAFETY: GetKeyMeta accepts null handles and leaves slot zero when the class is absent.
+    unsafe { raw::RedisModule_GetKeyMeta.unwrap()(id, handle, &mut slot) };
+    // SAFETY: this class owns the boxed Entries; the command runs under the Redis lock.
+    let Some(entries) = (unsafe { (slot as *mut Entries).as_mut() }) else {
+        return Ok(());
+    };
+    // SAFETY: the Redis clock API is initialized before the metadata class is registered.
+    let now = unsafe { raw::RedisModule_CachedMicroseconds.unwrap()() } as u64 / 1000;
+    if entries.first().is_none_or(|entry| entry.deadline_ms > now) {
+        return Ok(());
+    }
+    let mut holder = manager.open_key_write(ctx, key.safe_clone(ctx))?;
+    sweep_due(entries, now, |path| {
+        if holder.get_value()?.is_some_and(|v| member_exists(v, path)) {
+            holder.delete_path(path.to_vec())?;
+        }
+        Ok(())
+    })
 }
 
 pub(crate) fn apply(
