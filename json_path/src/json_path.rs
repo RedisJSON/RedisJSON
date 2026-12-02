@@ -2017,6 +2017,64 @@ impl<'i, 'j, S: SelectValue> TermEvaluationResult<'i, 'j, S> {
     }
 }
 
+/// Comparison operators evaluated by the filter fast path (see [`FastFilter`]).
+#[derive(Clone, Copy, Debug)]
+enum FastCmp {
+    Gt,
+    Ge,
+    Lt,
+    Le,
+    Eq,
+    Ne,
+}
+
+/// One step of a singular `@` query: an object key (`.k`, `['k']`) or an array index (`[n]`).
+#[derive(Debug)]
+enum FastStep<'i> {
+    Key(Cow<'i, str>),
+    Index(i64),
+}
+
+/// A filter operand the fast path evaluates without the interpreter.
+#[derive(Debug)]
+enum FastOperand<'i, 'j, S: SelectValue> {
+    /// `@` followed by zero or more single-key / single-index steps.
+    Current(Vec<FastStep<'i>>),
+    /// A scalar literal, parsed once per container (number, string, bool, null).
+    Const(TermEvaluationResult<'i, 'j, S>),
+}
+
+/// A `single_filter` lowered once per container: `lhs` alone is an existence test,
+/// `lhs op rhs` is a comparison.
+#[derive(Debug)]
+struct FastTest<'i, 'j, S: SelectValue> {
+    lhs: FastOperand<'i, 'j, S>,
+    cmp: Option<(FastCmp, FastOperand<'i, 'j, S>)>,
+}
+
+/// One operand of `&&` / `||` in a lowered filter.
+#[derive(Debug)]
+enum FastNode<'i, 'j, S: SelectValue> {
+    Test(FastTest<'i, 'j, S>),
+    /// A parenthesized filter, `(...)`.
+    Group(FastFilter<'i, 'j, S>),
+    /// `!` applied to a test or a parenthesized filter.
+    Not(Box<FastNode<'i, 'j, S>>),
+}
+
+/// A filter whose tests compare singular `@` queries and scalar literals, joined by
+/// `&&`, `||`, `!` and parentheses. It is built once per filtered container ("lowered")
+/// from the parse tree, so evaluating a candidate walks no parse pairs, builds no
+/// sub-query context and re-parses no literal. Anything else (`$`, functions,
+/// arithmetic, methods, regex, set operators, array/object literals, non-singular `@`
+/// queries) is not lowered and the whole filter runs through the interpreter unchanged.
+/// `groups` is the filter in disjunctive form: OR over groups, AND within a group,
+/// which is exactly the AND-before-OR precedence of `evaluate_filter`.
+#[derive(Debug)]
+struct FastFilter<'i, 'j, S: SelectValue> {
+    groups: Vec<Vec<FastNode<'i, 'j, S>>>,
+}
+
 /* This struct is used to calculate a json path on a json object.
  * The struct contains the query and the tracker generator that allows to create
  * path tracker to tracker paths that lead to different results. */
@@ -2837,6 +2895,218 @@ impl<'i, UPTG: UserPathTrackerGenerator> PathCalculator<'i, UPTG> {
         first_result
     }
 
+    /// Lower one filter operand (an `arith_expr`) when it is a bare `@` query made of
+    /// single keys / single indexes, or a scalar literal. The literal is converted exactly
+    /// as `evaluate_single_term` converts it. `None` keeps the filter on the interpreter.
+    fn lower_filter_operand<'j, S: SelectValue>(
+        expr: Pair<'i, Rule>,
+    ) -> Option<FastOperand<'i, 'j, S>> {
+        // arith_expr -> one arith_term -> one arith_factor -> one primary: no arithmetic
+        // operator, no unary sign, no method / `~` suffix, no parentheses.
+        let mut terms = expr.into_inner();
+        let term = terms.next()?;
+        if terms.next().is_some() {
+            return None;
+        }
+        let mut factors = term.into_inner();
+        let factor = factors.next()?;
+        if factors.next().is_some() {
+            return None;
+        }
+        let mut prims = factor.into_inner();
+        let prim = prims.next()?;
+        if prims.next().is_some() {
+            return None;
+        }
+        match prim.as_rule() {
+            Rule::from_current => {
+                let mut steps = Vec::new();
+                if let Some(root) = prim.into_inner().next() {
+                    for seg in root.into_inner() {
+                        let step = match seg.as_rule() {
+                            Rule::literal => FastStep::Key(Cow::Borrowed(seg.as_str())),
+                            Rule::string_list => {
+                                let mut names = seg.into_inner();
+                                let name = names.next()?;
+                                if names.next().is_some() {
+                                    return None;
+                                }
+                                FastStep::Key(unescape_string_value(name))
+                            }
+                            Rule::numbers_list => {
+                                let mut indexes = seg.into_inner();
+                                let index = indexes.next()?;
+                                if indexes.next().is_some() {
+                                    return None;
+                                }
+                                FastStep::Index(Self::parse_index(index.as_str()))
+                            }
+                            // `..`, `*`, ranges and nested filters are not singular.
+                            _ => return None,
+                        };
+                        steps.push(step);
+                    }
+                }
+                Some(FastOperand::Current(steps))
+            }
+            Rule::decimal => Some(FastOperand::Const(
+                if let Ok(i) = prim.as_str().parse::<i64>() {
+                    TermEvaluationResult::Integer(i)
+                } else if let Ok(f) = prim.as_str().parse::<f64>() {
+                    TermEvaluationResult::Float(f)
+                } else {
+                    TermEvaluationResult::Invalid
+                },
+            )),
+            Rule::boolean_true => Some(FastOperand::Const(TermEvaluationResult::Bool(true))),
+            Rule::boolean_false => Some(FastOperand::Const(TermEvaluationResult::Bool(false))),
+            Rule::null => Some(FastOperand::Const(TermEvaluationResult::Null)),
+            Rule::string_value | Rule::string_value_escape_1 | Rule::string_value_escape_2 => {
+                Some(FastOperand::Const(match unescape_string_value(prim) {
+                    Cow::Borrowed(s) => TermEvaluationResult::Str(s),
+                    Cow::Owned(s) => TermEvaluationResult::String(s),
+                }))
+            }
+            // `$` operands, functions, array/object literals: interpreter.
+            _ => None,
+        }
+    }
+
+    /// Lower a `single_filter`: a comparison with one of `> >= < <= == !=` between two
+    /// lowerable operands, or an existence test on a lowerable `@` query.
+    fn lower_single_filter<'j, S: SelectValue>(
+        single: Pair<'i, Rule>,
+    ) -> Option<FastTest<'i, 'j, S>> {
+        let mut inner = single.into_inner();
+        let lhs = Self::lower_filter_operand(inner.next()?)?;
+        let Some(op) = inner.next() else {
+            // A bare literal used as a test keeps the interpreter's truthiness rules.
+            return matches!(lhs, FastOperand::Current(_)).then_some(FastTest { lhs, cmp: None });
+        };
+        let cmp = match op.as_rule() {
+            Rule::gt => FastCmp::Gt,
+            Rule::ge => FastCmp::Ge,
+            Rule::lt => FastCmp::Lt,
+            Rule::le => FastCmp::Le,
+            Rule::eq => FastCmp::Eq,
+            Rule::ne => FastCmp::Ne,
+            _ => return None,
+        };
+        let rhs = Self::lower_filter_operand(inner.next()?)?;
+        Some(FastTest {
+            lhs,
+            cmp: Some((cmp, rhs)),
+        })
+    }
+
+    /// Lower one operand of `&&` / `||` (see `evaluate_filter_operand`).
+    fn lower_filter_node<'j, S: SelectValue>(part: Pair<'i, Rule>) -> Option<FastNode<'i, 'j, S>> {
+        match part.as_rule() {
+            Rule::single_filter => Some(FastNode::Test(Self::lower_single_filter(part)?)),
+            Rule::filter => Some(FastNode::Group(Self::lower_filter(&part)?)),
+            Rule::negation => Some(FastNode::Not(Box::new(Self::lower_filter_node(
+                part.into_inner().next()?,
+            )?))),
+            _ => None,
+        }
+    }
+
+    /// Lower a whole `filter`, once per filtered container. `None` if any part needs the
+    /// interpreter.
+    fn lower_filter<'j, S: SelectValue>(filter: &Pair<'i, Rule>) -> Option<FastFilter<'i, 'j, S>> {
+        let mut groups: Vec<Vec<FastNode<'i, 'j, S>>> = Vec::new();
+        let mut group = Vec::new();
+        for part in filter.clone().into_inner() {
+            match part.as_rule() {
+                Rule::and => {}
+                Rule::or => groups.push(std::mem::take(&mut group)),
+                _ => group.push(Self::lower_filter_node(part)?),
+            }
+        }
+        groups.push(group);
+        if groups.iter().any(Vec::is_empty) {
+            return None;
+        }
+        Some(FastFilter { groups })
+    }
+
+    /// Resolve a singular `@` query against a candidate with direct key / index lookups.
+    /// Mirrors `calc_literal`, `calc_strings` and `calc_indexes` for a single name/index.
+    fn fast_resolve<'j, S: SelectValue>(
+        steps: &[FastStep<'i>],
+        json: &ValueRef<'j, S>,
+    ) -> Option<ValueRef<'j, S>> {
+        let mut cur = json.clone();
+        for step in steps {
+            cur = match step {
+                FastStep::Key(key) => value_ref_get_key!(cur, key.as_ref())?,
+                FastStep::Index(i) => {
+                    if cur.get_type() != SelectValueType::Array {
+                        return None;
+                    }
+                    let n = cur.len()?;
+                    value_ref_get_index!(cur, Self::calc_abs_index(*i, n))?
+                }
+            };
+        }
+        Some(cur)
+    }
+
+    fn fast_operand<'a, 'j, S: SelectValue>(
+        operand: &'a FastOperand<'i, 'j, S>,
+        json: &ValueRef<'j, S>,
+    ) -> Cow<'a, TermEvaluationResult<'i, 'j, S>> {
+        match operand {
+            FastOperand::Const(c) => Cow::Borrowed(c),
+            FastOperand::Current(steps) => Cow::Owned(match Self::fast_resolve(steps, json) {
+                Some(v) => TermEvaluationResult::Value(v),
+                None => TermEvaluationResult::Invalid,
+            }),
+        }
+    }
+
+    fn fast_test<'j, S: SelectValue>(test: &FastTest<'i, 'j, S>, json: &ValueRef<'j, S>) -> bool {
+        match &test.cmp {
+            // Existence: any selected node counts (`path_exists`).
+            None => match &test.lhs {
+                FastOperand::Current(steps) => Self::fast_resolve(steps, json).is_some(),
+                FastOperand::Const(_) => false, // not lowered
+            },
+            Some((cmp, rhs)) => {
+                let lhs = Self::fast_operand(&test.lhs, json);
+                let rhs = Self::fast_operand(rhs, json);
+                let (lhs, rhs): (&TermEvaluationResult<'i, 'j, S>, _) = (&lhs, &rhs);
+                match cmp {
+                    FastCmp::Gt => lhs.gt(rhs),
+                    FastCmp::Ge => lhs.ge(rhs),
+                    FastCmp::Lt => lhs.lt(rhs),
+                    FastCmp::Le => lhs.le(rhs),
+                    FastCmp::Eq => lhs.eq(rhs),
+                    FastCmp::Ne => lhs.ne(rhs),
+                }
+            }
+        }
+    }
+
+    fn fast_node<'j, S: SelectValue>(node: &FastNode<'i, 'j, S>, json: &ValueRef<'j, S>) -> bool {
+        match node {
+            FastNode::Test(test) => Self::fast_test(test, json),
+            FastNode::Group(filter) => Self::fast_filter(filter, json),
+            FastNode::Not(node) => !Self::fast_node(node, json),
+        }
+    }
+
+    /// Evaluate a lowered filter on one candidate: OR over groups, AND within a group.
+    fn fast_filter<'j, S: SelectValue>(
+        filter: &FastFilter<'i, 'j, S>,
+        json: &ValueRef<'j, S>,
+    ) -> bool {
+        filter
+            .groups
+            .iter()
+            .any(|group| group.iter().all(|node| Self::fast_node(node, json)))
+    }
+
     fn populate_path_tracker(pt: &PathTracker<'_, '_>, upt: &mut UPTG::PT) {
         if let Some(parent) = pt.parent {
             Self::populate_path_tracker(parent, upt)
@@ -2899,7 +3169,10 @@ impl<'i, UPTG: UserPathTrackerGenerator> PathCalculator<'i, UPTG> {
                         if json_type == SelectValueType::Array
                             || json_type == SelectValueType::Object
                         {
-                            if json.len().is_some_and(|len| len > 1) {
+                            // Classify the filter once for this container; candidates of a
+                            // lowered filter never touch the parse tree again.
+                            let fast = Self::lower_filter(&curr);
+                            if fast.is_none() && json.len().is_some_and(|len| len > 1) {
                                 calc_data.root_cache.get_or_insert_with(Default::default);
                             }
                             /* lets expend the array, this is how most json path engines work.
@@ -2919,11 +3192,15 @@ impl<'i, UPTG: UserPathTrackerGenerator> PathCalculator<'i, UPTG> {
                                 for item in unified_iter {
                                     let v = item.value();
                                     trace_user_data!("calc_internal v {:?}", &v);
-                                    if self.evaluate_filter(
-                                        curr.clone().into_inner(),
-                                        v.clone(),
-                                        calc_data,
-                                    ) {
+                                    let keep = match &fast {
+                                        Some(fast) => Self::fast_filter(fast, &v),
+                                        None => self.evaluate_filter(
+                                            curr.clone().into_inner(),
+                                            v.clone(),
+                                            calc_data,
+                                        ),
+                                    };
+                                    if keep {
                                         let new_tracker = Some(item.create_tracker(&pt));
                                         self.calc_internal(
                                             pairs.clone(),
@@ -2938,11 +3215,15 @@ impl<'i, UPTG: UserPathTrackerGenerator> PathCalculator<'i, UPTG> {
                                 for item in unified_iter {
                                     let v = item.value();
                                     trace_user_data!("calc_internal v {:?}", &v);
-                                    if self.evaluate_filter(
-                                        curr.clone().into_inner(),
-                                        v.clone(),
-                                        calc_data,
-                                    ) {
+                                    let keep = match &fast {
+                                        Some(fast) => Self::fast_filter(fast, &v),
+                                        None => self.evaluate_filter(
+                                            curr.clone().into_inner(),
+                                            v.clone(),
+                                            calc_data,
+                                        ),
+                                    };
+                                    if keep {
                                         self.calc_internal(pairs.clone(), v, None, calc_data)?;
                                     }
                                 }
