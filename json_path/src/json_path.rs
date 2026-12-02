@@ -348,6 +348,50 @@ thread_local! {
 /// (e.g. `[1,{"a":2}]`). Used for structured filter operands; compared against the
 /// document value via the cross-type `is_equal`.
 ///
+/// A cheap scan of a filter's text that finds the most common filters the lowering
+/// rejects, so they skip the attempt and its allocations: a `$` operand, a `~` (regex `=~`
+/// or the get-keys operator) and a function or method call (a name followed by `(`).
+/// Quoted strings are skipped. It only ever rejects: `true` sends the filter to the
+/// interpreter, which evaluates every filter, so a false `true` (an unquoted `$` inside a
+/// field name, say) costs speed, never correctness. `false` still tries the lowering.
+fn filter_needs_interpreter(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    // The last byte before `i` outside quotes and spaces.
+    let mut prev = b' ';
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        match b {
+            b'$' | b'~' => return true,
+            b'(' if prev.is_ascii_alphanumeric() || prev == b'_' => return true,
+            b'"' | b'\'' => {
+                // Jump to the closing quote: the next one not escaped by an odd run of
+                // backslashes. An unclosed quote cannot parse, so it cannot occur here.
+                let mut end = i + 1;
+                while let Some(at) = text[end..].find(b as char) {
+                    end += at;
+                    let escapes = bytes[i + 1..end]
+                        .iter()
+                        .rev()
+                        .take_while(|&&c| c == b'\\')
+                        .count();
+                    if escapes % 2 == 0 {
+                        break;
+                    }
+                    end += 1;
+                }
+                i = end;
+            }
+            _ => {}
+        }
+        if b != b' ' {
+            prev = b;
+        }
+        i += 1;
+    }
+    false
+}
+
 fn build_literal(pair: Pair<Rule>) -> Value {
     #[cfg(test)]
     BUILD_LITERAL_CALLS.with(|c| c.set(c.get() + 1));
@@ -2844,6 +2888,9 @@ impl<'i, UPTG: UserPathTrackerGenerator> PathCalculator<'i, UPTG> {
     /// Lower a whole `filter`, once per filtered container. `None` if any part needs the
     /// interpreter.
     fn lower_filter<'j, S: SelectValue>(filter: &Pair<'i, Rule>) -> Option<FastFilter<'i, 'j, S>> {
+        if filter_needs_interpreter(filter.as_str()) {
+            return None;
+        }
         let mut groups: Vec<Vec<FastNode<'i, 'j, S>>> = Vec::new();
         let mut group = Vec::new();
         for part in filter.clone().into_inner() {
@@ -3489,6 +3536,33 @@ mod json_path_compiler_tests {
 
         let query = compile("$.[\"foo\", \"bar\"]");
         assert!(!query.unwrap().is_static());
+    }
+
+    #[test]
+    fn filter_pre_scan_rejects_only_interpreter_filters() {
+        use super::filter_needs_interpreter;
+        for text in [
+            "@.score > $.threshold",
+            "length(@.name) == 2",
+            "count (@.a) > 1",
+            "@.name =~ \"a.*\"",
+            "@.a.length() > 1",
+            "@.a == 1 && search(@.b, \"x\")",
+            // The quote after an even run of backslashes closes the string.
+            "@.a == \"x\\\\\" && @.b > $.c",
+        ] {
+            assert!(filter_needs_interpreter(text), "{text}");
+        }
+        for text in [
+            "@.a > 1",
+            "@.a > 1 && (@.b < 2 || !(@.c))",
+            "@['k'] == \"$5 (x)~\"",
+            "@.a == 'it\\'s $'",
+            "@.a == \"q\\\"$\"",
+            "@[0] != null",
+        ] {
+            assert!(!filter_needs_interpreter(text), "{text}");
+        }
     }
 
     #[test]
