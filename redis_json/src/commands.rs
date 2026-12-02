@@ -29,7 +29,9 @@ use std::cmp::Ordering;
 use std::collections::HashSet;
 use std::str::FromStr;
 
-use json_path::{calc_once_with_paths, compile, json_path::Query, json_path::UserPathTracker};
+use json_path::{
+    calc_once, calc_once_with_paths, compile, json_path::Query, json_path::UserPathTracker,
+};
 
 use serde_json::{Number, Value};
 
@@ -1247,20 +1249,6 @@ where
         .collect()
 }
 
-/// Returns a Vec of Values with `None` for Values that do not match the filter
-fn filter_values<T: SelectValue, F>(
-    values_and_paths: Vec<(ValueRef<'_, T>, Vec<String>)>,
-    f: F,
-) -> Vec<Option<ValueRef<'_, T>>>
-where
-    F: Fn(ValueRef<'_, T>) -> bool,
-{
-    values_and_paths
-        .into_iter()
-        .map(|(v, _)| f(v.clone()).then_some(v))
-        .collect()
-}
-
 fn find_all_paths<T: SelectValue, F>(
     path: &str,
     doc: &T,
@@ -1284,11 +1272,19 @@ fn find_all_values<'a, T: SelectValue, F>(
 where
     F: Fn(ValueRef<'_, T>) -> bool,
 {
-    let res = get_all_values_and_paths(path, doc)?;
-    match res.is_empty() {
-        false => Ok(filter_values(res, f)),
-        _ => Ok(vec![]),
+    // The callers reply with the values only, so evaluate without path tracking:
+    // no concrete path is built (and dropped) per match.
+    let query = match compile(path) {
+        Ok(q) => q,
+        Err(e) => return Err(RedisError::String(e.to_string())),
+    };
+    if query.is_projection() {
+        return Err(err_projection_readonly());
     }
+    Ok(calc_once(query, doc)
+        .into_iter()
+        .map(|v| f(v.clone()).then_some(v))
+        .collect())
 }
 
 fn to_json_value<T>(values: Vec<Option<T>>, none_value: Value) -> Vec<Value>
