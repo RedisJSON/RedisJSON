@@ -12,7 +12,8 @@ import subprocess
 from redis.client import parse_info
 import yaml
 
-from compare_local import escape_dataset_unicode, run_pairs, throughput
+from compare_local import escape_dataset_unicode, throughput
+from alignment_experiment import run_triples
 
 
 class RemoteResetError(RuntimeError):
@@ -192,8 +193,10 @@ def compare(args):
             raise ValueError('Redis version changed during comparison')
         return value
 
-    return run_pairs(specs, modules, output, run, results,
-                     max_retries=args.max_retries, abort_on=(RemoteResetError,), fixed_pairs=args.pairs)
+    modules['plain'] = args.master_dir.resolve().parent / 'plain/target/release/librejson.so'
+    results['modules']['plain'] = hashlib.sha256(modules['plain'].read_bytes()).hexdigest()
+    results['revisions']['plain'] = results['revisions']['master']
+    return run_triples(specs, modules, output, run, results, abort_on=(RemoteResetError,))
 
 
 def main():

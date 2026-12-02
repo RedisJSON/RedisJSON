@@ -38,7 +38,7 @@ jobs:
           echo 'baseline=ff232903f6057b64f97e5e9b24453adaed30c375' >> "$GITHUB_OUTPUT"
           echo 'candidate=e92f54e3bcb45c23271be6b5275bacb49ca2fdd6' >> "$GITHUB_OUTPUT"
           echo 'skip=false' >> "$GITHUB_OUTPUT"
-          echo 'Debug: e92f54e3 with 64-byte function alignment versus unchanged ff23290; Yelp and Yahoo2 only.' >> "$GITHUB_STEP_SUMMARY"
+          echo 'Debug: e92f54e3 with 64-byte function alignment versus unchanged ff23290; Yelp and Yahoo2 only; aligned and unaligned on the same AWS host.' >> "$GITHUB_STEP_SUMMARY"
 
   build:
     needs: resolve
@@ -88,7 +88,8 @@ jobs:
 
       - name: Build both pinned revisions
         run: |
-          for source in benchmark-master benchmark-baseline; do
+          cp -a benchmark-master benchmark-plain
+          for source in benchmark-master benchmark-baseline benchmark-plain; do
             # Keep embedded source paths identical without reusing build artifacts.
             mv "$source" benchmark-build
             rm -rf benchmark-build/target
@@ -108,7 +109,7 @@ jobs:
       - name: Verify and record string-loop alignment
         run: |
           mkdir -p alignment
-          for label in baseline master; do
+          for label in baseline master plain; do
             llvm-objdump -d --demangle --no-show-raw-insn "benchmark-$label/target/release/librejson.so" > "alignment/$label.asm"
           done
           python - <<'PYTHON'
@@ -116,8 +117,12 @@ jobs:
           from pathlib import Path
           baseline = Path('benchmark-baseline/target/release/librejson.so')
           assert hashlib.sha256(baseline.read_bytes()).hexdigest() == '2ac8f9b608724f3e6d96cadbc63b18d568f33937fe080815e93805b852a9d3fb', 'Baseline binary differs from previous AWS runs'
+          plain = Path('benchmark-plain/target/release/librejson.so')
+          assert hashlib.sha256(plain.read_bytes()).hexdigest() == 'b4e4c0a32d884ca4d097626cbbeb1e328551e44e977f42315a128d48a5ed706e', 'Unaligned binary differs from previous AWS runs'
+          aligned = Path('benchmark-master/target/release/librejson.so')
+          assert hashlib.sha256(aligned.read_bytes()).hexdigest() == 'd240db98c88dadd9a694ab770acbfdc074f0f8e9a9742315843caef98dbcfccb', 'Aligned binary differs from the alignment experiment'
           report = []
-          for label in ('baseline', 'master'):
+          for label in ('baseline', 'master', 'plain'):
               text = Path(f'alignment/{label}.asm').read_text()
               loops = []
               for block in re.split(r'\n(?=[0-9a-f]+ <)', text):
@@ -154,10 +159,11 @@ jobs:
         env:
           BASELINE_BRANCH: ${{ inputs.baseline_branch }}
         run: |
-          mkdir -p nightly-bundle/{master,baseline}/target/release nightly-bundle/master/tests
+          mkdir -p nightly-bundle/{master,baseline,plain}/target/release nightly-bundle/master/tests
           cp benchmark-master/target/release/librejson.so nightly-bundle/master/target/release/
           cp benchmark-baseline/target/release/librejson.so nightly-bundle/baseline/target/release/
-          sha256sum nightly-bundle/{baseline,master}/target/release/librejson.so
+          cp benchmark-plain/target/release/librejson.so nightly-bundle/plain/target/release/
+          sha256sum nightly-bundle/{baseline,master,plain}/target/release/librejson.so
           cp -R benchmark-master/tests/benchmarks nightly-bundle/master/tests/
           python - <<'PYTHON'
           import json, subprocess

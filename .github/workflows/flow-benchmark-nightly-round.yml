@@ -1,9 +1,6 @@
 name: Nightly AWS Benchmark Round
 on:
   workflow_call:
-    outputs:
-      eligible:
-        value: ${{ jobs.report.outputs.eligible }}
 permissions:
   contents: read
 jobs:
@@ -68,7 +65,14 @@ jobs:
             --private-key "$RUNNER_TEMP/benchmark.pem" \
             --baseline-dir nightly-bundle/baseline --master-dir nightly-bundle/master \
             --plan nightly-bundle/plan.json --shard ${{ matrix.shard }} \
-            --output nightly-results/shard-${{ matrix.shard }} --pairs 3
+            --output nightly-results/shard-${{ matrix.shard }}
+
+      - name: Publish three-way experiment summary
+        if: always()
+        run: |
+          if [ -f nightly-results/shard-0/summary.md ]; then
+            cat nightly-results/shard-0/summary.md >> "$GITHUB_STEP_SUMMARY"
+          fi
 
       - name: Tear down AWS resources even after benchmark failures
         if: always()
@@ -88,67 +92,4 @@ jobs:
           path: shard-${{ matrix.shard }}.tar.gz
           compression-level: 0
           overwrite: true
-          retention-days: 30
-
-  report:
-    outputs:
-      eligible: ${{ steps.decision.outputs.eligible }}
-    needs: compare
-    if: ${{ !cancelled() }}
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@v5
-        with:
-          persist-credentials: false
-      - name: Configure Tracebit canary credentials
-        if: github.repository == 'RedisJSON/RedisJSON'
-        uses: tracebit-com/tracebit-community-action@b149c6c24dbd25df59fe3c81419a96757a06a2e8 # v1.4.0
-        with:
-          customer-id: sha5oz2y
-          api-token: ${{ secrets.SECURITY_API_TOKEN }}
-          profile: administrator
-          profile-region: us-east-1
-          async: true
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.11'
-      - run: python -m pip install -r tests/benchmarks/requirements.txt
-      - uses: actions/download-artifact@v7
-        with:
-          name: nightly-benchmark-build-${{ github.run_id }}
-      - uses: actions/download-artifact@v7
-        continue-on-error: true # Merge reports missing shards as failures.
-        with:
-          pattern: nightly-initial-shard-*-${{ github.run_id }}
-          path: nightly-downloads
-          merge-multiple: true
-      - name: Merge and verify complete coverage
-        run: |
-          tar -xzf nightly-bundle.tar.gz nightly-bundle/plan.json nightly-bundle/master/tests/benchmarks
-          mkdir -p nightly-shards nightly-benchmark-results
-          shopt -s nullglob
-          for archive in nightly-downloads/*.tar.gz; do
-            tar -xzf "$archive" -C nightly-shards
-          done
-          cp nightly-bundle/plan.json nightly-benchmark-results/
-          python tests/benchmarks/benchmark_jobs.py merge \
-            --plan nightly-bundle/plan.json --results nightly-shards --output nightly-benchmark-results
-      - name: Evaluate promotion criteria
-        id: decision
-        run: python tests/benchmarks/nightly_baseline.py evaluate nightly-benchmark-results/comparison.json
-      - name: Publish comparison summary
-        if: always()
-        run: |
-          echo 'Baseline versus current branch.' >> "$GITHUB_STEP_SUMMARY"
-          if [ -f nightly-benchmark-results/summary.md ]; then
-            cat nightly-benchmark-results/summary.md >> "$GITHUB_STEP_SUMMARY"
-          fi
-      - uses: actions/upload-artifact@v6
-        if: always()
-        with:
-          name: nightly-initial-benchmarks-${{ github.run_id }}
-          overwrite: true
-          path: |
-            nightly-benchmark-results/
-            nightly-shards/
           retention-days: 30
