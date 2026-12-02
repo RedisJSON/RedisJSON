@@ -4383,6 +4383,54 @@ mod json_path_compiler_tests {
     }
 
     #[test]
+    fn static_scanner_saturates_overflowing_indexes() {
+        use super::{scan_static_path, DummyTrackerGenerator, PathCalculator, StaticStep};
+        for (path, value) in [
+            ("$[99999999999999999999]", i64::MAX),
+            ("$[-99999999999999999999]", i64::MIN),
+        ] {
+            let text = &path[2..path.len() - 1];
+            assert_eq!(
+                scan_static_path(path),
+                Some(vec![StaticStep::Index { text, value }]),
+                "{path}"
+            );
+        }
+        // Like the pest path, a saturated negative index clamps to the first element.
+        let doc = serde_json::json!([1, 2]);
+        for (path, expected) in [
+            ("$[99999999999999999999]", vec![]),
+            ("$[-99999999999999999999]", vec![serde_json::json!(1)]),
+        ] {
+            let query = compile(path).unwrap();
+            let values: Vec<_> = PathCalculator::<DummyTrackerGenerator>::create(&query)
+                .calc(&doc)
+                .iter()
+                .map(|v| v.inner_cloned())
+                .collect();
+            assert_eq!(values, expected, "{path}");
+        }
+    }
+
+    #[test]
+    fn static_scanner_leaves_a_leading_space_key_to_pest() {
+        use super::{scan_static_path, DummyTrackerGenerator, PathCalculator};
+        // pest skips whitespace after the opening quote, so `[" a"]` names the key `a`.
+        for path in [r#"$[" a"]"#, "$[' a']"] {
+            assert_eq!(scan_static_path(path), None, "{path}");
+            let doc = serde_json::json!({"a": 1, " a": 2});
+            let mut query = compile(path).unwrap();
+            assert!(query.is_static(), "{path}");
+            let values: Vec<_> = PathCalculator::<DummyTrackerGenerator>::create(&query)
+                .calc(&doc)
+                .iter()
+                .map(|v| v.inner_cloned())
+                .collect();
+            assert_eq!(values, vec![serde_json::json!(1)], "{path}");
+        }
+    }
+
+    #[test]
     fn test_compiler_size() {
         let query = compile("$.[\"foo\"]");
         assert_eq!(query.unwrap().size(), 1);
