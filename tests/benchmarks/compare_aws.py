@@ -11,6 +11,7 @@ import subprocess
 
 from redis.client import parse_info
 import yaml
+import profile_get_aws
 
 from compare_local import escape_dataset_unicode, run_pairs, throughput
 
@@ -141,6 +142,8 @@ def run_one(spec, module, directory, datasets, inventory, key, remote_config):
         measurements['ops_per_sec'] = throughput(json.loads(raw[0].read_text()))
         measurements['redis_version'] = parse_info(server)['redis_version']
         measurements['module_sha256'] = module_sha
+        profile_get_aws.profile(directory, spec, inventory, key, int(parse_info(server)['process_id']),
+                                lambda commands, host: remote_commands(inventory, key, commands, host))
         return measurements
     finally:
         # Dedicated topology owned by this job; reset failure must stop the run.
@@ -185,6 +188,8 @@ def compare(args):
     if plan and results['modules'] != plan['modules']:
         raise ValueError('Binaries differ from the shared build')
     configure_affinity(output, inventory, args.private_key.resolve())
+    profile_get_aws.prepare(lambda commands, host: remote_commands(
+        inventory, args.private_key.resolve(), commands, host))
     def run(spec, module, directory):
         value = run_one(spec, module, directory, datasets,
                         inventory, args.private_key.resolve(), remote_config)

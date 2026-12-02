@@ -35,10 +35,10 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           BASELINE_BRANCH: ${{ inputs.baseline_branch }}
         run: |
-          echo 'baseline=ff232903f6057b64f97e5e9b24453adaed30c375' >> "$GITHUB_OUTPUT"
-          echo 'candidate=789c17e85309d631fb6077141109419c4190f87c' >> "$GITHUB_OUTPUT"
+          echo 'baseline=789c17e85309d631fb6077141109419c4190f87c' >> "$GITHUB_OUTPUT"
+          echo 'candidate=e92f54e3bcb45c23271be6b5275bacb49ca2fdd6' >> "$GITHUB_OUTPUT"
           echo 'skip=false' >> "$GITHUB_OUTPUT"
-          echo 'Debug: 789c17e8 versus fixed baseline ff23290; Yelp and Yahoo2 only.' >> "$GITHUB_STEP_SUMMARY"
+          echo 'Profiling #1718: e92f54e3 versus parent 789c17e8; Yelp and Yahoo2 only.' >> "$GITHUB_STEP_SUMMARY"
 
   build:
     needs: resolve
