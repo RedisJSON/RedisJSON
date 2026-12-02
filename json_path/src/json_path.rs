@@ -1532,6 +1532,8 @@ pub struct PathCacheStats {
     pub evictions: u64,
     /// Paths not added because they exceed the size limits.
     pub oversize: u64,
+    /// Admitted paths with no owned form (a filter the lowering does not cover).
+    pub rejected: u64,
     /// Paths held now, and the heap bytes of their keys and owned forms.
     pub entries: usize,
     pub bytes: usize,
@@ -1548,6 +1550,8 @@ pub struct PathCacheStats {
 /// two compiles of a path cost what they cost without the cache, plus one hash and two short
 /// scans; only a path that keeps coming back pays for building its owned form, once. A
 /// workload whose paths never repeat, or repeat only once, never builds an owned form.
+/// A path whose owned form cannot be built or is too large is marked in `seen_rejected`
+/// and not tried again while its hash stays in the ring.
 ///
 /// The hash has fixed constants. Two paths with one hash are still told apart by their
 /// bytes; at worst the second is admitted sooner.
@@ -1558,6 +1562,8 @@ struct PathCache {
     seen: [u64; PATH_CACHE_ENTRIES],
     /// Bit `i` is set when the path of `seen[i]` has missed a second time.
     seen_twice: u64,
+    /// Bit `i` is set when the path of `seen[i]` was admitted and could not be cached.
+    seen_rejected: u64,
     seen_next: usize,
     /// `hashes[i]` is the hash of `slots[i].path`; scanned on every lookup.
     hashes: Vec<u64>,
@@ -1574,11 +1580,13 @@ thread_local! {
                 inserts: 0,
                 evictions: 0,
                 oversize: 0,
+                rejected: 0,
                 entries: 0,
                 bytes: 0,
             },
             seen: [0; PATH_CACHE_ENTRIES],
             seen_twice: 0,
+            seen_rejected: 0,
             seen_next: 0,
             hashes: Vec::new(),
             slots: Vec::new(),
@@ -1632,7 +1640,13 @@ fn path_cache_lookup(path: &str) -> PathCacheLookup {
         }
         cache.stats.misses += 1;
         match cache.seen.iter().position(|h| *h == hash) {
-            Some(i) if cache.seen_twice & (1u64 << i) != 0 => PathCacheLookup::Admit,
+            Some(i) if cache.seen_twice & (1u64 << i) != 0 => {
+                if cache.seen_rejected & (1u64 << i) != 0 {
+                    PathCacheLookup::Miss
+                } else {
+                    PathCacheLookup::Admit
+                }
+            }
             Some(i) => {
                 cache.seen_twice |= 1u64 << i;
                 PathCacheLookup::Miss
@@ -1641,12 +1655,32 @@ fn path_cache_lookup(path: &str) -> PathCacheLookup {
                 let i = cache.seen_next;
                 cache.seen[i] = hash;
                 cache.seen_twice &= !(1u64 << i);
+                cache.seen_rejected &= !(1u64 << i);
                 cache.seen_next = (i + 1) % PATH_CACHE_ENTRIES;
                 PathCacheLookup::Miss
             }
         }
     })
     .unwrap_or(PathCacheLookup::Miss)
+}
+
+impl PathCache {
+    /// Stop admitting the path with this hash while its first miss stays in the ring.
+    fn reject(&mut self, hash: u64) {
+        if let Some(i) = self.seen.iter().position(|h| *h == hash) {
+            self.seen_rejected |= 1u64 << i;
+        }
+    }
+}
+
+/// An admitted path (see [`PathCacheLookup::Admit`]) has no owned form: do not lower it
+/// again on its next compiles.
+fn path_cache_reject(path: &str) {
+    let hash = path_cache_hash(path);
+    with_path_cache(|cache| {
+        cache.stats.rejected += 1;
+        cache.reject(hash);
+    });
 }
 
 /// Add an admitted path (see [`PathCacheLookup::Admit`]), evicting the least recently used
@@ -1657,6 +1691,7 @@ fn path_cache_insert(path: &str, ir: &Arc<PathIr>) {
     with_path_cache(|cache| {
         if bytes > PATH_CACHE_MAX_ENTRY_BYTES {
             cache.stats.oversize += 1;
+            cache.reject(hash);
             return;
         }
         cache.tick += 1;
@@ -1827,8 +1862,12 @@ pub(crate) fn compile(path: &str) -> Result<Query<'_>, QueryCompilationError> {
                     // evaluates without the parse tree and is what the cache keeps. A
                     // path it cannot express, like one seen once or twice, keeps its
                     // pest tree.
-                    root: match admit.then(|| lower_path(&root)).flatten() {
-                        Some(ir) => {
+                    root: match admit.then(|| lower_path(&root)) {
+                        Some(None) => {
+                            path_cache_reject(path);
+                            QueryRoot::Pest(root)
+                        }
+                        Some(Some(ir)) => {
                             let ir = Arc::new(ir);
                             path_cache_insert(path, &ir);
                             QueryRoot::Ir(IrPath {
@@ -4659,12 +4698,25 @@ mod path_cache_tests {
         // Short to write, large in owned form: 80 wildcards.
         let wide = format!("$.items{}", "[*]".repeat(80));
         assert!(wide.len() <= PATH_CACHE_MAX_PATH_BYTES);
-        // The third and fourth compiles would be admitted, and are refused.
-        for _ in 0..4 {
+        // The third compile is admitted and refused; later ones are not lowered again.
+        for _ in 0..5 {
             assert!(get(&wide, &doc).is_empty());
         }
         let stats = path_cache_stats();
-        assert_eq!((stats.entries, stats.hits, stats.oversize), (0, 0, 2));
+        assert_eq!((stats.entries, stats.hits, stats.oversize), (0, 0, 1));
+    }
+
+    #[test]
+    fn a_path_without_owned_form_is_lowered_once() {
+        let doc = doc();
+        // `in` is not lowered, and the filter's text does not reveal it.
+        let path = "$.items[?(@.qty in [7, 9])].name";
+        for _ in 0..6 {
+            assert!(matches!(compile(path).unwrap().root, QueryRoot::Pest(_)));
+            assert_eq!(get(path, &doc), vec![json!("b"), json!("c")]);
+        }
+        let stats = path_cache_stats();
+        assert_eq!((stats.misses, stats.rejected, stats.entries), (12, 1, 0));
     }
 
     #[test]
