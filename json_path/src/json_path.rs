@@ -1504,6 +1504,8 @@ fn calc_abs_index(i: i64, n: usize) -> usize {
 
 /// Paths the compiled-path cache of one thread holds.
 const PATH_CACHE_ENTRIES: usize = 64;
+// `PathCache::seen_twice` has one bit per slot of the miss ring.
+const _: () = assert!(PATH_CACHE_ENTRIES <= u64::BITS as usize);
 /// A longer path is compiled every time.
 const PATH_CACHE_MAX_PATH_BYTES: usize = 256;
 /// A path whose key plus owned form takes more heap than this is compiled every time, so
@@ -1537,21 +1539,25 @@ pub struct PathCacheStats {
 
 /// The compiled-path cache of one thread: path string -> owned form, for the paths
 /// `lower_path` accepts. It holds the 64 most recently used such paths that were compiled
-/// at least twice in a short while. A path is looked up by its exact bytes, so two
+/// at least three times in a short while. A path is looked up by its exact bytes, so two
 /// spellings of one path are two entries.
 ///
-/// A path enters on its second compile, not its first: `seen` is a ring of the hashes of
-/// the last 64 paths that missed for the first time, and only a miss that finds its own
-/// hash there is lowered and inserted. A workload whose paths never repeat therefore pays
-/// one hash and two short scans per compile and never builds an owned form.
+/// A path enters on its third compile: `seen` is a ring of the hashes of the last 64 paths
+/// that missed for the first time, `seen_twice` marks the ones that have missed again since,
+/// and only a miss that finds its own hash marked there is lowered and inserted. The first
+/// two compiles of a path cost what they cost without the cache, plus one hash and two short
+/// scans; only a path that keeps coming back pays for building its owned form, once. A
+/// workload whose paths never repeat, or repeat only once, never builds an owned form.
 ///
 /// The hash has fixed constants. Two paths with one hash are still told apart by their
-/// bytes; at worst the second is admitted on its first compile.
+/// bytes; at worst the second is admitted sooner.
 struct PathCache {
     tick: u64,
     stats: PathCacheStats,
     /// Hashes of the last paths that missed without being admitted, oldest overwritten.
     seen: [u64; PATH_CACHE_ENTRIES],
+    /// Bit `i` is set when the path of `seen[i]` has missed a second time.
+    seen_twice: u64,
     seen_next: usize,
     /// `hashes[i]` is the hash of `slots[i].path`; scanned on every lookup.
     hashes: Vec<u64>,
@@ -1572,6 +1578,7 @@ thread_local! {
                 bytes: 0,
             },
             seen: [0; PATH_CACHE_ENTRIES],
+            seen_twice: 0,
             seen_next: 0,
             hashes: Vec::new(),
             slots: Vec::new(),
@@ -1601,9 +1608,10 @@ fn with_path_cache<R>(f: impl FnOnce(&mut PathCache) -> R) -> Option<R> {
 enum PathCacheLookup {
     /// Compiled before and still held.
     Hit(Arc<PathIr>),
-    /// Missed again within the last 64 first-time misses: worth lowering and inserting.
+    /// Missed for the third time while its first miss is among the last 64 first-time
+    /// misses: worth lowering and inserting.
     Admit,
-    /// Not held, and either too long or seen for the first time.
+    /// Not held, and either too long or seen for the first or second time.
     Miss,
 }
 
@@ -1623,12 +1631,19 @@ fn path_cache_lookup(path: &str) -> PathCacheLookup {
             }
         }
         cache.stats.misses += 1;
-        if cache.seen.contains(&hash) {
-            PathCacheLookup::Admit
-        } else {
-            cache.seen[cache.seen_next] = hash;
-            cache.seen_next = (cache.seen_next + 1) % PATH_CACHE_ENTRIES;
-            PathCacheLookup::Miss
+        match cache.seen.iter().position(|h| *h == hash) {
+            Some(i) if cache.seen_twice & (1u64 << i) != 0 => PathCacheLookup::Admit,
+            Some(i) => {
+                cache.seen_twice |= 1u64 << i;
+                PathCacheLookup::Miss
+            }
+            None => {
+                let i = cache.seen_next;
+                cache.seen[i] = hash;
+                cache.seen_twice &= !(1u64 << i);
+                cache.seen_next = (i + 1) % PATH_CACHE_ENTRIES;
+                PathCacheLookup::Miss
+            }
         }
     })
     .unwrap_or(PathCacheLookup::Miss)
@@ -1808,9 +1823,10 @@ pub(crate) fn compile(path: &str) -> Result<Query<'_>, QueryCompilationError> {
                 .into_inner();
             match classify_query(&expr, &empty) {
                 QueryClass::Path(root) => Ok(Query {
-                    // A path compiled for the second time gets its owned form, which
+                    // A path compiled for the third time gets its owned form, which
                     // evaluates without the parse tree and is what the cache keeps. A
-                    // path it cannot express, like one seen once, keeps its pest tree.
+                    // path it cannot express, like one seen once or twice, keeps its
+                    // pest tree.
                     root: match admit.then(|| lower_path(&root)).flatten() {
                         Some(ir) => {
                             let ir = Arc::new(ir);
@@ -4479,25 +4495,30 @@ mod path_cache_tests {
     }
 
     #[test]
-    fn a_path_enters_on_its_second_compile_and_hits_from_the_third() {
+    fn a_path_enters_on_its_third_compile_and_hits_from_the_fourth() {
         let doc = doc();
         let path = "$.items[?(@.qty>5)].name";
-        // First sight: the pest tree, nothing built for the cache.
+        // First and second sight: the pest tree, nothing built for the cache.
         assert!(matches!(compile(path).unwrap().root, QueryRoot::Pest(_)));
         assert_eq!(get(path, &doc), vec![json!("b"), json!("c")]);
         let second = path_cache_stats();
-        assert_eq!((second.hits, second.misses, second.inserts), (0, 2, 1));
+        assert_eq!((second.hits, second.misses, second.inserts), (0, 2, 0));
+        assert_eq!(second.entries, 0);
+        // Third sight: lowered and inserted.
+        assert!(matches!(compile(path).unwrap().root, QueryRoot::Ir(_)));
+        let third = path_cache_stats();
+        assert_eq!((third.hits, third.misses, third.inserts), (0, 3, 1));
         for _ in 0..3 {
             assert!(matches!(compile(path).unwrap().root, QueryRoot::Ir(_)));
             assert_eq!(get(path, &doc), vec![json!("b"), json!("c")]);
         }
         let later = path_cache_stats();
-        assert_eq!((later.hits, later.misses, later.inserts), (6, 2, 1));
-        assert_eq!((later.entries, later.bytes), (1, second.bytes));
+        assert_eq!((later.hits, later.misses, later.inserts), (6, 3, 1));
+        assert_eq!((later.entries, later.bytes), (1, third.bytes));
     }
 
     #[test]
-    fn a_path_compiled_once_is_never_lowered() {
+    fn a_path_compiled_once_or_twice_is_never_lowered() {
         let doc = doc();
         for i in 0..1000 {
             let path = format!("$.items[?(@.qty>{i})].name");
@@ -4508,8 +4529,9 @@ mod path_cache_tests {
             );
         }
         let stats = path_cache_stats();
-        // Two compiles of each path in a row: the second is admitted.
-        assert_eq!((stats.hits, stats.misses, stats.inserts), (0, 2000, 1000));
+        // Two compiles of each path in a row: none is admitted.
+        assert_eq!((stats.hits, stats.misses, stats.inserts), (0, 2000, 0));
+        assert_eq!(stats.entries, 0);
         let before = path_cache_stats();
         for i in 1000..2000 {
             let path = format!("$.items[?(@.qty>{i})].name");
@@ -4552,16 +4574,17 @@ mod path_cache_tests {
             "$['items'][?(@.qty>5)].name",
             "$ .items[?(@.qty>5)].name",
         ];
-        for round in 0..4usize {
+        for round in 0..5usize {
             for path in spellings {
                 assert_eq!(get(path, &doc), vec![json!("b"), json!("c")], "{path}");
             }
-            // Round 0 is every spelling's first sight, round 1 inserts it, then hits.
+            // Rounds 0 and 1 are every spelling's first and second sight, round 2 inserts
+            // it, then it hits.
             let stats = path_cache_stats();
-            assert_eq!(stats.entries, if round == 0 { 0 } else { spellings.len() });
+            assert_eq!(stats.entries, if round < 2 { 0 } else { spellings.len() });
             assert_eq!(
                 stats.hits as usize,
-                round.saturating_sub(1) * spellings.len()
+                round.saturating_sub(2) * spellings.len()
             );
         }
         // One byte apart is another path with another result.
@@ -4592,22 +4615,23 @@ mod path_cache_tests {
                 .map(|(_, name)| json!(name))
                 .collect()
         };
-        // Up to the capacity, every path stays: no eviction, all hits from the third pass.
-        for pass in 0..4usize {
+        // Up to the capacity, every path stays: no eviction, all hits from the fourth pass.
+        for pass in 0..5usize {
             for i in 0..capacity {
                 assert_eq!(get(&path(1000 + i), &doc), expected(1000 + i));
             }
             let stats = path_cache_stats();
             assert_eq!(stats.evictions, 0);
-            assert_eq!(stats.entries, if pass == 0 { 0 } else { capacity });
-            assert_eq!(stats.hits as usize, pass.max(1) * capacity - capacity);
+            assert_eq!(stats.entries, if pass < 2 { 0 } else { capacity });
+            assert_eq!(stats.hits as usize, pass.saturating_sub(2) * capacity);
         }
         for round in 0..3 {
             for i in 0..10 * capacity {
                 assert_eq!(get(&path(i % 12 + round), &doc), expected(i % 12 + round));
-                // Twice in a row, so the path is admitted and something is evicted.
-                assert_eq!(get(&path(i), &doc), expected(i), "{i}");
-                assert_eq!(get(&path(i), &doc), expected(i), "{i}");
+                // Three times in a row, so the path is admitted and something is evicted.
+                for _ in 0..3 {
+                    assert_eq!(get(&path(i), &doc), expected(i), "{i}");
+                }
                 let stats = path_cache_stats();
                 assert!(stats.entries <= capacity);
                 assert!(stats.bytes <= stats.entries * PATH_CACHE_MAX_ENTRY_BYTES);
@@ -4635,7 +4659,8 @@ mod path_cache_tests {
         // Short to write, large in owned form: 80 wildcards.
         let wide = format!("$.items{}", "[*]".repeat(80));
         assert!(wide.len() <= PATH_CACHE_MAX_PATH_BYTES);
-        for _ in 0..3 {
+        // The third and fourth compiles would be admitted, and are refused.
+        for _ in 0..4 {
             assert!(get(&wide, &doc).is_empty());
         }
         let stats = path_cache_stats();
@@ -4646,6 +4671,7 @@ mod path_cache_tests {
     fn popping_a_cached_query_leaves_the_cache_entry_whole() {
         let doc = doc();
         let path = "$.items[?(@.qty>5)].name";
+        let _ = compile(path).unwrap();
         let _ = compile(path).unwrap();
         let mut q = compile(path).unwrap();
         assert!(matches!(q.root, QueryRoot::Ir(_)));
@@ -4676,6 +4702,7 @@ mod path_cache_tests {
         assert!(matches!(pest.root, QueryRoot::Pest(_)));
         let expected = popped(&mut pest);
         assert_eq!(expected.len(), 5); // the root, `items` and its three objects
+        assert!(matches!(compile(path).unwrap().root, QueryRoot::Pest(_)));
         let mut ir = compile(path).unwrap();
         assert!(matches!(ir.root, QueryRoot::Ir(_)));
         assert_eq!(popped(&mut ir), expected);
@@ -4685,7 +4712,7 @@ mod path_cache_tests {
     fn each_thread_has_its_own_cache() {
         let doc = doc();
         let path = "$.items[*].name";
-        for _ in 0..3 {
+        for _ in 0..4 {
             assert_eq!(get(path, &doc).len(), 3);
         }
         assert_eq!(path_cache_stats().hits, 1);
@@ -4705,10 +4732,11 @@ mod path_cache_tests {
                 projection: None,
             };
             assert_eq!(calc(&q, &doc).len(), 3);
-            assert_eq!(get(path, &doc).len(), 3);
-            assert_eq!(get(path, &doc).len(), 3);
+            for _ in 0..3 {
+                assert_eq!(get(path, &doc).len(), 3);
+            }
             let stats = path_cache_stats();
-            assert_eq!((stats.hits, stats.misses, stats.entries), (0, 2, 1));
+            assert_eq!((stats.hits, stats.misses, stats.entries), (0, 3, 1));
         })
         .join()
         .unwrap();
