@@ -79,8 +79,8 @@ pub fn compile(s: &str) -> Result<Query<'_>, QueryCompilationError> {
 /// The query ownership is taken so it can not be used after. This allows
 /// the get a better performance if there is a need to calculate the query
 /// only once.
-pub fn calc_once<'j, 'p, S: SelectValue>(q: Query<'j>, json: &'p S) -> Vec<ValueRef<'p, S>> {
-    let q = q.take_admission();
+pub fn calc_once<'j, 'p, S: SelectValue>(mut q: Query<'j>, json: &'p S) -> Vec<ValueRef<'p, S>> {
+    q.take_admission();
     let calculator = PathCalculator::<'p, DummyTrackerGenerator> {
         query: None,
         tracker_generator: None,
@@ -111,8 +111,8 @@ pub fn calc_once<'j, 'p, S: SelectValue>(q: Query<'j>, json: &'p S) -> Vec<Value
 
 /// Test for a stored match without collecting values or tracking paths.
 /// The caller must reject projection queries before calling this function.
-pub fn exists<S: SelectValue>(q: Query<'_>, json: &S) -> bool {
-    let q = q.take_admission();
+pub fn exists<S: SelectValue>(mut q: Query<'_>, json: &S) -> bool {
+    q.take_admission();
     let calculator = PathCalculator::<DummyTrackerGenerator> {
         query: None,
         tracker_generator: None,
@@ -152,10 +152,10 @@ pub fn calc_once_projection<S: SelectValue>(q: Query, json: &S) -> Vec<serde_jso
 
 /// A version of `calc_once` that returns also paths.
 pub fn calc_once_with_paths<'p, S: SelectValue>(
-    q: Query<'_>,
+    mut q: Query<'_>,
     json: &'p S,
 ) -> Vec<CalculationResult<'p, S, PTracker>> {
-    let q = q.take_admission();
+    q.take_admission();
     let calculator = PathCalculator {
         query: None,
         tracker_generator: Some(PTrackerGenerator),
@@ -174,11 +174,11 @@ pub fn calc_once_with_paths<'p, S: SelectValue>(
 /// Unlike `calc_once_with_paths`, this does not collect the matches into a vector.
 /// Return `ControlFlow::Break(value)` to stop traversal immediately and return `value`.
 pub fn visit_once_with_paths<'p, S: SelectValue, B>(
-    q: Query<'_>,
+    mut q: Query<'_>,
     json: &'p S,
     mut visit: impl FnMut(CalculationResult<'p, S, PTracker>) -> std::ops::ControlFlow<B>,
 ) -> std::ops::ControlFlow<B> {
-    let q = q.take_admission();
+    q.take_admission();
     let calculator = PathCalculator {
         query: None,
         tracker_generator: Some(PTrackerGenerator),

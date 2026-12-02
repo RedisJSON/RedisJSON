@@ -265,9 +265,18 @@ impl<'i> Query<'i> {
     /// Called by the evaluation entry points that take the query by value. When the
     /// compile of this query admitted its path to the compiled-path cache, build the
     /// owned form now, insert it, and evaluate this query from it.
-    #[must_use]
+    #[inline]
     #[allow(dead_code)] // The standalone binary evaluates through `PathCalculator` only.
-    pub(crate) fn take_admission(mut self) -> Self {
+    pub(crate) fn take_admission(&mut self) {
+        if self.admit.is_some() {
+            self.admit_now();
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[allow(dead_code)]
+    fn admit_now(&mut self) {
         if let Some(path) = self.admit.take() {
             if let QueryRoot::Pest(root) = &self.root {
                 if let Some(ir) = path_cache_admit(path, root) {
@@ -275,7 +284,6 @@ impl<'i> Query<'i> {
                 }
             }
         }
-        self
     }
 
     /// Pop the last element from the compiled json path.
@@ -4672,8 +4680,9 @@ mod path_cache_tests {
 
     /// Evaluate as the entry points that take the query by value (`calc_once` and the
     /// others RedisJSON calls) do: an admitted path is built and inserted here.
-    fn calc_owned(q: super::Query<'_>, doc: &Value) -> Vec<Value> {
-        calc(&q.take_admission(), doc)
+    fn calc_owned(mut q: super::Query<'_>, doc: &Value) -> Vec<Value> {
+        q.take_admission();
+        calc(&q, doc)
             .into_iter()
             .map(|v| v.inner_cloned())
             .collect()
