@@ -161,7 +161,55 @@ fn remove(mut path: Vec<String>, root: &mut IValue) -> bool {
 /// `depth` is the depth of `node`. Mirrors `calc_ir` / `calc_static` for the segments a
 /// [`WriteStep`] can hold; a typed-array element is visited as its `PathValue` variant,
 /// as [`follow_path`] would resolve it.
+///
+/// Steps that select at most one node (a key, a single index) are followed in a loop, so
+/// a static path costs no call per segment; the walk fans out only at a step that can
+/// select several nodes.
+#[inline]
 fn visit_steps_mut<F>(
+    mut node: &mut IValue,
+    mut steps: &[WriteStep<'_>],
+    mut depth: usize,
+    visit: &mut F,
+) -> ControlFlow<RedisError>
+where
+    F: FnMut(PathValue<'_, '_>, usize) -> ControlFlow<RedisError>,
+{
+    loop {
+        match steps {
+            [] => return visit(PathValue::IValue(node), depth),
+            [WriteStep::Key(key), rest @ ..] => {
+                match node.as_object_mut().and_then(|obj| obj.get_mut(*key)) {
+                    Some(child) => node = child,
+                    None => return ControlFlow::Continue(()),
+                }
+                steps = rest;
+                depth += 1;
+            }
+            [WriteStep::Indexes([index]), rest @ ..] => {
+                let Some(arr) = node.as_array_mut() else {
+                    return ControlFlow::Continue(());
+                };
+                let i = WriteStep::abs_index(*index, arr.len() as usize);
+                if rest.is_empty() {
+                    return PathValue::get_from_array(arr, i)
+                        .map_or(ControlFlow::Continue(()), |target| visit(target, depth + 1));
+                }
+                // A typed-array element is a number: no further segment selects anything below it.
+                match arr.get_mut(i) {
+                    Some(child) => node = child,
+                    None => return ControlFlow::Continue(()),
+                }
+                steps = rest;
+                depth += 1;
+            }
+            _ => return visit_fan_out_mut(node, steps, depth, visit),
+        }
+    }
+}
+
+/// [`visit_steps_mut`] at a step that can select several nodes.
+fn visit_fan_out_mut<F>(
     node: &mut IValue,
     steps: &[WriteStep<'_>],
     depth: usize,
