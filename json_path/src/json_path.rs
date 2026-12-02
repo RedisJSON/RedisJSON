@@ -1444,6 +1444,17 @@ enum CmpResult {
 }
 
 impl<'i, 'j, S: SelectValue> TermEvaluationResult<'i, 'j, S> {
+    /// The value of a `decimal` literal: an integer when it fits in i64, else a float.
+    fn parse_decimal(s: &str) -> Self {
+        if let Ok(i) = s.parse::<i64>() {
+            TermEvaluationResult::Integer(i)
+        } else if let Ok(f) = s.parse::<f64>() {
+            TermEvaluationResult::Float(f)
+        } else {
+            TermEvaluationResult::Invalid
+        }
+    }
+
     fn cmp(&self, s: &Self) -> CmpResult {
         match (self, s) {
             (TermEvaluationResult::Integer(n1), TermEvaluationResult::Integer(n2)) => {
@@ -1870,12 +1881,13 @@ enum FastOperand<'i, 'j, S: SelectValue> {
     Const(TermEvaluationResult<'i, 'j, S>),
 }
 
-/// A `single_filter` lowered once per container: `lhs` alone is an existence test,
-/// `lhs op rhs` is a comparison.
+/// A `single_filter` lowered once per container.
 #[derive(Debug)]
-struct FastTest<'i, 'j, S: SelectValue> {
-    lhs: FastOperand<'i, 'j, S>,
-    cmp: Option<(FastCmp, FastOperand<'i, 'j, S>)>,
+enum FastTest<'i, 'j, S: SelectValue> {
+    /// A bare `@` query: true when it selects a node.
+    Exists(Vec<FastStep<'i>>),
+    /// `lhs op rhs`.
+    Compare(FastOperand<'i, 'j, S>, FastCmp, FastOperand<'i, 'j, S>),
 }
 
 /// One operand of `&&` / `||` in a lowered filter.
@@ -2310,15 +2322,7 @@ impl<'i, UPTG: UserPathTrackerGenerator> PathCalculator<'i, UPTG> {
         calc_data: &mut PathCalculatorData<'_, 'j, S, UPTG::PT>,
     ) -> TermEvaluationResult<'i, 'j, S> {
         match term.as_rule() {
-            Rule::decimal => {
-                if let Ok(i) = term.as_str().parse::<i64>() {
-                    TermEvaluationResult::Integer(i)
-                } else if let Ok(f) = term.as_str().parse::<f64>() {
-                    TermEvaluationResult::Float(f)
-                } else {
-                    TermEvaluationResult::Invalid
-                }
-            }
+            Rule::decimal => TermEvaluationResult::parse_decimal(term.as_str()),
             Rule::boolean_true => TermEvaluationResult::Bool(true),
             Rule::boolean_false => TermEvaluationResult::Bool(false),
             Rule::null => TermEvaluationResult::Null,
@@ -2781,15 +2785,9 @@ impl<'i, UPTG: UserPathTrackerGenerator> PathCalculator<'i, UPTG> {
                 }
                 Some(FastOperand::Current(steps))
             }
-            Rule::decimal => Some(FastOperand::Const(
-                if let Ok(i) = prim.as_str().parse::<i64>() {
-                    TermEvaluationResult::Integer(i)
-                } else if let Ok(f) = prim.as_str().parse::<f64>() {
-                    TermEvaluationResult::Float(f)
-                } else {
-                    TermEvaluationResult::Invalid
-                },
-            )),
+            Rule::decimal => Some(FastOperand::Const(TermEvaluationResult::parse_decimal(
+                prim.as_str(),
+            ))),
             Rule::boolean_true => Some(FastOperand::Const(TermEvaluationResult::Bool(true))),
             Rule::boolean_false => Some(FastOperand::Const(TermEvaluationResult::Bool(false))),
             Rule::null => Some(FastOperand::Const(TermEvaluationResult::Null)),
@@ -2813,7 +2811,10 @@ impl<'i, UPTG: UserPathTrackerGenerator> PathCalculator<'i, UPTG> {
         let lhs = Self::lower_filter_operand(inner.next()?)?;
         let Some(op) = inner.next() else {
             // A bare literal used as a test keeps the interpreter's truthiness rules.
-            return matches!(lhs, FastOperand::Current(_)).then_some(FastTest { lhs, cmp: None });
+            return match lhs {
+                FastOperand::Current(steps) => Some(FastTest::Exists(steps)),
+                FastOperand::Const(_) => None,
+            };
         };
         let cmp = match op.as_rule() {
             Rule::gt => FastCmp::Gt,
@@ -2825,10 +2826,7 @@ impl<'i, UPTG: UserPathTrackerGenerator> PathCalculator<'i, UPTG> {
             _ => return None,
         };
         let rhs = Self::lower_filter_operand(inner.next()?)?;
-        Some(FastTest {
-            lhs,
-            cmp: Some((cmp, rhs)),
-        })
+        Some(FastTest::Compare(lhs, cmp, rhs))
     }
 
     /// Lower one operand of `&&` / `||` (see `evaluate_filter_operand`).
@@ -2898,14 +2896,11 @@ impl<'i, UPTG: UserPathTrackerGenerator> PathCalculator<'i, UPTG> {
     }
 
     fn fast_test<'j, S: SelectValue>(test: &FastTest<'i, 'j, S>, json: &ValueRef<'j, S>) -> bool {
-        match &test.cmp {
+        match test {
             // Existence: any selected node counts (`path_exists`).
-            None => match &test.lhs {
-                FastOperand::Current(steps) => Self::fast_resolve(steps, json).is_some(),
-                FastOperand::Const(_) => false, // not lowered
-            },
-            Some((cmp, rhs)) => {
-                let lhs = Self::fast_operand(&test.lhs, json);
+            FastTest::Exists(steps) => Self::fast_resolve(steps, json).is_some(),
+            FastTest::Compare(lhs, cmp, rhs) => {
+                let lhs = Self::fast_operand(lhs, json);
                 let rhs = Self::fast_operand(rhs, json);
                 let (lhs, rhs): (&TermEvaluationResult<'i, 'j, S>, _) = (&lhs, &rhs);
                 match cmp {
@@ -3002,9 +2997,16 @@ impl<'i, UPTG: UserPathTrackerGenerator> PathCalculator<'i, UPTG> {
                             || json_type == SelectValueType::Object
                         {
                             // Classify the filter once for this container; candidates of a
-                            // lowered filter never touch the parse tree again.
-                            let fast = Self::lower_filter(&curr);
-                            if fast.is_none() && json.len().is_some_and(|len| len > 1) {
+                            // lowered filter never touch the parse tree again. Lowering walks
+                            // the filter's parse tree about as far as one interpreted candidate
+                            // does, so it only pays off from the second candidate on.
+                            let many = json.len().is_some_and(|len| len > 1);
+                            let fast = if many {
+                                Self::lower_filter(&curr)
+                            } else {
+                                None
+                            };
+                            if fast.is_none() && many {
                                 calc_data.root_cache.get_or_insert_with(Default::default);
                             }
                             /* lets expend the array, this is how most json path engines work.
