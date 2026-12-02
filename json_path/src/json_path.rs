@@ -1609,6 +1609,12 @@ struct PathCache {
     /// Bit `i` is set when the path of `seen[i]` was admitted and could not be cached.
     seen_rejected: u64,
     seen_next: usize,
+}
+
+/// The entries of the cache, in a thread-local of their own: this one needs a destructor,
+/// which the thread registers on its first access. A thread that never caches a path
+/// never touches it, so compiling a path once or twice registers and allocates nothing.
+struct PathCacheSlots {
     /// `hashes[i]` is the hash of `slots[i].path`; scanned on every lookup.
     hashes: Vec<u64>,
     slots: Vec<PathCacheEntry>,
@@ -1632,6 +1638,10 @@ thread_local! {
             seen_twice: 0,
             seen_rejected: 0,
             seen_next: 0,
+        })
+    };
+    static PATH_CACHE_SLOTS: RefCell<PathCacheSlots> = const {
+        RefCell::new(PathCacheSlots {
             hashes: Vec::new(),
             slots: Vec::new(),
         })
@@ -1674,12 +1684,25 @@ fn path_cache_lookup(path: &str) -> PathCacheLookup {
     let hash = path_cache_hash(path);
     with_path_cache(|cache| {
         cache.tick += 1;
-        for (i, _) in cache.hashes.iter().enumerate().filter(|(_, h)| **h == hash) {
-            let entry = &mut cache.slots[i];
-            if *entry.path == *path {
-                entry.used = cache.tick;
+        if cache.stats.entries > 0 {
+            let tick = cache.tick;
+            let hit = PATH_CACHE_SLOTS
+                .try_with(|table| {
+                    let table = &mut *table.borrow_mut();
+                    for (i, _) in table.hashes.iter().enumerate().filter(|(_, h)| **h == hash) {
+                        let entry = &mut table.slots[i];
+                        if *entry.path == *path {
+                            entry.used = tick;
+                            return Some(Arc::clone(&entry.ir));
+                        }
+                    }
+                    None
+                })
+                .ok()
+                .flatten();
+            if let Some(ir) = hit {
                 cache.stats.hits += 1;
-                return PathCacheLookup::Hit(Arc::clone(&entry.ir));
+                return PathCacheLookup::Hit(ir);
             }
         }
         cache.stats.misses += 1;
@@ -1745,27 +1768,38 @@ fn path_cache_insert(path: &str, ir: &Arc<PathIr>) {
             path: path.into(),
             ir: Arc::clone(ir),
         };
-        if cache.slots.len() < PATH_CACHE_ENTRIES {
-            if cache.slots.is_empty() {
-                cache.hashes.reserve_exact(PATH_CACHE_ENTRIES);
-                cache.slots.reserve_exact(PATH_CACHE_ENTRIES);
+        // `Some(bytes of the evicted entry)` once inserted; `None` during thread teardown.
+        let inserted = PATH_CACHE_SLOTS.try_with(|table| {
+            let table = &mut *table.borrow_mut();
+            if table.slots.len() < PATH_CACHE_ENTRIES {
+                if table.slots.is_empty() {
+                    table.hashes.reserve_exact(PATH_CACHE_ENTRIES);
+                    table.slots.reserve_exact(PATH_CACHE_ENTRIES);
+                }
+                table.hashes.push(hash);
+                table.slots.push(entry);
+                None
+            } else {
+                // The table is full, so not empty: `min_by_key` finds a slot.
+                let lru = table
+                    .slots
+                    .iter()
+                    .enumerate()
+                    .min_by_key(|(_, entry)| entry.used)
+                    .map_or(0, |(i, _)| i);
+                let evicted = table.slots[lru].bytes;
+                table.hashes[lru] = hash;
+                table.slots[lru] = entry;
+                Some(evicted)
             }
-            cache.hashes.push(hash);
-            cache.slots.push(entry);
-        } else {
-            let Some((lru, _)) = cache
-                .slots
-                .iter()
-                .enumerate()
-                .min_by_key(|(_, entry)| entry.used)
-            else {
-                return;
-            };
+        });
+        let Ok(evicted) = inserted else {
+            return;
+        };
+        if let Some(evicted) = evicted {
             cache.stats.evictions += 1;
             cache.stats.entries -= 1;
-            cache.stats.bytes -= cache.slots[lru].bytes;
-            cache.hashes[lru] = hash;
-            cache.slots[lru] = entry;
+            cache.stats.bytes -= evicted;
         }
         cache.stats.inserts += 1;
         cache.stats.entries += 1;
