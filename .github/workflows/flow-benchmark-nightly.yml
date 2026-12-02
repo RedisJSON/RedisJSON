@@ -34,7 +34,11 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           BASELINE_BRANCH: ${{ inputs.baseline_branch }}
-        run: python tests/benchmarks/nightly_baseline.py resolve
+        run: |
+          echo 'baseline=ff232903f6057b64f97e5e9b24453adaed30c375' >> "$GITHUB_OUTPUT"
+          echo 'candidate=e92f54e3bcb45c23271be6b5275bacb49ca2fdd6' >> "$GITHUB_OUTPUT"
+          echo 'skip=false' >> "$GITHUB_OUTPUT"
+          echo 'Debug: e92f54e3 versus fixed baseline ff23290; Yelp and Yahoo2 only.' >> "$GITHUB_STEP_SUMMARY"
 
   build:
     needs: resolve
@@ -112,8 +116,15 @@ jobs:
           revisions = {label: subprocess.check_output(['git', '-C', path, 'rev-parse', 'HEAD'], text=True).strip()
                        for label, path in [('baseline', 'benchmark-baseline'), ('master', 'benchmark-master')]}
           Path('nightly-bundle/revisions.json').write_text(json.dumps(revisions))
+          keep = {'defaults.yml', 'json_get_fulldoc_jsonsl-yelp_json.yml',
+                  'json_get_fulldoc_jsonsl-yahoo2_json.yml'}
+          suite = Path('nightly-bundle/master/tests/benchmarks')
+          assert all((suite / name).is_file() for name in keep)
+          for spec in suite.glob('*.yml'):
+              if spec.name not in keep:
+                  spec.unlink()
           PYTHON
-          python benchmark-driver/tests/benchmarks/benchmark_jobs.py plan --aws --bundle nightly-bundle --shards 5
+          python benchmark-driver/tests/benchmarks/benchmark_jobs.py plan --aws --bundle nightly-bundle --shards 1
           tar -czf nightly-bundle.tar.gz nightly-bundle
 
       - uses: actions/upload-artifact@v6
@@ -128,33 +139,3 @@ jobs:
     needs: build
     uses: ./.github/workflows/flow-benchmark-nightly-round.yml
     secrets: inherit
-
-  promote:
-    needs: [resolve, initial]
-    if: github.event_name == 'schedule' && github.ref == 'refs/heads/master' && needs.initial.outputs.eligible == 'true'
-    runs-on: ubuntu-24.04
-    permissions:
-      contents: write
-    steps:
-      - uses: actions/checkout@v5
-      - name: Configure Tracebit canary credentials
-        if: github.repository == 'RedisJSON/RedisJSON'
-        uses: tracebit-com/tracebit-community-action@b149c6c24dbd25df59fe3c81419a96757a06a2e8 # v1.4.0
-        with:
-          customer-id: sha5oz2y
-          api-token: ${{ secrets.SECURITY_API_TOKEN }}
-          profile: administrator
-          profile-region: us-east-1
-          async: true
-      - name: Advance baseline only if it has not changed
-        env:
-          BASELINE_SHA: ${{ needs.resolve.outputs.baseline }}
-          CANDIDATE_SHA: ${{ needs.resolve.outputs.candidate }}
-        run: |
-          git fetch origin "$CANDIDATE_SHA"
-          if git push --force-with-lease="refs/heads/benchmark-baseline:$BASELINE_SHA" origin "$CANDIDATE_SHA:refs/heads/benchmark-baseline"; then
-            echo "Promoted benchmark-baseline from $BASELINE_SHA to tested commit $CANDIDATE_SHA." >> "$GITHUB_STEP_SUMMARY"
-          else
-            echo 'Baseline was not promoted: it changed concurrently or the update was rejected.' >> "$GITHUB_STEP_SUMMARY"
-            exit 1
-          fi

@@ -13,7 +13,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [0, 1, 2, 3, 4]
+        shard: [0]
     steps:
       - uses: actions/checkout@v5
         with:
@@ -133,17 +133,6 @@ jobs:
           cp nightly-bundle/plan.json nightly-benchmark-results/
           python tests/benchmarks/benchmark_jobs.py merge \
             --plan nightly-bundle/plan.json --results nightly-shards --output nightly-benchmark-results
-      - name: Publish final throughput to Grafana data source
-        if: ${{ !cancelled() }}
-        env:
-          PERFORMANCE_RTS_HOST: ${{ secrets.PERFORMANCE_RTS_HOST }}
-          PERFORMANCE_RTS_PORT: ${{ secrets.PERFORMANCE_RTS_PORT }}
-          PERFORMANCE_RTS_AUTH: ${{ secrets.PERFORMANCE_RTS_AUTH }}
-        run: |
-          python tests/benchmarks/benchmark_jobs.py publish \
-            --plan nightly-bundle/plan.json \
-            --results nightly-benchmark-results/comparison.json \
-            --benchmarks-dir nightly-bundle/master/tests/benchmarks
       - name: Evaluate promotion criteria
         id: decision
         run: python tests/benchmarks/nightly_baseline.py evaluate nightly-benchmark-results/comparison.json
