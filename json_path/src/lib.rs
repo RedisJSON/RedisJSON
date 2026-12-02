@@ -13,7 +13,7 @@ pub mod select_value;
 
 use crate::json_path::{
     CalculationResult, DummyTracker, DummyTrackerGenerator, PTracker, PTrackerGenerator,
-    PathCalculator, Query, QueryCompilationError, UserPathTracker,
+    PathCalculator, Query, QueryCompilationError, QueryRoot, UserPathTracker,
 };
 use crate::select_value::{SelectValue, ValueRef};
 
@@ -79,28 +79,44 @@ pub fn compile(s: &str) -> Result<Query<'_>, QueryCompilationError> {
 /// the get a better performance if there is a need to calculate the query
 /// only once.
 pub fn calc_once<'j, 'p, S: SelectValue>(q: Query<'j>, json: &'p S) -> Vec<ValueRef<'p, S>> {
-    let root = q.root;
-    PathCalculator::<'p, DummyTrackerGenerator> {
+    let calculator = PathCalculator::<'p, DummyTrackerGenerator> {
         query: None,
         tracker_generator: None,
-    }
-    .calc_with_paths_on_root(ValueRef::Borrowed(json), root)
-    .into_iter()
-    .map(|e: CalculationResult<'p, S, DummyTracker>| e.res)
-    .collect()
+    };
+    let root = match q.root {
+        QueryRoot::Pest(root) => root,
+        QueryRoot::Static(steps) => {
+            return calculator
+                .calc_static(&steps, ValueRef::Borrowed(json))
+                .map(|e| e.res)
+                .into_iter()
+                .collect();
+        }
+    };
+    calculator
+        .calc_with_paths_on_root(ValueRef::Borrowed(json), root)
+        .into_iter()
+        .map(|e: CalculationResult<'p, S, DummyTracker>| e.res)
+        .collect()
 }
 
 /// Test for a stored match without collecting values or tracking paths.
 /// The caller must reject projection queries before calling this function.
 pub fn exists<S: SelectValue>(q: Query<'_>, json: &S) -> bool {
-    PathCalculator::<DummyTrackerGenerator> {
+    let calculator = PathCalculator::<DummyTrackerGenerator> {
         query: None,
         tracker_generator: None,
+    };
+    match q.root {
+        QueryRoot::Pest(root) => calculator
+            .visit_with_paths_on_root(ValueRef::Borrowed(json), root, &mut |_| {
+                std::ops::ControlFlow::Break(())
+            })
+            .is_break(),
+        QueryRoot::Static(steps) => calculator
+            .calc_static(&steps, ValueRef::Borrowed(json))
+            .is_some(),
     }
-    .visit_with_paths_on_root(ValueRef::Borrowed(json), q.root, &mut |_| {
-        std::ops::ControlFlow::Break(())
-    })
-    .is_break()
 }
 
 /// Calc once for a projection query (e.g. `$.a + 1`, `$arr.length()`, `$.obj.keys()`,
@@ -124,12 +140,17 @@ pub fn calc_once_with_paths<'p, S: SelectValue>(
     q: Query<'_>,
     json: &'p S,
 ) -> Vec<CalculationResult<'p, S, PTracker>> {
-    let root = q.root;
-    PathCalculator {
+    let calculator = PathCalculator {
         query: None,
         tracker_generator: Some(PTrackerGenerator),
+    };
+    match q.root {
+        QueryRoot::Pest(root) => calculator.calc_with_paths_on_root(ValueRef::Borrowed(json), root),
+        QueryRoot::Static(steps) => calculator
+            .calc_static(&steps, ValueRef::Borrowed(json))
+            .into_iter()
+            .collect(),
     }
-    .calc_with_paths_on_root(ValueRef::Borrowed(json), root)
 }
 
 /// Visit each match immediately, preserving query order and duplicate matches.
@@ -140,26 +161,31 @@ pub fn visit_once_with_paths<'p, S: SelectValue, B>(
     json: &'p S,
     mut visit: impl FnMut(CalculationResult<'p, S, PTracker>) -> std::ops::ControlFlow<B>,
 ) -> std::ops::ControlFlow<B> {
-    PathCalculator {
+    let calculator = PathCalculator {
         query: None,
         tracker_generator: Some(PTrackerGenerator),
+    };
+    match q.root {
+        QueryRoot::Pest(root) => {
+            calculator.visit_with_paths_on_root(ValueRef::Borrowed(json), root, &mut visit)
+        }
+        QueryRoot::Static(steps) => {
+            match calculator.calc_static(&steps, ValueRef::Borrowed(json)) {
+                Some(matched) => visit(matched),
+                None => std::ops::ControlFlow::Continue(()),
+            }
+        }
     }
-    .visit_with_paths_on_root(ValueRef::Borrowed(json), q.root, &mut visit)
 }
 
 /// A version of `calc_once` that returns only paths as Vec<Vec<String>>.
 pub fn calc_once_paths<S: SelectValue>(q: Query, json: &S) -> Vec<Vec<String>> {
-    let root = q.root;
-    PathCalculator {
-        query: None,
-        tracker_generator: Some(PTrackerGenerator),
-    }
-    .calc_with_paths_on_root(ValueRef::Borrowed(json), root)
-    .into_iter()
-    // SAFETY: `PTrackerGenerator` is configured above: every match must have a path tracker so
-    // path count stays aligned with the value match count (callers rely on this).
-    .map(|e| e.path_tracker.unwrap().to_string_path())
-    .collect()
+    calc_once_with_paths(q, json)
+        .into_iter()
+        // SAFETY: `PTrackerGenerator` is configured above: every match must have a path tracker so
+        // path count stays aligned with the value match count (callers rely on this).
+        .map(|e| e.path_tracker.unwrap().to_string_path())
+        .collect()
 }
 
 #[cfg(test)]
