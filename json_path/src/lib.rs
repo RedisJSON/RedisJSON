@@ -80,6 +80,7 @@ pub fn compile(s: &str) -> Result<Query<'_>, QueryCompilationError> {
 /// the get a better performance if there is a need to calculate the query
 /// only once.
 pub fn calc_once<'j, 'p, S: SelectValue>(q: Query<'j>, json: &'p S) -> Vec<ValueRef<'p, S>> {
+    let q = q.take_admission();
     let calculator = PathCalculator::<'p, DummyTrackerGenerator> {
         query: None,
         tracker_generator: None,
@@ -111,6 +112,7 @@ pub fn calc_once<'j, 'p, S: SelectValue>(q: Query<'j>, json: &'p S) -> Vec<Value
 /// Test for a stored match without collecting values or tracking paths.
 /// The caller must reject projection queries before calling this function.
 pub fn exists<S: SelectValue>(q: Query<'_>, json: &S) -> bool {
+    let q = q.take_admission();
     let calculator = PathCalculator::<DummyTrackerGenerator> {
         query: None,
         tracker_generator: None,
@@ -153,6 +155,7 @@ pub fn calc_once_with_paths<'p, S: SelectValue>(
     q: Query<'_>,
     json: &'p S,
 ) -> Vec<CalculationResult<'p, S, PTracker>> {
+    let q = q.take_admission();
     let calculator = PathCalculator {
         query: None,
         tracker_generator: Some(PTrackerGenerator),
@@ -175,6 +178,7 @@ pub fn visit_once_with_paths<'p, S: SelectValue, B>(
     json: &'p S,
     mut visit: impl FnMut(CalculationResult<'p, S, PTracker>) -> std::ops::ControlFlow<B>,
 ) -> std::ops::ControlFlow<B> {
+    let q = q.take_admission();
     let calculator = PathCalculator {
         query: None,
         tracker_generator: Some(PTrackerGenerator),
@@ -242,7 +246,7 @@ mod json_path_tests {
             ("$.items[?(@.qty>5)]", true),
             ("$.items[?(@.qty>50)]", false),
         ] {
-            // A non-static path is cached on its third compile and served from it after.
+            // A non-static path is cached when its second compile is evaluated.
             for _ in 0..3 {
                 assert_eq!(crate::exists(crate::compile(path).unwrap(), &doc), expected);
             }
