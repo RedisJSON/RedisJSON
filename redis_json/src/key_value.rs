@@ -282,6 +282,18 @@ impl<'a, V: SelectValue + 'a> KeyValue<'a, V> {
         format: &ReplyFormatOptions,
         is_legacy: bool,
     ) -> RedisResult {
+        if !PATHS && path == "$" && format.no_formatting() {
+            // JSONPath returns a one-element nodelist. Legacy GET returns the document.
+            let mut out = Vec::with_capacity(128);
+            if !is_legacy {
+                out.push(b'[');
+            }
+            self.val.as_ref().write_compact_json(&mut out)?;
+            if !is_legacy {
+                out.push(b']');
+            }
+            return Ok(RedisValue::StringBuffer(out));
+        }
         let results = self
             .read_results::<PATHS>(compile(path)?, is_legacy)?
             .ok_or_else(err_invalid_path)?;
