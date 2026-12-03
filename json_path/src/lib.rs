@@ -13,7 +13,7 @@ pub mod select_value;
 
 use crate::json_path::{
     CalculationResult, DummyTracker, DummyTrackerGenerator, PTracker, PTrackerGenerator,
-    PathCalculator, Query, QueryCompilationError, UserPathTracker,
+    PathCalculator, Query, QueryCompilationError, QueryRoot, UserPathTracker,
 };
 use crate::select_value::{SelectValue, ValueRef};
 
@@ -79,28 +79,44 @@ pub fn compile(s: &str) -> Result<Query<'_>, QueryCompilationError> {
 /// the get a better performance if there is a need to calculate the query
 /// only once.
 pub fn calc_once<'j, 'p, S: SelectValue>(q: Query<'j>, json: &'p S) -> Vec<ValueRef<'p, S>> {
-    let root = q.root;
-    PathCalculator::<'p, DummyTrackerGenerator> {
+    let calculator = PathCalculator::<'p, DummyTrackerGenerator> {
         query: None,
         tracker_generator: None,
-    }
-    .calc_with_paths_on_root(ValueRef::Borrowed(json), root)
-    .into_iter()
-    .map(|e: CalculationResult<'p, S, DummyTracker>| e.res)
-    .collect()
+    };
+    let root = match q.root {
+        QueryRoot::Pest(root) => root,
+        QueryRoot::Static(steps) => {
+            return calculator
+                .calc_static(&steps, ValueRef::Borrowed(json))
+                .map(|e| e.res)
+                .into_iter()
+                .collect();
+        }
+    };
+    calculator
+        .calc_with_paths_on_root(ValueRef::Borrowed(json), root)
+        .into_iter()
+        .map(|e: CalculationResult<'p, S, DummyTracker>| e.res)
+        .collect()
 }
 
 /// Test for a stored match without collecting values or tracking paths.
 /// The caller must reject projection queries before calling this function.
 pub fn exists<S: SelectValue>(q: Query<'_>, json: &S) -> bool {
-    PathCalculator::<DummyTrackerGenerator> {
+    let calculator = PathCalculator::<DummyTrackerGenerator> {
         query: None,
         tracker_generator: None,
+    };
+    match q.root {
+        QueryRoot::Pest(root) => calculator
+            .visit_with_paths_on_root(ValueRef::Borrowed(json), root, &mut |_| {
+                std::ops::ControlFlow::Break(())
+            })
+            .is_break(),
+        QueryRoot::Static(steps) => calculator
+            .calc_static(&steps, ValueRef::Borrowed(json))
+            .is_some(),
     }
-    .visit_with_paths_on_root(ValueRef::Borrowed(json), q.root, &mut |_| {
-        std::ops::ControlFlow::Break(())
-    })
-    .is_break()
 }
 
 /// Calc once for a projection query (e.g. `$.a + 1`, `$arr.length()`, `$.obj.keys()`,
@@ -124,12 +140,17 @@ pub fn calc_once_with_paths<'p, S: SelectValue>(
     q: Query<'_>,
     json: &'p S,
 ) -> Vec<CalculationResult<'p, S, PTracker>> {
-    let root = q.root;
-    PathCalculator {
+    let calculator = PathCalculator {
         query: None,
         tracker_generator: Some(PTrackerGenerator),
+    };
+    match q.root {
+        QueryRoot::Pest(root) => calculator.calc_with_paths_on_root(ValueRef::Borrowed(json), root),
+        QueryRoot::Static(steps) => calculator
+            .calc_static(&steps, ValueRef::Borrowed(json))
+            .into_iter()
+            .collect(),
     }
-    .calc_with_paths_on_root(ValueRef::Borrowed(json), root)
 }
 
 /// Visit each match immediately, preserving query order and duplicate matches.
@@ -140,26 +161,31 @@ pub fn visit_once_with_paths<'p, S: SelectValue, B>(
     json: &'p S,
     mut visit: impl FnMut(CalculationResult<'p, S, PTracker>) -> std::ops::ControlFlow<B>,
 ) -> std::ops::ControlFlow<B> {
-    PathCalculator {
+    let calculator = PathCalculator {
         query: None,
         tracker_generator: Some(PTrackerGenerator),
+    };
+    match q.root {
+        QueryRoot::Pest(root) => {
+            calculator.visit_with_paths_on_root(ValueRef::Borrowed(json), root, &mut visit)
+        }
+        QueryRoot::Static(steps) => {
+            match calculator.calc_static(&steps, ValueRef::Borrowed(json)) {
+                Some(matched) => visit(matched),
+                None => std::ops::ControlFlow::Continue(()),
+            }
+        }
     }
-    .visit_with_paths_on_root(ValueRef::Borrowed(json), q.root, &mut visit)
 }
 
 /// A version of `calc_once` that returns only paths as Vec<Vec<String>>.
 pub fn calc_once_paths<S: SelectValue>(q: Query, json: &S) -> Vec<Vec<String>> {
-    let root = q.root;
-    PathCalculator {
-        query: None,
-        tracker_generator: Some(PTrackerGenerator),
-    }
-    .calc_with_paths_on_root(ValueRef::Borrowed(json), root)
-    .into_iter()
-    // SAFETY: `PTrackerGenerator` is configured above: every match must have a path tracker so
-    // path count stays aligned with the value match count (callers rely on this).
-    .map(|e| e.path_tracker.unwrap().to_string_path())
-    .collect()
+    calc_once_with_paths(q, json)
+        .into_iter()
+        // SAFETY: `PTrackerGenerator` is configured above: every match must have a path tracker so
+        // path count stays aligned with the value match count (callers rely on this).
+        .map(|e| e.path_tracker.unwrap().to_string_path())
+        .collect()
 }
 
 #[cfg(test)]
@@ -168,6 +194,89 @@ mod json_path_tests {
     use crate::{create, create_with_generator};
     use serde_json::json;
     use serde_json::Value;
+
+    #[test]
+    fn static_scanner_matches_pest() {
+        use crate::json_path::{compile_with_pest, QueryRoot};
+        use crate::{calc_once_with_paths, compile};
+        use serde_json::{json, Map, Value};
+
+        let mut keys: Map<String, Value> = (0..=127u8)
+            .map(|byte| (char::from(byte).to_string(), json!(byte)))
+            .collect();
+        keys.insert(String::new(), json!("empty key"));
+        keys.insert("1a".into(), json!("digit prefix"));
+        keys.insert("nested".into(), json!([{"x": true}]));
+        let docs = [Value::Object(keys), json!([0, 1, 2, 3, 4, 5, 6, 7, 8, 9])];
+        let compare = |path: &str| {
+            let (mut scan, mut pest) = match (compile(path), compile_with_pest(path)) {
+                (Ok(scan), Ok(pest)) => (scan, pest),
+                (Err(scan), Err(pest)) => {
+                    assert_eq!(scan.to_string(), pest.to_string(), "{path:?}");
+                    return;
+                }
+                (scan, pest) => panic!("compiler disagreement for {path:?}: {scan:?}, {pest:?}"),
+            };
+            for doc in &docs {
+                // CalculationResult equality includes the matched value and its typed path tracker.
+                assert_eq!(
+                    calc_once_with_paths(scan.clone(), doc),
+                    calc_once_with_paths(pest.clone(), doc),
+                    "{path:?}"
+                );
+            }
+            assert_eq!(scan.is_static(), pest.is_static(), "{path:?}");
+            assert_eq!(scan.size(), pest.size(), "{path:?}");
+            let (mut scan_keys, mut pest_keys) = (scan.clone(), pest.clone());
+            loop {
+                let key = scan_keys.pop_last_object_key();
+                assert_eq!(key, pest_keys.pop_last_object_key(), "{path:?}");
+                if key.is_none() {
+                    break;
+                }
+            }
+            loop {
+                let token = scan.pop_last();
+                assert_eq!(token, pest.pop_last(), "{path:?}");
+                if token.is_none() {
+                    break;
+                }
+            }
+        };
+
+        assert!(matches!(
+            compile("$.nested[0].x").unwrap().root,
+            QueryRoot::Static(_)
+        ));
+        for byte in 0..=127u8 {
+            let c = char::from(byte);
+            for path in [
+                format!("$.{c}"),
+                format!("$['{c}']"),
+                format!(r#"$["{c}"]"#),
+                format!("$[{c}]"),
+            ] {
+                compare(&path);
+            }
+        }
+        for path in [
+            "$",
+            "$.nested[0].x",
+            "$[-0]",
+            "$[-1]",
+            "$.[0]",
+            "$['']",
+            "$.1a",
+            "$.",
+            "$..",
+            "$[ 1 ]",
+            "$[007]",
+            "$['a' ]",
+            "$['unterminated]",
+        ] {
+            compare(path);
+        }
+    }
 
     #[test]
     fn exists_matches_stored_values() {
