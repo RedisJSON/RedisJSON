@@ -1386,15 +1386,14 @@ pub fn prepare_paths_for_updating(paths: &mut Vec<Vec<String>>) {
     paths.sort_by(|v1, v2| compare_paths_for_mutation(v1, v2));
     // Remove paths which are nested by others (on each sub-tree only top most ancestor should be deleted)
     // (TODO: Add a mode in which the jsonpath selector will already skip nested paths)
+    let all_paths: HashSet<&[String]> = paths.iter().map(Vec::as_slice).collect();
     let is_nested: Vec<bool> = paths
         .iter()
         .map(|path| {
             // Check if path is a proper nested path of p
             // A path is nested if its segments start with all of p's segments (compared per
             // segment, so a member name containing a comma is not mistaken for nesting)
-            paths
-                .iter()
-                .any(|p| p.len() < path.len() && path.starts_with(p))
+            (0..path.len()).any(|prefix_len| all_paths.contains(&path[..prefix_len]))
         })
         .collect();
     let mut is_nested = is_nested.into_iter();
