@@ -27,6 +27,7 @@ use redis_module::{NextArg, RedisError, RedisResult, RedisString, REDIS_OK};
 use std::borrow::Borrow;
 use std::cmp::Ordering;
 use std::collections::HashSet;
+use std::mem;
 use std::str::FromStr;
 
 use json_path::{calc_once_with_paths, compile, json_path::Query, json_path::UserPathTracker};
@@ -1396,8 +1397,12 @@ pub fn prepare_paths_for_updating(paths: &mut Vec<Vec<String>>) {
             (0..path.len()).any(|prefix_len| all_paths.contains(&path[..prefix_len]))
         })
         .collect();
-    let mut is_nested = is_nested.into_iter();
-    paths.retain(|_| !is_nested.next().expect("one flag per path"));
+    let kept: Vec<Vec<String>> = mem::take(paths)
+        .into_iter()
+        .zip(is_nested)
+        .filter_map(|(path, is_nested)| (!is_nested).then_some(path))
+        .collect();
+    *paths = kept;
 }
 
 ///
