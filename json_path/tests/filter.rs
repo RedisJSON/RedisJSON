@@ -585,9 +585,8 @@ fn regex_with_nodelist_pattern() {
 fn singular_operand_filters_match_general_evaluation() {
     setup();
 
-    // Filters made of singular `@` queries and scalar literals are lowered once per
-    // container; joined with a `$` operand they run on the general evaluator instead.
-    // Both forms must select the same rows.
+    // The integer comparison may be reused across candidates. Extra operands,
+    // grouping and unsupported leaves must preserve the same selections.
     let doc = json!({
         "t": 2, "on": true,
         "rows": [
@@ -602,6 +601,7 @@ fn singular_operand_filters_match_general_evaluation() {
         (r#"@['x','y']"#, json!([0, 1])),
         (r#"@.v[0] == 1"#, json!([0])),
         (r#"@.v[-1] == 3"#, json!([2])),
+        (r#"@.v[-1] == 2"#, json!([0])),
         (r#"@.v[0,1]"#, json!([0, 2])),
         (r#"@..x"#, json!([0, 1])),
         (r#"@.f == 1.5"#, json!([0])),
@@ -628,6 +628,21 @@ fn singular_operand_filters_match_general_evaluation() {
         ] {
             select_and_then_compare(&path, doc.clone(), ids.clone());
         }
+    }
+}
+
+#[test]
+fn nested_filter_negations_over_three_candidates() {
+    setup();
+    let doc = json!({"rows": [{"k": 1}, {"k": 3}, {"k": 2}]});
+    for depth in [16, 17] {
+        let path = format!("$.rows[?{}(@.k > 1)].k", "!".repeat(depth));
+        let expected = if depth % 2 == 0 {
+            json!([3, 2])
+        } else {
+            json!([1])
+        };
+        select_and_then_compare(&path, doc.clone(), expected);
     }
 }
 

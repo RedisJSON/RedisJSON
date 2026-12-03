@@ -329,7 +329,7 @@ mod json_path_tests {
             ("$.items[?(@.qty>5)]", true),
             ("$.items[?(@.qty>50)]", false),
         ] {
-            // A non-static path is cached when its second compile is evaluated.
+            // A non-static path is cached on its second by-value evaluation.
             for _ in 0..3 {
                 assert_eq!(crate::exists(crate::compile(path).unwrap(), &doc), expected);
             }
