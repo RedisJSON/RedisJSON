@@ -2648,6 +2648,21 @@ enum FastConst {
 }
 
 impl FastConst {
+    /// The parser supplies a decimal and an optional unary sign separately.
+    /// Share the interpreter's conversion, including integer overflow to float.
+    fn decimal(text: &str, sign: Option<Rule>) -> Self {
+        let value = TermEvaluationResult::<Value>::parse_decimal(text);
+        let value = match sign {
+            Some(sign) => arith_unary(sign, value),
+            None => value,
+        };
+        match value {
+            TermEvaluationResult::Integer(i) => Self::Integer(i),
+            TermEvaluationResult::Float(f) => Self::Float(f),
+            _ => Self::Invalid,
+        }
+    }
+
     /// The literal as the interpreter's `evaluate_single_term` yields it. A string is a
     /// borrowed `Str` whether or not it had escapes; `Str` and `String` compare alike.
     fn term<'a, 'j, S: SelectValue>(&'a self) -> TermEvaluationResult<'a, 'j, S> {
@@ -2708,7 +2723,7 @@ struct FastFilter {
 /// `evaluate_single_term` converts it. `None` keeps the filter on the interpreter.
 fn lower_filter_operand(expr: Pair<'_, Rule>) -> Option<FastOperand> {
     // arith_expr -> one arith_term -> one arith_factor -> one primary: no arithmetic
-    // operator, no unary sign, no method / `~` suffix, no parentheses.
+    // operator, method / `~` suffix, or parentheses. Numeric literals may carry a sign.
     let mut terms = expr.into_inner();
     let term = terms.next()?;
     if terms.next().is_some() {
@@ -2721,8 +2736,11 @@ fn lower_filter_operand(expr: Pair<'_, Rule>) -> Option<FastOperand> {
     }
     let mut prims = factor.into_inner();
     let prim = prims.next()?;
-    if prims.next().is_some() {
-        return None;
+    if let Some(operand) = prims.next() {
+        return (matches!(prim.as_rule(), Rule::neg | Rule::pos)
+            && operand.as_rule() == Rule::decimal
+            && prims.next().is_none())
+        .then(|| FastOperand::Const(FastConst::decimal(operand.as_str(), Some(prim.as_rule()))));
     }
     match prim.as_rule() {
         Rule::from_current => {
@@ -2757,15 +2775,7 @@ fn lower_filter_operand(expr: Pair<'_, Rule>) -> Option<FastOperand> {
             }
             Some(FastOperand::Current(steps))
         }
-        Rule::decimal => Some(FastOperand::Const(
-            if let Ok(i) = prim.as_str().parse::<i64>() {
-                FastConst::Integer(i)
-            } else if let Ok(f) = prim.as_str().parse::<f64>() {
-                FastConst::Float(f)
-            } else {
-                FastConst::Invalid
-            },
-        )),
+        Rule::decimal => Some(FastOperand::Const(FastConst::decimal(prim.as_str(), None))),
         Rule::boolean_true => Some(FastOperand::Const(FastConst::Bool(true))),
         Rule::boolean_false => Some(FastOperand::Const(FastConst::Bool(false))),
         Rule::null => Some(FastOperand::Const(FastConst::Null)),
@@ -4356,6 +4366,39 @@ mod json_path_compiler_tests {
     }
 
     #[test]
+    fn signed_numeric_filter_literals_use_the_interpreters_conversion() {
+        use super::{DummyTrackerGenerator, PathCalculator, Rule};
+        let doc = serde_json::json!({"values": [-3, -1.5, 0, 3], "compare": true});
+        for literal in [
+            "-3",
+            "-1.5",
+            "+0",
+            "-0",
+            "+3",
+            "-9223372036854775808",
+            "+9223372036854775808",
+        ] {
+            let path = format!("$.values[?@ >= {literal}]");
+            let query = compile(&path).unwrap();
+            let filter = query
+                .pest_root()
+                .find(|p| p.as_rule() == Rule::filter)
+                .unwrap();
+            assert!(super::lower_filter(&filter).is_some(), "{path}");
+            let fallback = format!("$.values[?@ >= {literal} && $.compare]");
+            let interpreted = compile(&fallback).unwrap();
+            let fast = PathCalculator::<DummyTrackerGenerator>::create(&query).calc(&doc);
+            let slow = PathCalculator::<DummyTrackerGenerator>::create(&interpreted).calc(&doc);
+            assert!(
+                fast.iter()
+                    .map(|value| value.as_ref())
+                    .eq(slow.iter().map(|value| value.as_ref())),
+                "{path}"
+            );
+        }
+    }
+
+    #[test]
     fn deeply_nested_filters_stay_on_the_interpreter() {
         use super::{DummyTrackerGenerator, PathCalculator, Rule};
 
@@ -4948,6 +4991,18 @@ mod path_cache_tests {
             assert_eq!(stats.entries, if pass < 1 { 0 } else { capacity });
             assert_eq!(stats.hits as usize, pass.saturating_sub(1) * capacity);
         }
+        // A hit on the oldest entry must protect it when the next insertion evicts a path.
+        get(&path(1000), &doc);
+        get(&path(900), &doc);
+        get(&path(900), &doc);
+        assert!(matches!(
+            compile(&path(1000)).unwrap().root,
+            QueryRoot::Ir(_)
+        ));
+        assert!(matches!(
+            compile(&path(1001)).unwrap().root,
+            QueryRoot::Pest(_)
+        ));
         for round in 0..3 {
             for i in 0..10 * capacity {
                 assert_eq!(get(&path(i % 12 + round), &doc), expected(i % 12 + round));
@@ -5001,6 +5056,21 @@ mod path_cache_tests {
         }
         let stats = path_cache_stats();
         assert_eq!((stats.misses, stats.rejected, stats.entries), (12, 1, 0));
+    }
+
+    #[test]
+    fn popping_a_cached_negative_zero_preserves_the_index_text() {
+        let path = "$.items[*][-0]";
+        let doc = json!({"items": [[1], [2]]});
+        for _ in 0..2 {
+            assert_eq!(get(path, &doc), vec![json!(1), json!(2)]);
+        }
+        let mut cached = compile(path).unwrap();
+        assert!(matches!(cached.root, QueryRoot::Ir(_)));
+        assert_eq!(
+            cached.pop_last(),
+            Some(("-0".into(), super::JsonPathToken::Number))
+        );
     }
 
     #[test]
