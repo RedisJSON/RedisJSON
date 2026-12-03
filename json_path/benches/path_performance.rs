@@ -310,6 +310,18 @@ fn eval_case(name: &'static str) -> Case {
             };
             case(name, &path, document, expected)
         }
+        "short-circuit-small-groups" => {
+            let group = json!([{"qty": 0}, {"qty": 1}, {"qty": 2}]);
+            let groups = vec![group; 40];
+            // All 120 members satisfy the first comparison. The other five
+            // predicates must stay cheap when the interpreter short-circuits.
+            case(
+                name,
+                "$.groups[*][?(@.qty >= 0 || @.qty == 3 || @.qty == 4 || @.qty == 5 || @.qty == 6 || @.qty == 7)].qty",
+                json!({"groups": groups}),
+                json!([0, 1, 2].repeat(40)),
+            )
+        }
         "small-filter" => case(
             name,
             "$[?@.score > 1].score",
@@ -423,6 +435,7 @@ fn compile_path(path: String) -> String {
 #[bench::root_many_operands(eval_case("root-many-operands"))]
 #[bench::simple(eval_case("simple"))]
 #[bench::small_filter(eval_case("small-filter"))]
+#[bench::short_circuit_small_groups(eval_case("short-circuit-small-groups"))]
 #[bench::string_membership(eval_case("string-membership"))]
 #[bench::deep_string_equality(eval_case("deep-string-equality"))]
 #[bench::regex_search_cache(eval_case("regex-search-cache"))]
