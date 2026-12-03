@@ -8,6 +8,7 @@
  */
 
 pub use ijson::FloatType;
+use json_path::json_path::WriteStep;
 use json_path::select_value::SelectValue;
 use redis_module::key::KeyFlags;
 use serde_json::Number;
@@ -31,6 +32,14 @@ pub struct AddUpdateInfo {
 pub enum UpdateInfo {
     SUI(SetUpdateInfo),
     AUI(AddUpdateInfo),
+}
+
+/// The arithmetic of JSON.NUMINCRBY, JSON.NUMMULTBY and JSON.NUMPOWBY.
+#[derive(Debug, Clone, Copy)]
+pub enum NumOp {
+    Incr,
+    Mult,
+    Pow,
 }
 
 pub trait ReadHolder<V: SelectValue> {
@@ -75,6 +84,35 @@ pub trait WriteHolder<O: Clone, V: SelectValue> {
     ) -> RedisResult;
     fn arr_trim(&mut self, path: Vec<String>, start: i64, stop: i64) -> RedisResult<usize>;
     fn clear(&mut self, path: Vec<String>) -> RedisResult<usize>;
+
+    // Multi-target forms. Each applies its operation to every node `steps` selects, in
+    // match order, during one walk of the document, and replies per match: `None` for a
+    // match of a type the operation does not take. The operand is decoded at the first
+    // match that takes it. The first error stops the walk and is returned; earlier
+    // matches keep their change, as with the per-path methods called in a loop.
+
+    /// [`WriteHolder::str_append`] on every match.
+    fn str_append_steps(
+        &mut self,
+        steps: &[WriteStep<'_>],
+        val: &str,
+    ) -> RedisResult<Vec<Option<usize>>>;
+    /// [`WriteHolder::arr_append`] on every match; `operand_depth` is checked once, at the
+    /// first array matched, since every match of `steps` has the same depth.
+    fn arr_append_steps(
+        &mut self,
+        steps: &[WriteStep<'_>],
+        args: &[O],
+        operand_depth: usize,
+    ) -> RedisResult<Vec<Option<usize>>>;
+    /// [`WriteHolder::incr_by`] (or `mult_by`, `pow_by`) on every number matched.
+    fn num_op_steps(
+        &mut self,
+        steps: &[WriteStep<'_>],
+        num: &str,
+        op: NumOp,
+    ) -> RedisResult<Vec<Option<Number>>>;
+
     fn notify_keyspace_event(&mut self, ctx: &Context, command: &str) -> RedisResult<()>;
 }
 
