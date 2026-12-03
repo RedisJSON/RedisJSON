@@ -8,6 +8,7 @@ from pathlib import Path
 import shlex
 import shutil
 import subprocess
+import time
 
 from redis.client import parse_info
 import yaml
@@ -19,8 +20,13 @@ class RemoteResetError(RuntimeError):
     """Stop the suite if its dedicated remote environment cannot be reset."""
 
 
+# The benchmark subnet is shared with other repos' nightly shards, so wait for addresses to free up.
+PROVISION_ATTEMPTS = 5
+PROVISION_RETRY_SECS = 600
+
+
 def provision(state, source, shard=0):
-    from python_terraform import Terraform
+    from python_terraform import Terraform, TerraformCommandError
     from redisbench_admin.utils.remote import fetch_remote_setup_from_config, setup_remote_environment
 
     config = yaml.safe_load((source / 'defaults.yml').read_text())
@@ -29,12 +35,21 @@ def provision(state, source, shard=0):
     data = {'terraform_dir': directory}
     state.write_text(json.dumps(data))
     organization, repository = os.environ['GITHUB_REPOSITORY'].split('/')
-    result = setup_remote_environment(
-        Terraform(working_dir=directory), os.environ['GITHUB_SHA'],
-        os.environ['GITHUB_ACTOR'],
-        f"redisjson-nightly-{os.environ['GITHUB_RUN_ID']}-{os.environ['GITHUB_RUN_ATTEMPT']}-{shard}",
-        organization, repository, 'github-actions.nightly-comparison', 21600,
-    )
+    for attempt in range(1, PROVISION_ATTEMPTS + 1):
+        try:
+            result = setup_remote_environment(
+                Terraform(working_dir=directory), os.environ['GITHUB_SHA'],
+                os.environ['GITHUB_ACTOR'],
+                f"redisjson-nightly-{os.environ['GITHUB_RUN_ID']}-{os.environ['GITHUB_RUN_ATTEMPT']}-{shard}",
+                organization, repository, 'github-actions.nightly-comparison', 21600,
+            )
+            break
+        except TerraformCommandError as error:
+            if 'InsufficientFreeAddressesInSubnet' not in (error.err or '') or attempt == PROVISION_ATTEMPTS:
+                raise
+            print(f'Benchmark subnet has no free addresses (attempt {attempt}/{PROVISION_ATTEMPTS}), '
+                  f'retrying in {PROVISION_RETRY_SECS}s', flush=True)
+            time.sleep(PROVISION_RETRY_SECS)
     code, user, server_private, server_public, port, _, client_public = result
     if code:
         raise RuntimeError(f'Terraform apply failed: {code}')
