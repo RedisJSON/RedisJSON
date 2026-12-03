@@ -1058,14 +1058,14 @@ def testErrorMessage(env):
     """
 
     # ARRPOP
-    r.assertEqual(r.execute_command('JSON.ARRPOP', 'doc1', '$.string', '"abc"'), [None])
-    r.assertEqual(r.execute_command('JSON.ARRPOP', 'doc1', '$.nowhere', '"abc"'), [])
-    r.expect('JSON.ARRPOP', 'doc_none', '$..string', '"abc"').raiseError().contains("doesn't exist")
-    r.expect('JSON.ARRPOP', 'hash_key', '$..string', '"abc"').raiseError().contains("wrong Redis type")
+    r.assertEqual(r.execute_command('JSON.ARRPOP', 'doc1', '$.string', '-1'), [None])
+    r.assertEqual(r.execute_command('JSON.ARRPOP', 'doc1', '$.nowhere', '-1'), [])
+    r.expect('JSON.ARRPOP', 'doc_none', '$..string', '-1').raiseError().contains("doesn't exist")
+    r.expect('JSON.ARRPOP', 'hash_key', '$..string', '-1').raiseError().contains("wrong Redis type")
 
-    r.expect('JSON.ARRPOP', 'doc1', '.string', '"abc"').raiseError().contains("not an array")
-    r.expect('JSON.ARRPOP', 'doc1', '.nowhere', '"abc"').raiseError().contains("does not exist")
-    r.expect('JSON.ARRPOP', 'doc_none', '.string', '"abc"').raiseError().contains("doesn't exist")
+    r.expect('JSON.ARRPOP', 'doc1', '.string', '-1').raiseError().contains("not an array")
+    r.expect('JSON.ARRPOP', 'doc1', '.nowhere', '-1').raiseError().contains("does not exist")
+    r.expect('JSON.ARRPOP', 'doc_none', '.string', '-1').raiseError().contains("doesn't exist")
     """ Legacy 1.0.8:
     json.set doc1 .  '{"a":[0, 1, 2, 3, 4, 5], "b":{"x":100}}'
     OK
