@@ -29,6 +29,7 @@ use std::cmp::Ordering;
 use std::collections::HashSet;
 use std::str::FromStr;
 
+use json_path::json_path::WriteStep;
 use json_path::{calc_once_with_paths, compile, json_path::Query, json_path::UserPathTracker};
 
 use serde_json::{Number, Value};
@@ -1193,6 +1194,25 @@ fn apply_updates<M: Manager>(
     }
 }
 
+/// Whether JSON.CLEAR changes `v`: a non-empty container or a non-zero number.
+pub(crate) fn clear_takes<T: SelectValue>(v: &T) -> bool {
+    match v.get_type() {
+        SelectValueType::Array | SelectValueType::Object => v.len().is_some_and(|n| n > 0),
+        SelectValueType::Long => v.get_long().map(|n| n != 0).unwrap_or(false),
+        SelectValueType::Double => v.get_double().map(|n| n != 0.0).unwrap_or(false),
+        _ => false,
+    }
+}
+
+/// Whether a step of `steps` is a union, which can select one position twice.
+pub(crate) fn has_union(steps: &[WriteStep<'_>]) -> bool {
+    steps.iter().any(|step| match step {
+        WriteStep::Keys(keys) => keys.len() > 1,
+        WriteStep::Indexes(indexes) => indexes.len() > 1,
+        _ => false,
+    })
+}
+
 fn find_paths<T: SelectValue, F: Fn(&ValueRef<'_, T>) -> bool>(
     path: &str,
     doc: &T,
@@ -1205,12 +1225,20 @@ fn find_paths<T: SelectValue, F: Fn(&ValueRef<'_, T>) -> bool>(
     if query.is_projection() {
         return Err(err_projection_readonly());
     }
-    let res = calc_once_with_paths(query, doc);
-    Ok(res
+    Ok(find_paths_compiled(query, doc, f))
+}
+
+/// [`find_paths`] for a compiled plain path.
+fn find_paths_compiled<T: SelectValue, F: Fn(&ValueRef<'_, T>) -> bool>(
+    query: Query,
+    doc: &T,
+    f: F,
+) -> Vec<Vec<String>> {
+    calc_once_with_paths(query, doc)
         .into_iter()
         // SAFETY: `calc_once_with_paths` is guaranteed to return a path tracker
         .filter_map(|e| f(&e.res).then_some(e.path_tracker.unwrap().to_string_path()))
-        .collect())
+        .collect()
 }
 
 /// Returns tuples of Value and its concrete path which match the given `path`
@@ -1268,19 +1296,17 @@ where
         .collect()
 }
 
-fn find_all_paths<T: SelectValue, F>(
-    path: &str,
+/// The concrete path of every match of a compiled plain path, with `None` for a match
+/// that `f` rejects.
+fn find_all_paths_compiled<T: SelectValue, F>(
+    query: Query,
     doc: &T,
     f: F,
-) -> RedisResult<Vec<Option<Vec<String>>>>
+) -> Vec<Option<Vec<String>>>
 where
     F: Fn(ValueRef<'_, T>) -> bool,
 {
-    let res = get_all_values_and_paths(path, doc)?;
-    match res.is_empty() {
-        false => Ok(filter_paths(res, f)),
-        _ => Ok(vec![]),
-    }
+    filter_paths(values_and_paths(query, doc), f)
 }
 
 fn find_all_values<'a, T: SelectValue, F>(
@@ -1375,7 +1401,7 @@ fn compare_paths_for_mutation(v1: &[String], v2: &[String]) -> Ordering {
 /// to `res[original_index]`.  This preserves the reply order the client expects
 /// (i-th reply element corresponds to the i-th matched path) while still
 /// executing mutations in an order that keeps every path valid.
-fn sort_paths_for_mutation(indexed_paths: &mut [(usize, Vec<String>)]) {
+pub(crate) fn sort_paths_for_mutation(indexed_paths: &mut [(usize, Vec<String>)]) {
     if indexed_paths.len() < 2 {
         return;
     }
@@ -2051,10 +2077,44 @@ pub fn json_bool_toggle_command_impl<M: Manager>(
     let path = Path::new(args.next_str()?);
     let mut redis_key = manager.open_key_write(ctx, key)?;
 
+    redis_key
+        .get_value()?
+        .ok_or_else(RedisError::nonexistent_key)?;
+    let mut query = compile(path.get_path())?;
+    if query.is_projection() {
+        return Err(err_projection_readonly());
+    }
+    if let Some(steps) = query.write_steps() {
+        // Every match at one depth: toggle where the walk finds it. Both the legacy and
+        // the JSONPath form visit matches in this order (neither sorts its paths).
+        let results = redis_key.bool_toggle_steps(&steps)?;
+        return if path.is_legacy() {
+            finish_multi_write(
+                manager,
+                &mut redis_key,
+                ctx,
+                "json.toggle",
+                results,
+                Some("not a bool"),
+                |b: bool| RedisValue::from(b.to_string()),
+            )
+        } else {
+            finish_multi_write(
+                manager,
+                &mut redis_key,
+                ctx,
+                "json.toggle",
+                results,
+                None,
+                |b: bool| RedisValue::Integer(b.into()),
+            )
+        };
+    }
+
     if path.is_legacy() {
-        json_bool_toggle_legacy(manager, &mut redis_key, ctx, path.get_path())
+        json_bool_toggle_legacy(manager, &mut redis_key, ctx, query)
     } else {
-        json_bool_toggle_impl(manager, &mut redis_key, ctx, path.get_path())
+        json_bool_toggle_impl(manager, &mut redis_key, ctx, query)
     }
 }
 
@@ -2062,12 +2122,12 @@ fn json_bool_toggle_impl<M: Manager>(
     manager: M,
     redis_key: &mut M::WriteHolder,
     ctx: &Context,
-    path: &str,
+    query: Query,
 ) -> RedisResult {
     let root = redis_key
         .get_value()?
         .ok_or_else(RedisError::nonexistent_key)?;
-    let paths = find_all_paths(path, root, |v| v.get_type() == SelectValueType::Bool)?;
+    let paths = find_all_paths_compiled(query, root, |v| v.get_type() == SelectValueType::Bool);
     let mut res = vec![];
     let mut need_notify = false;
     for p in paths {
@@ -2090,12 +2150,12 @@ fn json_bool_toggle_legacy<M: Manager>(
     manager: M,
     redis_key: &mut M::WriteHolder,
     ctx: &Context,
-    path: &str,
+    query: Query,
 ) -> RedisResult {
     let root = redis_key
         .get_value()?
         .ok_or_else(RedisError::nonexistent_key)?;
-    let paths = find_paths(path, root, |v| v.get_type() == SelectValueType::Bool)?;
+    let paths = find_paths_compiled(query, root, |v| v.get_type() == SelectValueType::Bool);
     if !paths.is_empty() {
         let mut res = false;
         for p in paths {
@@ -2740,6 +2800,31 @@ pub fn json_arr_insert_command_impl<M: Manager>(
         .map(|arg| arg.borrow().calculate_value_depth())
         .max()
         .unwrap_or(0);
+    let mut compiled = None;
+    if !(path.is_legacy() || (index == 0 && auto_create_enabled())) {
+        redis_key
+            .get_value()?
+            .ok_or_else(RedisError::nonexistent_key)?;
+        let mut query = compile(path.get_path())?;
+        if query.is_projection() {
+            return Err(err_projection_readonly());
+        }
+        if let Some(steps) = query.write_steps() {
+            // Every match at one depth: each is a different array, so the order the
+            // two-phase command inserts in (higher indexes first) changes nothing.
+            let results = redis_key.arr_insert_steps(&steps, &args, index, operand_depth)?;
+            return finish_multi_write(
+                manager,
+                &mut redis_key,
+                ctx,
+                "json.arrinsert",
+                results,
+                None,
+                |n: usize| RedisValue::Integer(n as i64),
+            );
+        }
+        compiled = Some(query);
+    }
     let paths = if index == 0 && auto_create_enabled() {
         // Index zero is valid for every array, including newly created ones.
         // The creation pass validates depths before attaching any missing paths.
@@ -2755,17 +2840,20 @@ pub fn json_arr_insert_command_impl<M: Manager>(
         let root = redis_key
             .get_value()?
             .ok_or_else(RedisError::nonexistent_key)?;
-        get_all_values_and_paths(path.get_path(), root)?
-            .into_iter()
-            .map(|(value, target)| {
-                if value.get_type() != SelectValueType::Array {
-                    return Ok(None);
-                }
-                let _ = crate::array_index::insertion_index(index, value.len().unwrap())?;
-                crate::auto_create::validate_array_depth(target.len(), operand_depth)?;
-                Ok(Some(target))
-            })
-            .collect::<RedisResult<Vec<_>>>()?
+        match compiled {
+            Some(query) => values_and_paths(query, root),
+            None => get_all_values_and_paths(path.get_path(), root)?,
+        }
+        .into_iter()
+        .map(|(value, target)| {
+            if value.get_type() != SelectValueType::Array {
+                return Ok(None);
+            }
+            let _ = crate::array_index::insertion_index(index, value.len().unwrap())?;
+            crate::auto_create::validate_array_depth(target.len(), operand_depth)?;
+            Ok(Some(target))
+        })
+        .collect::<RedisResult<Vec<_>>>()?
     };
     if path.is_legacy() {
         json_arr_insert_legacy(
@@ -3100,7 +3188,38 @@ fn json_arr_pop_impl<M: Manager>(
         .get_value()?
         .ok_or_else(RedisError::nonexistent_key)?;
 
-    let paths = find_all_paths(path, root, |v| v.get_type() == SelectValueType::Array)?;
+    let mut query = compile(path)?;
+    if query.is_projection() {
+        return Err(err_projection_readonly());
+    }
+    if let Some(steps) = query.write_steps() {
+        // Every match at one depth: each is a different array, so the order the
+        // two-phase command pops in (higher indexes first) changes nothing.
+        let popped = redis_key.arr_pop_steps(&steps, index)?;
+        let mut need_notify = false;
+        let res = popped
+            .into_iter()
+            .map(|p| match p.flatten() {
+                None => Ok(RedisValue::Null),
+                Some(v) => {
+                    let v: &M::V = v.borrow();
+                    need_notify = true;
+                    if format_options.is_resp3_reply() {
+                        Ok(KeyValue::value_to_resp3(v, format_options))
+                    } else {
+                        Ok(serde_json::to_string(v)?.into())
+                    }
+                }
+            })
+            .collect::<RedisResult<Vec<_>>>()?;
+        if need_notify {
+            redis_key.notify_keyspace_event(ctx, "json.arrpop")?;
+            manager.apply_changes(ctx);
+        }
+        return Ok(res.into());
+    }
+
+    let paths = find_all_paths_compiled(query, root, |v| v.get_type() == SelectValueType::Array);
     let mut res = vec![RedisValue::Null; paths.len()];
     let mut need_notify = false;
 
@@ -3237,7 +3356,26 @@ fn json_arr_trim_impl<M: Manager>(
         .get_value()?
         .ok_or_else(RedisError::nonexistent_key)?;
 
-    let paths = find_all_paths(path, root, |v| v.get_type() == SelectValueType::Array)?;
+    let mut query = compile(path)?;
+    if query.is_projection() {
+        return Err(err_projection_readonly());
+    }
+    if let Some(steps) = query.write_steps() {
+        // Every match at one depth: each is a different array, so the order the
+        // two-phase command trims in (higher indexes first) changes nothing.
+        let results = redis_key.arr_trim_steps(&steps, start, stop)?;
+        return finish_multi_write(
+            manager,
+            redis_key,
+            ctx,
+            "json.arrtrim",
+            results,
+            None,
+            |n: usize| RedisValue::Integer(n as i64),
+        );
+    }
+
+    let paths = find_all_paths_compiled(query, root, |v| v.get_type() == SelectValueType::Array);
     let mut res = vec![RedisValue::Null; paths.len()];
     let mut need_notify = false;
 
@@ -3540,19 +3678,29 @@ pub fn json_clear_command_impl<M: Manager>(
 
     let mut redis_key = manager.open_key_write(ctx, key)?;
 
-    let root = redis_key
+    redis_key
         .get_value()?
         .ok_or_else(RedisError::nonexistent_key)?;
 
-    let paths = find_paths(path, root, |v| match v.get_type() {
-        SelectValueType::Array | SelectValueType::Object => v.len().is_some_and(|n| n > 0),
-        SelectValueType::Long => v.get_long().map(|n| n != 0).unwrap_or(false),
-        SelectValueType::Double => v.get_double().map(|n| n != 0.0).unwrap_or(false),
-        _ => false,
-    })?;
-    let cleared = paths
-        .into_iter()
-        .try_fold(0, |acc, p| redis_key.clear(p).map(|v| acc + v))?;
+    let mut query = compile(path)?;
+    if query.is_projection() {
+        return Err(err_projection_readonly());
+    }
+    let cleared = match query.write_steps() {
+        // Every match at one depth, none selected twice: clear where the walk finds it,
+        // in the order the two-phase command clears in. A union can select a position
+        // twice, and the two-phase command filters both before clearing either.
+        Some(steps) if !has_union(&steps) => redis_key.clear_steps(&steps)?,
+        _ => {
+            let root = redis_key
+                .get_value()?
+                .ok_or_else(RedisError::nonexistent_key)?;
+            let paths = find_paths_compiled(query, root, |v| clear_takes(v.as_ref()));
+            paths
+                .into_iter()
+                .try_fold(0, |acc, p| redis_key.clear(p).map(|v| acc + v))?
+        }
+    };
     if cleared > 0 {
         redis_key.notify_keyspace_event(ctx, "json.clear")?;
         manager.apply_changes(ctx);
