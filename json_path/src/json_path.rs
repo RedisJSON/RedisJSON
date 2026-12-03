@@ -148,11 +148,7 @@ pub enum JsonPathToken {
     Number,
 }
 
-/* Struct that represent a compiled json path query. */
-/// Cloning preserves the compiled path while write preparation consumes a copy
-/// to peel its object-key suffix. Callers retain the original for validation
-/// when preparation finds no writable targets; the path is not parsed again.
-/// One segment of a static path (see [`scan_static_path`]).
+/// One segment of a static path recognized by `scan_static_path`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StaticStep<'i> {
     /// `.key`, `['key']` or `["key"]` (without escapes): one object key.
@@ -216,7 +212,7 @@ pub struct PathIr {
     segs: Vec<IrSeg>,
 }
 
-/// A [`PathIr`] and how many of its leading segments are still part of the query
+/// An owned path and how many of its leading segments are still part of the query
 /// (`pop_last` / `pop_last_object_key` shorten the query without copying the path).
 #[derive(Debug, Clone)]
 pub struct IrPath {
@@ -230,9 +226,10 @@ impl IrPath {
     }
 }
 
+/// A compiled JSONPath. Write preparation can peel the object-key suffix from a
+/// clone and retain the original query for validation.
 #[derive(Debug, Clone)]
 pub struct Query<'i> {
-    // query: QueryElement<'i>
     pub root: QueryRoot<'i>,
     is_static: Option<bool>,
     size: Option<usize>,
