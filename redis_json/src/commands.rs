@@ -26,7 +26,7 @@ use redis_module::{Context, RedisValue};
 use redis_module::{NextArg, RedisError, RedisResult, RedisString, REDIS_OK};
 use std::borrow::Borrow;
 use std::cmp::Ordering;
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::mem;
 use std::str::FromStr;
 
@@ -1388,13 +1388,16 @@ pub fn prepare_paths_for_updating(paths: &mut Vec<Vec<String>>) {
     // Remove paths which are nested by others (on each sub-tree only top most ancestor should be deleted)
     // (TODO: Add a mode in which the jsonpath selector will already skip nested paths)
     let all_paths: HashSet<&[String]> = paths.iter().map(Vec::as_slice).collect();
+    let depths: BTreeSet<usize> = paths.iter().map(Vec::len).collect();
     let is_nested: Vec<bool> = paths
         .iter()
         .map(|path| {
             // Check if path is a proper nested path of p
             // A path is nested if its segments start with all of p's segments (compared per
             // segment, so a member name containing a comma is not mistaken for nesting)
-            (0..path.len()).any(|prefix_len| all_paths.contains(&path[..prefix_len]))
+            depths
+                .range(..path.len())
+                .any(|&prefix_len| all_paths.contains(&path[..prefix_len]))
         })
         .collect();
     let kept: Vec<Vec<String>> = mem::take(paths)
