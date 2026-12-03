@@ -86,6 +86,22 @@ def _check(env, c, expected, expected_doc, expected_doc2, mode):
 DEEP = '$.' + '.'.join('a%d' % i for i in range(200))
 
 CASES = [
+    # MOD-21463: selectors with no targets and unmet NX return nil.
+    case('[{"age":31}]', ('JSON.SET', KEY, '$[?(@.age==30)].age', '32'),
+         NIL, NIL, '[[{"age":31}]]', '[[{"age":31}]]'),
+    case('{}', ('JSON.SET', KEY, '$.*', '1'), NIL, NIL, '[{}]', '[{}]'),
+    case('[{"age":30}]', ('JSON.SET', KEY, '$[?(@.age==30)].age', '31', 'NX'),
+         NIL, NIL, '[[{"age":30}]]', '[[{"age":30}]]'),
+    case('[{"age":31}]', ('JSON.SET', KEY, '$[?(@.age==30)].age', '32', 'NX'),
+         NIL, NIL, '[[{"age":31}]]', '[[{"age":31}]]'),
+    case('{"a":1}', ('JSON.SET', KEY, '$.a.b', '2'),
+         ERR('expected object'), ERR('expected object'), '[{"a":1}]', '[{"a":1}]'),
+    # XX still skips absent targets, even below a scalar.
+    case('{"a":1}', ('JSON.SET', KEY, '$.a.b', '2', 'XX'),
+         NIL, NIL, '[{"a":1}]', '[{"a":1}]'),
+    case(None, ('JSON.SET', KEY, '$[?(@.age==30)].age', '32'),
+         ERR('new objects must be created at the root'),
+         ERR('new objects must be created at the root')),
     # ---------------- JSON.SET, existing key ----------------
     # a whole missing chain
     case('{"a":{}}', ('JSON.SET', KEY, '$.a.b.c', '5'),
@@ -98,11 +114,11 @@ CASES = [
     # siblings survive
     case('{"a":{"keep":1}}', ('JSON.SET', KEY, '$.a.b.c', '5'),
          OK, NIL, '[{"a":{"keep":1,"b":{"c":5}}}]', '[{"a":{"keep":1}}]'),
-    # a non-object in the way is a nil, never an error
+    # A static object path cannot traverse an existing non-object.
     case('{"a":3}', ('JSON.SET', KEY, '$.a.b.c', '5'),
-         NIL, NIL, '[{"a":3}]', '[{"a":3}]'),
+         ERR('expected object'), ERR('expected object'), '[{"a":3}]', '[{"a":3}]'),
     case('{"a":[1,2]}', ('JSON.SET', KEY, '$.a.b', '5'),
-         NIL, NIL, '[{"a":[1,2]}]', '[{"a":[1,2]}]'),
+         ERR('expected object'), ERR('expected object'), '[{"a":[1,2]}]', '[{"a":[1,2]}]'),
     # descent through an existing array element is fine
     case('{"a":[{},{}]}', ('JSON.SET', KEY, '$.a[1].b.c', '5'),
          OK, NIL, '[{"a":[{},{"b":{"c":5}}]}]', '[{"a":[{},{}]}]'),
@@ -141,13 +157,13 @@ CASES = [
          OK, OK, '[{"a":{"c":9},"b":{"c":9}}]', '[{"a":{},"b":{"c":9}}]'),
     # non-object matches are skipped rather than failing the command
     case('{"p":{},"q":{},"s":"str"}', ('JSON.SET', KEY, '$.*.n', '7'),
-         OK, ERR('static path'),
+         OK, NIL,
          '[{"p":{"n":7},"q":{"n":7},"s":"str"}]', '[{"p":{},"q":{},"s":"str"}]'),
     # a descendant matches the root as well as every node below it
     case('{"a":{}}', ('JSON.SET', KEY, '$..n', '7'),
-         OK, ERR('static path'), '[{"a":{"n":7},"n":7}]', '[{"a":{}}]'),
+         OK, NIL, '[{"a":{"n":7},"n":7}]', '[{"a":{}}]'),
     case('{"a":[{},{},{}]}', ('JSON.SET', KEY, '$.a[0:2].b', '7'),
-         OK, ERR('static path'),
+         OK, NIL,
          '[{"a":[{"b":7},{"b":7},{}]}]', '[{"a":[{},{},{}]}]'),
 
     # ------ a path that matches but creates nothing still updates ------
@@ -168,7 +184,7 @@ CASES = [
     case('{"arr":[]}', ('JSON.SET', KEY, '$.a.b[0]', '7'),
          ERR('array index out of range'), ERR('array index out of range')),
     case('{"arr":[]}', ('JSON.SET', KEY, '$..[9]', '7'),
-         ERR('static path'), ERR('static path')),
+         NIL, NIL),
 
     # ---------------- JSON.MERGE ----------------
     case('{"a":{}}', ('JSON.MERGE', KEY, '$.a.b.c', '5'),
@@ -403,6 +419,27 @@ def test_all_cases_with_auto_create_enabled():
         _check(env, c, c.on, c.doc_on, c.doc2_on, 'ON')
 
 
+def test_set_out_of_range_intermediate_index():
+    env = _env(False)
+    doc = '[{"a":[1,2]},{"a":2}]'
+    for enabled in ('no', 'yes'):
+        env.expect('CONFIG', 'SET', 'json-auto-create-deep-paths', enabled).ok()
+        for path in ('$[5].a', '$[5].a[0]', '$[5].a[3]',
+                     '$[0].a[5].b'):
+            for option in ((), ('NX',)):
+                env.expect('JSON.SET', KEY, '$', doc).ok()
+                env.expect('JSON.SET', KEY, path, '3', *option).raiseError().contains(
+                    'array index out of range')
+                env.expect('JSON.GET', KEY).equal(doc)
+            env.expect('JSON.SET', KEY, path, '3', 'XX').equal(None)
+            env.expect('JSON.GET', KEY).equal(doc)
+        # Valid negative indexes and missing object fields retain their behavior.
+        env.expect('JSON.SET', KEY, '$[-1].a', '3').ok()
+        env.expect('JSON.GET', KEY).equal('[{"a":[1,2]},{"a":3}]')
+        env.expect('JSON.SET', KEY, '$[0].missing.field', '3').equal(
+            'OK' if enabled == 'yes' else None)
+
+
 def test_config_set_toggles_at_runtime():
     env = _env(False)
     env.expect('CONFIG', 'SET', 'json-auto-create-deep-paths', 'yes').ok()
@@ -593,11 +630,12 @@ def test_creation_notifies_once():
                 keys = (KEY, KEY2) if args[0] == 'JSON.MSET' else (KEY,)
                 env.assertEqual(events(), [(args[0].lower(), key) for key in keys], message=args)
 
-            # A scalar in the way, or XX, leaves nothing to create.
+            # A rejected SET must not publish a write event either.
             con.execute_command('JSON.SET', KEY, '$', '{"s":3}')
             events()
+            env.expect('JSON.SET', KEY, '$.s.a.b', '1').raiseError().contains('expected object')
+            env.assertEqual(events(), [])
             for args, reply in (
-                (('JSON.SET', KEY, '$.s.a.b', '1'), NIL),
                 (('JSON.SET', KEY, '$.x.a.b', '1', 'XX'), NIL),
                 (('JSON.MSET', KEY, '$.s.a.b', '1'), NIL),
                 (('JSON.MERGE', KEY, '$.s.a.b', '1'), NIL),
@@ -856,16 +894,14 @@ def test_set_nx_dynamic_retry_is_noop():
         env.expect('JSON.SET', KEY, path, '99', 'NX').equal(None)
         env.expect('JSON.GET', KEY).equal(before)
 
-    # No existing or creatable target still follows the legacy path validation.
-    env.expect('JSON.SET', KEY, '$.missing[*].n', '5', 'NX') \
-       .raiseError().contains('wrong static path')
+    # A valid selector with no targets is a no-op.
+    env.expect('JSON.SET', KEY, '$.missing[*].n', '5', 'NX').equal(None)
 
 
-def test_set_nx_disabled_preserves_dynamic_path_error():
+def test_set_nx_disabled_matching_target_returns_nil():
     env = _env(False)
     env.expect('JSON.SET', KEY, '$', '{"a":{"n":1}}').ok()
-    env.expect('JSON.SET', KEY, '$.*.n', '5', 'NX') \
-       .raiseError().contains('wrong static path')
+    env.expect('JSON.SET', KEY, '$.*.n', '5', 'NX').equal(None)
     env.expect('JSON.GET', KEY).equal('{"a":{"n":1}}')
 
 
@@ -1126,7 +1162,9 @@ def test_impossible_suffix_preserves_depth_and_no_write_replies():
                     reply.equal(None)
                 else:
                     reply.raiseError().contains('recursion limit exceeded')
-            elif command in ('JSON.SET', 'JSON.MSET', 'JSON.MERGE'):
+            elif command == 'JSON.SET':
+                reply.equal(None)
+            elif command in ('JSON.MSET', 'JSON.MERGE'):
                 reply.raiseError().contains('wrong static path')
             else:
                 reply.equal('[]' if command == 'JSON.NUMINCRBY' else [])

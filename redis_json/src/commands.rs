@@ -10,7 +10,7 @@
 use crate::auto_create::{
     attach_creations, auto_create_enabled, has_write_target, nest_in_objects, nothing_to_write,
     prepare_new_document, prepare_set, root_key_chain, seed_missing_paths,
-    validate_legacy_creation_path, PreparedSet, Seed,
+    validate_legacy_creation_path, validate_set_parent, PreparedSet, Seed,
 };
 use crate::defrag::defrag_info;
 use crate::formatter::ReplyFormatOptions;
@@ -636,19 +636,34 @@ pub fn json_set_command_impl<M: Manager>(
                     Ok(RedisValue::Null)
                 }
             } else {
-                let query = compile(path.get_path())?;
+                let mut query = compile(path.get_path())?;
+                if query.is_static() && !query.is_projection() && op != SetOptions::AlreadyExists {
+                    validate_set_parent(query.clone(), doc)?;
+                }
                 let PreparedSet {
                     updates: update_info,
                     additions,
                     has_existing_targets,
-                } = prepare_set(&manager, doc, query.clone(), &val, op)?;
+                } = if !auto_create_enabled() && !query.is_static() {
+                    // A dynamic selector can select targets, but cannot name a new field.
+                    PreparedSet {
+                        updates: KeyValue::new(doc).find_existing_targets(query.clone(), op)?,
+                        additions: Ok(Vec::new()),
+                        has_existing_targets: false,
+                    }
+                } else {
+                    prepare_set(&manager, doc, query.clone(), &val, op)?
+                };
                 if update_info.is_empty() && additions.as_ref().is_ok_and(Vec::is_empty) {
                     // NX omits existing targets from the updates, so an empty
                     // creation list can mean that every target already exists.
                     let nx_has_existing_targets = op == SetOptions::NotExists
                         && auto_create_enabled()
                         && has_existing_targets;
-                    if op == SetOptions::AlreadyExists || nx_has_existing_targets {
+                    if op == SetOptions::AlreadyExists
+                        || nx_has_existing_targets
+                        || !query.is_static()
+                    {
                         Ok(RedisValue::Null)
                     } else {
                         nothing_to_write(query, doc)
