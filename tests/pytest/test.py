@@ -1917,6 +1917,16 @@ def testFilterNegation(env):
     # !(@.a || @.b)
     r.expect('JSON.GET', 'doc', '$[?!(@.a || @.b)]').equal('[{"c":3}]')
 
+def testStaticPathEdgeCases(env):
+    # Overflowing indexes saturate, as in the full path parser.
+    r = env
+    r.expect('JSON.SET', 'doc', '$', json.dumps({"arr": [1, 2], "a": 1, " a": 2})).ok()
+    r.expect('JSON.GET', 'doc', '$.arr[99999999999999999999]').equal('[]')
+    r.expect('JSON.GET', 'doc', '$.arr[-99999999999999999999]').equal('[1]')
+    # The parser skips whitespace after an opening quote: `[" a"]` names the key `a`.
+    r.expect('JSON.GET', 'doc', '$[" a"]').equal('[1]')
+    r.expect('JSON.GET', 'doc', "$[' a']").equal('[1]')
+
 def testFilterFunctions(env):
     # Test RFC 9535 filter functions: length, count, value, match, search
     r = env
