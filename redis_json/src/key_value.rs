@@ -1,4 +1,5 @@
 use itertools::Itertools;
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::io::Write;
 use std::ops::ControlFlow;
@@ -26,6 +27,25 @@ use crate::{
 
 pub struct KeyValue<'a, V: SelectValue> {
     val: ValueRef<'a, V>,
+}
+
+thread_local! {
+    /// Length of the last compact reply serialized on this thread. Only a size hint:
+    /// the buffer itself is never kept between commands.
+    static LAST_REPLY_LEN: Cell<usize> = const { Cell::new(0) };
+}
+
+/// Upper bound on the hinted capacity, so one large reply cannot make later small
+/// replies allocate a large transient buffer.
+const REPLY_HINT_CAP: usize = 1 << 20;
+
+/// Initial capacity for a compact reply: the last reply's length plus 1/8, at least
+/// 256 bytes and at most `REPLY_HINT_CAP`. A whole-document reply of similar size to
+/// the previous one is then written without the repeated grow-and-copy steps of a
+/// buffer that starts small.
+fn reply_capacity_hint() -> usize {
+    let last = LAST_REPLY_LEN.with(Cell::get);
+    last.saturating_add(last / 8).clamp(256, REPLY_HINT_CAP)
 }
 
 impl<'a, V: SelectValue + 'a> KeyValue<'a, V> {
@@ -162,7 +182,12 @@ impl<'a, V: SelectValue + 'a> KeyValue<'a, V> {
     ) -> RedisResult<String> {
         // When using the default formatting, we can use serde_json's default serializer
         if format.no_formatting() {
-            Ok(serde_json::to_string(o)?)
+            let mut out = Vec::with_capacity(reply_capacity_hint());
+            serde_json::to_writer(&mut out, o)?;
+            LAST_REPLY_LEN.with(|c| c.set(out.len()));
+            // SAFETY: serde_json writes valid UTF-8 (the same reasoning as in
+            // `serde_json::to_string`, which this replaces).
+            Ok(unsafe { String::from_utf8_unchecked(out) })
         } else {
             let formatter = RedisJsonFormatter::new(format);
             let mut out = serde_json::Serializer::with_formatter(Vec::new(), formatter);
