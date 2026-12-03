@@ -349,7 +349,6 @@ impl<'i> Query<'i> {
     /// reflects the truncated query rather than the original.
     #[allow(dead_code)]
     pub fn pop_last_object_key(&mut self) -> Option<String> {
-        self.admit = None;
         let root = match &mut self.root {
             QueryRoot::Pest(root) => root,
             QueryRoot::Static(steps) => {
@@ -387,6 +386,7 @@ impl<'i> Query<'i> {
             }
             _ => return None,
         };
+        self.admit = None;
         *root = remaining;
         self.is_static = None;
         self.size = None;
@@ -534,10 +534,6 @@ thread_local! {
     pub(crate) static REGEX_COMPILE_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// Recursively build an owned JSON `Value` from an array/object literal parse subtree
-/// (e.g. `[1,{"a":2}]`). Used for structured filter operands; compared against the
-/// document value via the cross-type `is_equal`.
-///
 /// A cheap scan of a filter's text that finds the most common filters the lowering
 /// rejects, so they skip the attempt and its allocations: a `$` operand, a `~` (regex `=~`
 /// or the get-keys operator) and a function or method call (a name followed by `(`).
@@ -582,6 +578,9 @@ fn filter_needs_interpreter(text: &str) -> bool {
     false
 }
 
+/// Recursively build an owned JSON `Value` from an array/object literal parse subtree
+/// (e.g. `[1,{"a":2}]`). Used for structured filter operands; compared against the
+/// document value via the cross-type `is_equal`.
 fn build_literal(pair: Pair<Rule>) -> Value {
     #[cfg(test)]
     BUILD_LITERAL_CALLS.with(|c| c.set(c.get() + 1));
@@ -1644,8 +1643,8 @@ struct PathCache {
 }
 
 /// The entries of the cache, in a thread-local of their own: this one needs a destructor,
-/// which the thread registers on its first access. A thread that never caches a path
-/// never touches it, so compiling a path once or twice registers and allocates nothing.
+/// which the thread registers on its first admission attempt. The slot buffers are
+/// allocated only when the thread actually inserts an entry.
 struct PathCacheSlots {
     /// `hashes[i]` is the hash of `slots[i].path`; scanned on every lookup.
     hashes: Vec<u64>,
@@ -2619,6 +2618,9 @@ impl<'i, 'j, S: SelectValue> TermEvaluationResult<'i, 'j, S> {
     }
 }
 
+/// Deepest `!` / parenthesis nesting the filter fast path lowers (see `lower_filter_at`).
+const MAX_LOWERED_DEPTH: usize = 16;
+
 /// Comparison operators evaluated by the filter fast path (see [`FastFilter`]).
 #[derive(Clone, Copy, Debug)]
 enum FastCmp {
@@ -2804,11 +2806,14 @@ fn lower_single_filter(single: Pair<'_, Rule>) -> Option<FastTest> {
 }
 
 /// Lower one operand of `&&` / `||` (see `evaluate_filter_operand`).
-fn lower_filter_node(part: Pair<'_, Rule>) -> Option<FastNode> {
+fn lower_filter_node(part: Pair<'_, Rule>, depth: usize) -> Option<FastNode> {
+    if depth > MAX_LOWERED_DEPTH {
+        return None;
+    }
     match part.as_rule() {
         Rule::single_filter => Some(FastNode::Test(lower_single_filter(part)?)),
         Rule::filter => {
-            let mut filter = lower_filter(&part)?;
+            let mut filter = lower_filter_at(&part, depth + 1)?;
             // `(test)` is the test: no group around a single operand.
             if let [group] = filter.groups.as_mut_slice() {
                 if group.len() == 1 {
@@ -2819,6 +2824,7 @@ fn lower_filter_node(part: Pair<'_, Rule>) -> Option<FastNode> {
         }
         Rule::negation => Some(FastNode::Not(Box::new(lower_filter_node(
             part.into_inner().next()?,
+            depth + 1,
         )?))),
         _ => None,
     }
@@ -2829,6 +2835,11 @@ fn lower_filter(filter: &Pair<'_, Rule>) -> Option<FastFilter> {
     if filter_needs_interpreter(filter.as_str()) {
         return None;
     }
+    lower_filter_at(filter, 0)
+}
+
+/// Stop lowering nested negations and groups before they add deep recursion to the fast path.
+fn lower_filter_at(filter: &Pair<'_, Rule>, depth: usize) -> Option<FastFilter> {
     // Most filters are one test: start both vectors at one element.
     let mut groups: Vec<Vec<FastNode>> = Vec::with_capacity(1);
     let mut group = Vec::with_capacity(1);
@@ -2836,7 +2847,7 @@ fn lower_filter(filter: &Pair<'_, Rule>) -> Option<FastFilter> {
         match part.as_rule() {
             Rule::and => {}
             Rule::or => groups.push(std::mem::replace(&mut group, Vec::with_capacity(1))),
-            _ => group.push(lower_filter_node(part)?),
+            _ => group.push(lower_filter_node(part, depth)?),
         }
     }
     groups.push(group);
@@ -3000,24 +3011,28 @@ struct PathCalculatorData<'v, 'i, S: SelectValue, UPT: UserPathTracker> {
     literal_cache: Rc<RefCell<HashMap<usize, Rc<Value>>>>,
     /// Root operands are invariant only within this context; `@` subqueries change the root.
     /// multi-match cache hits clone the vector; share it if copying becomes a bottleneck.
-    /// Enabled only for multi-candidate filters; single-use projections cannot reuse it.
-    /// For example, `$.rows[?@.score > $.threshold]` with two or more rows reuses
-    /// the same `$.threshold` result across candidates.
+    /// Once this context visits a multi-candidate filter, later uses of the same
+    /// root operand can reuse the result, even in a one-member container.
     /// Boxing keeps uncached subquery contexts small.
     #[allow(clippy::box_collection, reason = "Shrink uncached subquery contexts")]
     root_cache: Option<Box<HashMap<usize, TermEvaluationResult<'static, 'i, S>>>>,
+    /// A multi-candidate filter has run in this context. Allocate `root_cache`
+    /// only when an eligible root operand is first stored.
+    cache_root_operands: bool,
 }
 
 impl<'v, 'i, S: SelectValue, UPT: UserPathTracker> PathCalculatorData<'v, 'i, S, UPT> {
     fn cache_root_result(&mut self, key: usize, result: &TermEvaluationResult<'static, 'i, S>) {
         const MAX_ENTRIES: usize = 64;
         const MAX_NODES: usize = 1024;
-        if let Some(cache) = &mut self.root_cache {
-            if cache.len() < MAX_ENTRIES
-                && !matches!(result, TermEvaluationResult::NodeList(nodes) if nodes.len() > MAX_NODES)
-            {
-                cache.insert(key, result.clone());
-            }
+        if !self.cache_root_operands
+            || matches!(result, TermEvaluationResult::NodeList(nodes) if nodes.len() > MAX_NODES)
+        {
+            return;
+        }
+        let cache = self.root_cache.get_or_insert_with(Default::default);
+        if cache.len() < MAX_ENTRIES {
+            cache.insert(key, result.clone());
         }
     }
 
@@ -3038,6 +3053,7 @@ impl<'v, 'i, S: SelectValue, UPT: UserPathTracker> PathCalculatorData<'v, 'i, S,
             regex_cache: Rc::new(RefCell::new(RegexCache::default())),
             literal_cache: Rc::new(RefCell::new(HashMap::new())),
             root_cache: None,
+            cache_root_operands: false,
         }
     }
 
@@ -3055,6 +3071,7 @@ impl<'v, 'i, S: SelectValue, UPT: UserPathTracker> PathCalculatorData<'v, 'i, S,
             regex_cache,
             literal_cache,
             root_cache: None,
+            cache_root_operands: false,
         }
     }
 }
@@ -3841,11 +3858,11 @@ impl<'i, UPTG: UserPathTrackerGenerator> PathCalculator<'i, UPTG> {
                             // Classify the filter once for this container; candidates of a
                             // lowered filter never touch the parse tree again. Lowering walks
                             // the filter's parse tree about as far as one interpreted candidate
-                            // does, so it only pays off from the second candidate on.
+                            // does, so skip that setup for zero or one candidate.
                             let many = json.len().is_some_and(|len| len > 1);
                             let fast = if many { lower_filter(&curr) } else { None };
-                            if fast.is_none() && many {
-                                calc_data.root_cache.get_or_insert_with(Default::default);
+                            if many {
+                                calc_data.cache_root_operands = true;
                             }
                             /* lets expend the array, this is how most json path engines work.
                              * Personally, I think this if should not exists. */
@@ -4316,6 +4333,66 @@ mod json_path_compiler_tests {
     }
 
     #[test]
+    fn root_operand_cache_survives_a_lowered_filter() {
+        use super::{PTrackerGenerator, PathCalculator, PathCalculatorData, ValueRef};
+
+        // A multi-candidate filter enables the `$` operand cache for the rest of the query,
+        // also when that filter is lowered: the later filter here sees one candidate per
+        // container, so it cannot enable the cache itself.
+        crate::json_node::setup_ijson_tests();
+        let doc: ijson::IValue = serde_json::from_value(serde_json::json!({
+            "featured": "s1",
+            "orders": [
+                {"open": true, "lines": [{"sku": "s0"}]},
+                {"open": true, "lines": [{"sku": "s1"}]},
+                {"open": true, "lines": [{"sku": "s1"}]}
+            ]
+        }))
+        .unwrap();
+        let query = compile("$.orders[?@.open == true].lines[?@.sku == $.featured].sku").unwrap();
+        let calculator = PathCalculator::<PTrackerGenerator>::create(&query);
+        let mut data = PathCalculatorData::new(ValueRef::Borrowed(&doc));
+        let _ =
+            calculator.calc_internal(query.pest_root(), ValueRef::Borrowed(&doc), None, &mut data);
+        assert_eq!(data.results.len(), 2);
+        assert_eq!(data.root_cache.as_ref().map(|cache| cache.len()), Some(1));
+    }
+
+    #[test]
+    fn deeply_nested_filters_stay_on_the_interpreter() {
+        use super::{DummyTrackerGenerator, PathCalculator, Rule};
+
+        // Lowering recurses once per `!` / parenthesis; past a small depth the filter is left
+        // to the interpreter, so the fast path adds no recursion of its own.
+        for (nots, groups, lowered) in [
+            (1, 0, true),
+            (16, 0, true),
+            (17, 0, false),
+            (1, 15, true),
+            (1, 16, false),
+        ] {
+            let path = format!(
+                "$.a[?{}{}@.x{}]",
+                "!".repeat(nots),
+                "(".repeat(groups),
+                ")".repeat(groups)
+            );
+            let query = compile(&path).unwrap();
+            let filter = query
+                .pest_root()
+                .find(|pair| pair.as_rule() == Rule::filter)
+                .unwrap();
+            let fast = super::lower_filter(&filter);
+            assert_eq!(fast.is_some(), lowered, "{nots}");
+            let doc = serde_json::json!({"a": [{"x": 1}, {"y": 2}]});
+            let expected = if nots % 2 == 1 { "y" } else { "x" };
+            let found = PathCalculator::<DummyTrackerGenerator>::create(&query).calc(&doc);
+            assert_eq!(found.len(), 1, "{nots}");
+            assert!(found[0].as_ref().get(expected).is_some(), "{nots}");
+        }
+    }
+
+    #[test]
     fn root_operand_cache_skips_oversized_lists_without_truncating_results() {
         use super::{
             PTrackerGenerator, PathCalculator, PathCalculatorData, TermEvaluationResult, ValueRef,
@@ -4735,6 +4812,17 @@ mod path_cache_tests {
     }
 
     #[test]
+    fn failed_object_key_pop_preserves_admission() {
+        let path = "$.items[*]";
+        let doc = doc();
+        let first = get(path, &doc);
+        let mut admitted = compile(path).unwrap();
+        assert_eq!(admitted.pop_last_object_key(), None);
+        assert_eq!(calc_owned(admitted, &doc), first);
+        assert!(matches!(compile(path).unwrap().root, QueryRoot::Ir(_)));
+    }
+
+    #[test]
     fn a_path_compiled_once_is_never_lowered() {
         let doc = doc();
         for i in 0..1000 {
@@ -4818,6 +4906,27 @@ mod path_cache_tests {
         // A quoted key is the key as written; `.k y` is not that key.
         assert_eq!(get("$.items[?(@['k y']==1)].name", &doc), vec![json!("a")]);
         assert_eq!(get("$.items[*]['k y']", &doc), vec![json!(1)]);
+    }
+
+    #[test]
+    fn hash_match_checks_the_path_bytes() {
+        let doc = doc();
+        let a = "$.items[?(@.qty>5)].name";
+        let b = "$.items[?(@.qty<5)].name";
+        for _ in 0..2 {
+            assert_eq!(get(a, &doc), vec![json!("b"), json!("c")]);
+        }
+        // Simulate a collision without depending on the hash implementation.
+        super::PATH_CACHE_SLOTS.with(|table| {
+            let mut table = table.borrow_mut();
+            assert_eq!(&*table.slots[0].path, a);
+            table.hashes[0] = super::path_cache_hash(b);
+        });
+        for _ in 0..3 {
+            assert_eq!(get(b, &doc), vec![json!("a")]);
+        }
+        assert!(matches!(compile(b).unwrap().root, QueryRoot::Ir(_)));
+        assert_eq!(path_cache_stats().entries, 2);
     }
 
     #[test]
