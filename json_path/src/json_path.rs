@@ -239,11 +239,9 @@ pub struct Query<'i> {
     /// left empty and unused.
     #[allow(dead_code)]
     projection: Option<Pair<'i, Rule>>,
-    /// The path string, when this compile admitted the path to the compiled-path cache
-    /// and its owned form is still to be built: the first evaluation of this query builds
-    /// and inserts it (see [`Query::take_admission`]). A query that is only compiled
-    /// never pays for it.
-    admit: Option<&'i str>,
+    /// Whether the first evaluation should admit this pest query to the cache.
+    /// The parse tree already retains its original input string.
+    admit: bool,
 }
 
 #[derive(Debug)]
@@ -265,7 +263,7 @@ impl<'i> Query<'i> {
     #[inline]
     #[allow(dead_code)] // The standalone binary evaluates through `PathCalculator` only.
     pub(crate) fn take_admission(&mut self) {
-        if self.admit.is_some() {
+        if self.admit {
             self.admit_now();
         }
     }
@@ -274,11 +272,10 @@ impl<'i> Query<'i> {
     #[inline(never)]
     #[allow(dead_code)]
     fn admit_now(&mut self) {
-        if let Some(path) = self.admit.take() {
-            if let QueryRoot::Pest(root) = &self.root {
-                if let Some(ir) = path_cache_admit(path, root) {
-                    self.root = QueryRoot::Ir(ir);
-                }
+        self.admit = false;
+        if let QueryRoot::Pest(root) = &self.root {
+            if let Some(ir) = path_cache_admit(root.get_input(), root) {
+                self.root = QueryRoot::Ir(ir);
             }
         }
     }
@@ -289,7 +286,7 @@ impl<'i> Query<'i> {
     #[allow(dead_code)]
     pub fn pop_last(&mut self) -> Option<(String, JsonPathToken)> {
         // The shortened query no longer means the admitted path.
-        self.admit = None;
+        self.admit = false;
         let root = match &mut self.root {
             QueryRoot::Pest(root) => root,
             QueryRoot::Static(steps) => {
@@ -383,7 +380,7 @@ impl<'i> Query<'i> {
             }
             _ => return None,
         };
-        self.admit = None;
+        self.admit = false;
         *root = remaining;
         self.is_static = None;
         self.size = None;
@@ -1949,9 +1946,15 @@ pub(crate) fn compile(path: &str) -> Result<Query<'_>, QueryCompilationError> {
             is_static: None,
             size: None,
             projection: None,
-            admit: None,
+            admit: false,
         });
     }
+    compile_dynamic_path(path)
+}
+
+/// Keep cache lookup and pest parsing out of the static scanner’s return path.
+#[inline(never)]
+fn compile_dynamic_path(path: &str) -> Result<Query<'_>, QueryCompilationError> {
     // A path compiled before on this thread, and still in the cache: no pest.
     let admit = match path_cache_lookup(path) {
         PathCacheLookup::Hit(ir) => {
@@ -1963,7 +1966,7 @@ pub(crate) fn compile(path: &str) -> Result<Query<'_>, QueryCompilationError> {
                 is_static: None,
                 size: None,
                 projection: None,
-                admit: None,
+                admit: false,
             });
         }
         PathCacheLookup::Admit => true,
@@ -2011,14 +2014,14 @@ pub(crate) fn compile_with_pest(
                     is_static: None,
                     size: None,
                     projection: None,
-                    admit: admit.then_some(path),
+                    admit,
                 }),
                 QueryClass::Projection => Ok(Query {
                     root: QueryRoot::Pest(empty),
                     is_static: None,
                     size: None,
                     projection: Some(expr),
-                    admit: None,
+                    admit: false,
                 }),
             }
         }
@@ -4833,7 +4836,7 @@ mod path_cache_tests {
         // Second sight admits the path, but a compile alone builds nothing.
         let q = compile(path).unwrap();
         assert!(matches!(q.root, QueryRoot::Pest(_)));
-        assert_eq!(q.admit, Some(path));
+        assert!(q.admit);
         drop(q);
         let second = path_cache_stats();
         assert_eq!((second.hits, second.misses, second.inserts), (0, 2, 0));
@@ -5125,7 +5128,7 @@ mod path_cache_tests {
         let path = "$.items[?(@.qty>5)].name";
         let _ = compile(path).unwrap();
         let q = compile(path).unwrap();
-        assert_eq!(q.admit, Some(path));
+        assert!(q.admit);
         // `PathCalculator::create` borrows the query and does not admit.
         assert_eq!(calc(&q, &doc).len(), 2);
         assert_eq!(path_cache_stats().entries, 0);
@@ -5159,7 +5162,7 @@ mod path_cache_tests {
                 is_static: None,
                 size: None,
                 projection: None,
-                admit: None,
+                admit: false,
             };
             assert_eq!(calc(&q, &doc).len(), 3);
             for _ in 0..3 {

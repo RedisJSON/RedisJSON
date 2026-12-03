@@ -1976,6 +1976,42 @@ def testFilterSingularOperands(env):
     r.expect('JSON.NUMINCRBY', 'doc', '$.rows[?@.k > 2].k', 1).equal('[4]')
     r.expect('JSON.NUMINCRBY', 'doc', '$.rows[?@.k > $.t].k', -1).equal('[3]')
 
+def testRepeatedFilterPathsAcrossEviction(env):
+    # Revisit early paths after admitting more distinct paths than the thread cache holds.
+    rows = [{"id": i, "value": f"v{i}"} for i in range(70)]
+    env.expect('JSON.SET', 'doc', '$', json.dumps({"rows": rows})).ok()
+    for i in [*range(len(rows)), 0, len(rows) - 1, len(rows)]:
+        path = f'$.rows[?(@.id == {i})].value'
+        expected = [rows[i]["value"]] if i < len(rows) else []
+        for _ in range(3):
+            env.assertEqual(json.loads(env.cmd('JSON.GET', 'doc', path)), expected)
+            env.expect('JSON.EXIST', 'doc', path).equal(int(bool(expected)))
+
+
+def testRepeatedPathsOnArrayRangesAndMissingKeys(env):
+    env.expect('JSON.SET', 'doc', '$', '{"rows":[{"n":1},{"n":2},{"n":3}]}').ok()
+    for path, expected in [
+        ('$.rows[:2].n', [1, 2]),
+        ('$.rows[1:].n', [2, 3]),
+        ('$.rows[::2].n', [1, 3]),
+        ('$.rows[?(!(@.n <= -1) && @.n < +3)].n', [1, 2]),
+    ]:
+        for _ in range(3):
+            env.assertEqual(json.loads(env.cmd('JSON.GET', 'doc', path)), expected)
+
+    # A cached miss can gain a match on the next write. The explicit whitespace takes
+    # these single-target paths through the parser instead of the static scanner.
+    for path in ('$.rows[ 0 ].added', '$.rows[ 1 ]["added"]'):
+        for _ in range(3):
+            env.expect('JSON.EXIST', 'doc', path).equal(0)
+        env.expect('JSON.SET', 'doc', path, '7').ok()
+        env.expect('JSON.GET', 'doc', path).equal('[7]')
+    out_of_range = '$.rows[ 9 ]'
+    for _ in range(3):
+        env.expect('JSON.EXIST', 'doc', out_of_range).equal(0)
+    env.expect('JSON.SET', 'doc', out_of_range, '0').raiseError().contains('index out of range')
+
+
 def testFilterFunctions(env):
     # Test RFC 9535 filter functions: length, count, value, match, search
     r = env
