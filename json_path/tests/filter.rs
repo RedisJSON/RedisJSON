@@ -585,9 +585,8 @@ fn regex_with_nodelist_pattern() {
 fn singular_operand_filters_match_general_evaluation() {
     setup();
 
-    // Filters made of singular `@` queries and scalar literals are lowered once per
-    // container; joined with a `$` operand they run on the general evaluator instead.
-    // Both forms must select the same rows.
+    // The integer comparison may be reused across candidates. Extra operands,
+    // grouping and unsupported leaves must preserve the same selections.
     let doc = json!({
         "t": 2, "on": true,
         "rows": [

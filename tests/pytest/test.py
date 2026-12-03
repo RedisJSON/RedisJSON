@@ -1918,8 +1918,8 @@ def testFilterNegation(env):
     r.expect('JSON.GET', 'doc', '$[?!(@.a || @.b)]').equal('[{"c":3}]')
 
 def testFilterSingularOperands(env):
-    # Filters made of singular `@` queries and scalar literals take a fast path; the same
-    # filter joined with a `$` operand takes the general evaluator. Both must agree.
+    # Reusing a direct field/integer comparison must preserve selection and
+    # compose with general predicates such as a root-relative operand.
     r = env
     doc = {
         "t": 2, "on": True,
