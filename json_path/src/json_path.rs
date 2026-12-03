@@ -2790,7 +2790,7 @@ impl<'i, UPTG: UserPathTrackerGenerator> PathCalculator<'i, UPTG> {
         expr: Pair<'i, Rule>,
     ) -> Option<FastOperand<'i, 'j, S>> {
         // arith_expr -> one arith_term -> one arith_factor -> one primary: no arithmetic
-        // operator, no unary sign, no method / `~` suffix, no parentheses.
+        // operator, method / `~` suffix, or parentheses. Numeric literals may carry a sign.
         let mut terms = expr.into_inner();
         let term = terms.next()?;
         if terms.next().is_some() {
@@ -2803,7 +2803,15 @@ impl<'i, UPTG: UserPathTrackerGenerator> PathCalculator<'i, UPTG> {
         }
         let mut prims = factor.into_inner();
         let prim = prims.next()?;
-        if prims.next().is_some() {
+        if let Some(operand) = prims.next() {
+            // A signed numeric literal follows the same conversion as the interpreter.
+            if matches!(prim.as_rule(), Rule::neg | Rule::pos)
+                && operand.as_rule() == Rule::decimal
+                && prims.next().is_none()
+            {
+                let value = TermEvaluationResult::parse_decimal(operand.as_str());
+                return Some(FastOperand::Const(arith_unary(prim.as_rule(), value)));
+            }
             return None;
         }
         match prim.as_rule() {
@@ -3319,6 +3327,44 @@ mod json_path_compiler_tests {
         );
         assert_eq!(data.results.len(), 2);
         assert_eq!(data.root_cache.as_ref().map(|cache| cache.len()), Some(1));
+    }
+
+    #[test]
+    fn signed_numeric_filter_literals_use_the_interpreters_conversion() {
+        use super::{DummyTrackerGenerator, PathCalculator, Rule};
+        let doc = serde_json::json!({"values": [-3, -1.5, 0, 3], "compare": true});
+        for literal in [
+            "-3",
+            "-1.5",
+            "+0",
+            "-0",
+            "+3",
+            "-9223372036854775808",
+            "+9223372036854775808",
+        ] {
+            let path = format!("$.values[?@ >= {literal}]");
+            let query = compile(&path).unwrap();
+            let filter = query
+                .root
+                .clone()
+                .find(|p| p.as_rule() == Rule::filter)
+                .unwrap();
+            assert!(
+                PathCalculator::<DummyTrackerGenerator>::lower_filter::<serde_json::Value>(&filter)
+                    .is_some(),
+                "{path}"
+            );
+            let fallback = format!("$.values[?@ >= {literal} && $.compare]");
+            let interpreted = compile(&fallback).unwrap();
+            let fast = PathCalculator::<DummyTrackerGenerator>::create(&query).calc(&doc);
+            let slow = PathCalculator::<DummyTrackerGenerator>::create(&interpreted).calc(&doc);
+            assert!(
+                fast.iter()
+                    .map(|value| value.as_ref())
+                    .eq(slow.iter().map(|value| value.as_ref())),
+                "{path}"
+            );
+        }
     }
 
     #[test]
