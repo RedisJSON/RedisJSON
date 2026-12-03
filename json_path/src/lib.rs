@@ -196,6 +196,89 @@ mod json_path_tests {
     use serde_json::Value;
 
     #[test]
+    fn static_scanner_matches_pest() {
+        use crate::json_path::{compile_with_pest, QueryRoot};
+        use crate::{calc_once_with_paths, compile};
+        use serde_json::{json, Map, Value};
+
+        let mut keys: Map<String, Value> = (0..=127u8)
+            .map(|byte| (char::from(byte).to_string(), json!(byte)))
+            .collect();
+        keys.insert(String::new(), json!("empty key"));
+        keys.insert("1a".into(), json!("digit prefix"));
+        keys.insert("nested".into(), json!([{"x": true}]));
+        let docs = [Value::Object(keys), json!([0, 1, 2, 3, 4, 5, 6, 7, 8, 9])];
+        let compare = |path: &str| {
+            let (mut scan, mut pest) = match (compile(path), compile_with_pest(path)) {
+                (Ok(scan), Ok(pest)) => (scan, pest),
+                (Err(scan), Err(pest)) => {
+                    assert_eq!(scan.to_string(), pest.to_string(), "{path:?}");
+                    return;
+                }
+                (scan, pest) => panic!("compiler disagreement for {path:?}: {scan:?}, {pest:?}"),
+            };
+            for doc in &docs {
+                // CalculationResult equality includes the matched value and its typed path tracker.
+                assert_eq!(
+                    calc_once_with_paths(scan.clone(), doc),
+                    calc_once_with_paths(pest.clone(), doc),
+                    "{path:?}"
+                );
+            }
+            assert_eq!(scan.is_static(), pest.is_static(), "{path:?}");
+            assert_eq!(scan.size(), pest.size(), "{path:?}");
+            let (mut scan_keys, mut pest_keys) = (scan.clone(), pest.clone());
+            loop {
+                let key = scan_keys.pop_last_object_key();
+                assert_eq!(key, pest_keys.pop_last_object_key(), "{path:?}");
+                if key.is_none() {
+                    break;
+                }
+            }
+            loop {
+                let token = scan.pop_last();
+                assert_eq!(token, pest.pop_last(), "{path:?}");
+                if token.is_none() {
+                    break;
+                }
+            }
+        };
+
+        assert!(matches!(
+            compile("$.nested[0].x").unwrap().root,
+            QueryRoot::Static(_)
+        ));
+        for byte in 0..=127u8 {
+            let c = char::from(byte);
+            for path in [
+                format!("$.{c}"),
+                format!("$['{c}']"),
+                format!(r#"$["{c}"]"#),
+                format!("$[{c}]"),
+            ] {
+                compare(&path);
+            }
+        }
+        for path in [
+            "$",
+            "$.nested[0].x",
+            "$[-0]",
+            "$[-1]",
+            "$.[0]",
+            "$['']",
+            "$.1a",
+            "$.",
+            "$..",
+            "$[ 1 ]",
+            "$[007]",
+            "$['a' ]",
+            "$['unterminated]",
+        ] {
+            compare(path);
+        }
+    }
+
+    #[test]
     fn exists_matches_stored_values() {
         let doc = json!({"items": [null, false, 0, "", [], {}]});
         for path in [

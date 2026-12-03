@@ -1291,7 +1291,8 @@ fn scan_static_path(path: &str) -> Option<Vec<StaticStep<'_>>> {
     let mut count = 0;
     scan_static_steps(path, |_| count += 1)?;
     let mut steps = Vec::with_capacity(count);
-    scan_static_steps(path, |step| steps.push(step))?;
+    scan_static_steps(path, |step| steps.push(step))
+        .expect("the counting pass accepted the same path");
     Some(steps)
 }
 
@@ -1395,6 +1396,10 @@ pub(crate) fn compile(path: &str) -> Result<Query<'_>, QueryCompilationError> {
             projection: None,
         });
     }
+    compile_with_pest(path)
+}
+
+pub(crate) fn compile_with_pest(path: &str) -> Result<Query<'_>, QueryCompilationError> {
     const MAX_NESTING_DEPTH: usize = 128;
     if max_bracket_depth(path) > MAX_NESTING_DEPTH {
         return Err(QueryCompilationError {
