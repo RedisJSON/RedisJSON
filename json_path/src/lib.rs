@@ -2408,8 +2408,7 @@ mod json_path_tests {
         assert_eq!(get("$.other[1:4:2]"), vec![json!("two"), json!([5, 6])]);
     }
 
-    /// A query whose compile admitted its path and that is then shortened by a pop must
-    /// not be cached under the full path string.
+    /// Shortening a compiled query must prevent its prefix from being cached as the full path.
     #[test]
     fn a_shortened_admitted_query_is_not_cached_as_the_full_path() {
         use crate::{calc_once, compile};
@@ -2422,18 +2421,20 @@ mod json_path_tests {
                 .collect()
         };
         for (path, by_key) in [("$.items[*].name", true), ("$.items[*]['name']", false)] {
-            let _ = compile(path).unwrap();
-            // Admitted, not yet evaluated.
-            let mut q = compile(path).unwrap();
-            if by_key {
-                assert_eq!(q.pop_last_object_key(), Some("name".to_string()));
-            } else {
-                assert_eq!(
-                    q.pop_last(),
-                    Some(("name".to_string(), json_path::JsonPathToken::String))
-                );
+            let inserts = crate::path_cache_stats().inserts;
+            for _ in 0..2 {
+                let mut q = compile(path).unwrap();
+                if by_key {
+                    assert_eq!(q.pop_last_object_key(), Some("name".to_string()));
+                } else {
+                    assert_eq!(
+                        q.pop_last(),
+                        Some(("name".to_string(), json_path::JsonPathToken::String))
+                    );
+                }
+                assert_eq!(values(q), vec![json!({"name": "a"}), json!({"name": "b"})]);
             }
-            assert_eq!(values(q), vec![json!({"name": "a"}), json!({"name": "b"})]);
+            assert_eq!(crate::path_cache_stats().inserts, inserts, "{path}");
             for _ in 0..3 {
                 assert_eq!(
                     values(compile(path).unwrap()),

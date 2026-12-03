@@ -5124,6 +5124,30 @@ mod path_cache_tests {
     }
 
     #[test]
+    fn reusing_a_rejected_ring_slot_can_admit_a_supported_path() {
+        let doc = doc();
+        let rejected = "$.items[?(@.qty in [7, 9])]";
+        for _ in 0..2 {
+            assert_eq!(get(rejected, &doc).len(), 2);
+        }
+        let stats = path_cache_stats();
+        assert_eq!(stats.rejected, 1);
+        assert_eq!(stats.entries, 0);
+
+        // Visit 63 new hashes once, then replace the rejected slot on the next sighting.
+        for n in 0..super::PATH_CACHE_ENTRIES - 1 {
+            let path = format!("$.items[?(@.qty>{n})].name");
+            get(&path, &doc);
+        }
+        let supported = "$.items[*].name";
+        for _ in 0..2 {
+            assert_eq!(get(supported, &doc).len(), 3);
+        }
+        assert_eq!(path_cache_stats().inserts, 1);
+        assert!(matches!(compile(supported).unwrap().root, QueryRoot::Ir(_)));
+    }
+
+    #[test]
     fn the_cache_is_bounded_and_evicts() {
         let doc = doc();
         let capacity = PATH_CACHE_ENTRIES;
