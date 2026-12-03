@@ -282,6 +282,9 @@ impl<'a, V: SelectValue + 'a> KeyValue<'a, V> {
         format: &ReplyFormatOptions,
         is_legacy: bool,
     ) -> RedisResult {
+        if !PATHS && !is_legacy && path == "$" {
+            return Ok(Self::serialize_object(&[self.val.as_ref()], format)?.into());
+        }
         let results = self
             .read_results::<PATHS>(compile(path)?, is_legacy)?
             .ok_or_else(err_invalid_path)?;
