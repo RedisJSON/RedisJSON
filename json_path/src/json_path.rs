@@ -151,10 +151,30 @@ pub enum JsonPathToken {
 /// Cloning preserves the compiled path while write preparation consumes a copy
 /// to peel its object-key suffix. Callers retain the original for validation
 /// when preparation finds no writable targets; the path is not parsed again.
+/// One segment of a static path (see [`scan_static_path`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StaticStep<'i> {
+    /// `.key`, `['key']` or `["key"]` (without escapes): one object key.
+    Key(&'i str),
+    /// `[n]` / `.[n]`: one array index. `text` is the index as written (for `pop_last`),
+    /// `value` the index parsed exactly as the pest path parses it.
+    Index { text: &'i str, value: i64 },
+}
+
+/// The segments of a compiled path.
+#[derive(Debug, Clone)]
+pub enum QueryRoot<'i> {
+    /// The pest parse tree (every path the static scanner does not accept).
+    Pest(Pairs<'i, Rule>),
+    /// A static path (`$`, `$.a.b`, `$[7]`, `$.a['b'][0]`): scanned without pest.
+    /// It selects at most one node.
+    Static(Vec<StaticStep<'i>>),
+}
+
 #[derive(Debug, Clone)]
 pub struct Query<'i> {
     // query: QueryElement<'i>
-    pub root: Pairs<'i, Rule>,
+    pub root: QueryRoot<'i>,
     is_static: Option<bool>,
     size: Option<usize>,
     /// For a projection query (e.g. `$.a + 1`, `$arr.length()`) this holds the top-level
@@ -183,7 +203,16 @@ impl<'i> Query<'i> {
     /// will return bar and leave the json path query with $.foo
     #[allow(dead_code)]
     pub fn pop_last(&mut self) -> Option<(String, JsonPathToken)> {
-        self.root.next_back().and_then(|last| match last.as_rule() {
+        let root = match &mut self.root {
+            QueryRoot::Pest(root) => root,
+            QueryRoot::Static(steps) => {
+                return steps.pop().map(|last| match last {
+                    StaticStep::Key(key) => (key.to_string(), JsonPathToken::String),
+                    StaticStep::Index { text, .. } => (text.to_string(), JsonPathToken::Number),
+                })
+            }
+        };
+        root.next_back().and_then(|last| match last.as_rule() {
             Rule::literal => Some((last.as_str().to_string(), JsonPathToken::String)),
             Rule::number => Some((last.as_str().to_string(), JsonPathToken::Number)),
             Rule::numbers_list => last.into_inner().next().map(|rule| {
@@ -213,7 +242,19 @@ impl<'i> Query<'i> {
     /// reflects the truncated query rather than the original.
     #[allow(dead_code)]
     pub fn pop_last_object_key(&mut self) -> Option<String> {
-        let mut remaining = self.root.clone();
+        let root = match &mut self.root {
+            QueryRoot::Pest(root) => root,
+            QueryRoot::Static(steps) => {
+                let StaticStep::Key(key) = *steps.last()? else {
+                    return None;
+                };
+                steps.pop();
+                self.is_static = None;
+                self.size = None;
+                return Some(key.to_string());
+            }
+        };
+        let mut remaining = root.clone();
         let last = remaining.next_back()?;
         let key = match last.as_rule() {
             Rule::literal => last.as_str().to_string(),
@@ -227,7 +268,7 @@ impl<'i> Query<'i> {
             }
             _ => return None,
         };
-        self.root = remaining;
+        *root = remaining;
         self.is_static = None;
         self.size = None;
         Some(key)
@@ -253,9 +294,16 @@ impl<'i> Query<'i> {
         if let Some(b) = self.is_static {
             return b;
         }
+        let root_copy = match &self.root {
+            QueryRoot::Pest(root) => root.clone(),
+            QueryRoot::Static(steps) => {
+                self.size = Some(steps.len());
+                self.is_static = Some(true);
+                return true;
+            }
+        };
         let mut size = 0;
         let mut is_static = true;
-        let root_copy = self.root.clone();
         for n in root_copy {
             size += 1;
             match n.as_rule() {
@@ -279,6 +327,16 @@ impl<'i> Query<'i> {
     #[allow(dead_code)]
     pub fn is_projection(&self) -> bool {
         self.projection.is_some()
+    }
+
+    /// The pest segments of a query the static scanner did not take (unit tests drive
+    /// `calc_internal` directly with them).
+    #[cfg(test)]
+    pub(crate) fn pest_root(&self) -> Pairs<'i, Rule> {
+        match &self.root {
+            QueryRoot::Pest(root) => root.clone(),
+            QueryRoot::Static(_) => panic!("static path has no pest segments"),
+        }
     }
 
     /// The top-level `arith_expr` of a projection query, if any (for `eval_projection`).
@@ -1263,7 +1321,128 @@ fn max_bracket_depth(path: &str) -> usize {
     max_depth
 }
 
+/// Scan a static path without pest: `$` followed by `.key`, `[n]`, `.[n]`, `['key']` or
+/// `["key"]` segments, where `key` in `.key` uses the grammar's `literal` charset, a quoted
+/// key holds no quote or backslash and does not start with a space, and `n` is a grammar
+/// `number`. Every such path parses
+/// with pest to a lone `from_root` whose `root` holds exactly these `literal` /
+/// single-entry `numbers_list` / single-entry `string_list` segments, so the result is the
+/// same. Anything else (whitespace, `..`, `*`, filters, ranges, unions, escapes,
+/// projections, every invalid path) returns `None`, and `compile` uses pest, so its
+/// results and error messages are unchanged. A rejected path allocates nothing.
+fn scan_static_path(path: &str) -> Option<Vec<StaticStep<'_>>> {
+    let mut count = 0;
+    scan_static_steps(path, |_| count += 1)?;
+    let mut steps = Vec::with_capacity(count);
+    scan_static_steps(path, |step| steps.push(step))
+        .expect("the counting pass accepted the same path");
+    Some(steps)
+}
+
+/// The scanner of [`scan_static_path`]: calls `emit` for each segment, `None` on reject.
+fn scan_static_steps<'p>(path: &'p str, mut emit: impl FnMut(StaticStep<'p>)) -> Option<()> {
+    fn is_literal(b: u8) -> bool {
+        b.is_ascii_alphanumeric()
+            || matches!(
+                b,
+                b'-' | b'_' | b'`' | b'+' | b'#' | b'%' | b'$' | b'^' | b'/' | b':'
+            )
+    }
+    let b = path.as_bytes();
+    if b.first() != Some(&b'$') {
+        return None;
+    }
+    let mut i = 1;
+    while i < b.len() {
+        if b[i] == b'.' {
+            i += 1;
+            if b.get(i) != Some(&b'[') {
+                let start = i;
+                while i < b.len() && is_literal(b[i]) {
+                    i += 1;
+                }
+                if start == i {
+                    return None; // `..`, `.*`, `.` at the end, ...
+                }
+                emit(StaticStep::Key(&path[start..i]));
+                continue;
+            }
+        }
+        if b[i] != b'[' {
+            return None; // `(`, `~`, whitespace, an operator, ...
+        }
+        i += 1;
+        match *b.get(i)? {
+            q @ (b'\'' | b'"') => {
+                let start = i + 1;
+                let len = b[start..].iter().position(|&c| c == q)?;
+                let key = &b[start..start + len];
+                if key.iter().any(|&c| matches!(c, b'\'' | b'"' | b'\\')) {
+                    return None; // escapes and the other quote take pest's escape rules
+                }
+                if key.first() == Some(&b' ') {
+                    // The `string` rule is not atomic: pest skips a leading WHITESPACE
+                    // after the opening quote, so `[" a"]` names the key `a`.
+                    return None;
+                }
+                i = start + len + 1;
+                emit(StaticStep::Key(&path[start..start + len]));
+            }
+            _ => {
+                // number = "-"? ~ ASCII_NONZERO_DIGIT ~ ASCII_DIGIT* | "-"? ~ ASCII_DIGIT
+                let start = i;
+                if b.get(i) == Some(&b'-') {
+                    i += 1;
+                }
+                match b.get(i)? {
+                    b'0' => i += 1,
+                    b'1'..=b'9' => {
+                        while i < b.len() && b[i].is_ascii_digit() {
+                            i += 1;
+                        }
+                    }
+                    _ => return None,
+                }
+                let text = &path[start..i];
+                emit(StaticStep::Index {
+                    text,
+                    value: parse_index(text),
+                });
+            }
+        }
+        if b.get(i) != Some(&b']') {
+            return None;
+        }
+        i += 1;
+    }
+    Some(())
+}
+
+/// Parse an index as i64, saturating to i64::MAX or i64::MIN on overflow (see
+/// `PathCalculator::parse_index`).
+fn parse_index(s: &str) -> i64 {
+    s.parse::<i64>().unwrap_or_else(|_| {
+        if s.starts_with('-') {
+            i64::MIN
+        } else {
+            i64::MAX
+        }
+    })
+}
+
 pub(crate) fn compile(path: &str) -> Result<Query<'_>, QueryCompilationError> {
+    if let Some(steps) = scan_static_path(path) {
+        return Ok(Query {
+            root: QueryRoot::Static(steps),
+            is_static: None,
+            size: None,
+            projection: None,
+        });
+    }
+    compile_with_pest(path)
+}
+
+pub(crate) fn compile_with_pest(path: &str) -> Result<Query<'_>, QueryCompilationError> {
     const MAX_NESTING_DEPTH: usize = 128;
     if max_bracket_depth(path) > MAX_NESTING_DEPTH {
         return Err(QueryCompilationError {
@@ -1291,13 +1470,13 @@ pub(crate) fn compile(path: &str) -> Result<Query<'_>, QueryCompilationError> {
                 .into_inner();
             match classify_query(&expr, &empty) {
                 QueryClass::Path(root) => Ok(Query {
-                    root,
+                    root: QueryRoot::Pest(root),
                     is_static: None,
                     size: None,
                     projection: None,
                 }),
                 QueryClass::Projection => Ok(Query {
-                    root: empty,
+                    root: QueryRoot::Pest(empty),
                     is_static: None,
                     size: None,
                     projection: Some(expr),
@@ -2251,13 +2430,7 @@ impl<'i, UPTG: UserPathTrackerGenerator> PathCalculator<'i, UPTG> {
     /// the input is well-formed (optional '-' followed by ASCII digits), so
     /// overflow is the only reason parsing can fail.
     fn parse_index(s: &str) -> i64 {
-        s.parse::<i64>().unwrap_or_else(|_| {
-            if s.starts_with('-') {
-                i64::MIN
-            } else {
-                i64::MAX
-            }
-        })
+        parse_index(s)
     }
 
     /// Parse a string as usize, saturating to usize::MAX on overflow. The PEG
@@ -3232,13 +3405,52 @@ impl<'i, UPTG: UserPathTrackerGenerator> PathCalculator<'i, UPTG> {
     ) -> Vec<CalculationResult<'j, S, UPTG::PT>> {
         // Invariant: only valid on calculators from `create` / `create_with_generator` (hold `query`).
         // Not for the internal `calc_once` configuration with `query: None`.
-        let root = self
+        let root = &self
             .query
             .as_ref()
             .expect("internal: calc_with_paths requires compiled query")
-            .root
-            .clone();
-        self.calc_with_paths_on_root(json, root)
+            .root;
+        match root {
+            QueryRoot::Pest(root) => self.calc_with_paths_on_root(json, root.clone()),
+            QueryRoot::Static(steps) => self.calc_static(steps, json).into_iter().collect(),
+        }
+    }
+
+    /// Walk a static path with direct key / index lookups: the same nodes, in the same
+    /// order, as `calc_literal` / `calc_strings` / `calc_indexes` on its pest form, with no
+    /// calculation context. The user path tracker is filled root first, like
+    /// `populate_path_tracker`.
+    pub fn calc_static<'j: 'i, S: SelectValue>(
+        &self,
+        steps: &[StaticStep<'i>],
+        json: ValueRef<'j, S>,
+    ) -> Option<CalculationResult<'j, S, UPTG::PT>> {
+        let mut tracker = self.tracker_generator.as_ref().map(|g| g.generate());
+        let mut cur = json;
+        for step in steps {
+            match *step {
+                StaticStep::Key(key) => {
+                    cur = value_ref_get_key!(cur, key)?;
+                    if let Some(t) = tracker.as_mut() {
+                        t.add_str(key);
+                    }
+                }
+                StaticStep::Index { value, .. } => {
+                    if cur.get_type() != SelectValueType::Array {
+                        return None;
+                    }
+                    let i = Self::calc_abs_index(value, cur.len()?);
+                    cur = value_ref_get_index!(cur, i)?;
+                    if let Some(t) = tracker.as_mut() {
+                        t.add_index(i);
+                    }
+                }
+            }
+        }
+        Some(CalculationResult {
+            res: cur,
+            path_tracker: tracker,
+        })
     }
 
     pub fn calc<'j: 'i, S: SelectValue>(&self, json: &'j S) -> Vec<ValueRef<'j, S>> {
@@ -3289,7 +3501,7 @@ mod json_path_compiler_tests {
                 calculator.evaluate_arith_expr(expr.clone(), ValueRef::Borrowed(&doc), &mut data);
             } else {
                 let _ = calculator.calc_internal(
-                    query.root.clone(),
+                    query.pest_root(),
                     ValueRef::Borrowed(&doc),
                     None,
                     &mut data,
@@ -3319,12 +3531,8 @@ mod json_path_compiler_tests {
         let query = compile("$.orders[?@.open == true].lines[?@.sku == $.featured].sku").unwrap();
         let calculator = PathCalculator::<PTrackerGenerator>::create(&query);
         let mut data = PathCalculatorData::new(ValueRef::Borrowed(&doc));
-        let _ = calculator.calc_internal(
-            query.root.clone(),
-            ValueRef::Borrowed(&doc),
-            None,
-            &mut data,
-        );
+        let _ =
+            calculator.calc_internal(query.pest_root(), ValueRef::Borrowed(&doc), None, &mut data);
         assert_eq!(data.results.len(), 2);
         assert_eq!(data.root_cache.as_ref().map(|cache| cache.len()), Some(1));
     }
@@ -3345,8 +3553,7 @@ mod json_path_compiler_tests {
             let path = format!("$.values[?@ >= {literal}]");
             let query = compile(&path).unwrap();
             let filter = query
-                .root
-                .clone()
+                .pest_root()
                 .find(|p| p.as_rule() == Rule::filter)
                 .unwrap();
             assert!(
@@ -3388,8 +3595,7 @@ mod json_path_compiler_tests {
             );
             let query = compile(&path).unwrap();
             let filter = query
-                .root
-                .clone()
+                .pest_root()
                 .find(|pair| pair.as_rule() == Rule::filter)
                 .unwrap();
             let fast =
@@ -3423,7 +3629,7 @@ mod json_path_compiler_tests {
             let calculator = PathCalculator::<PTrackerGenerator>::create(&query);
             let mut data = PathCalculatorData::new(ValueRef::Borrowed(&doc));
             let _ = calculator.calc_internal(
-                query.root.clone(),
+                query.pest_root(),
                 ValueRef::Borrowed(&doc),
                 None,
                 &mut data,
@@ -3460,7 +3666,7 @@ mod json_path_compiler_tests {
                 let calculator = PathCalculator::<PTrackerGenerator>::create(&query);
                 let mut data = PathCalculatorData::new(ValueRef::Borrowed(&doc));
                 let _ = calculator.calc_internal(
-                    query.root.clone(),
+                    query.pest_root(),
                     ValueRef::Borrowed(&doc),
                     None,
                     &mut data,
@@ -3487,12 +3693,7 @@ mod json_path_compiler_tests {
         let mut visitor = |_| ControlFlow::Break(());
         data.visitor = Some(&mut visitor);
         assert!(calculator
-            .calc_internal(
-                query.root.clone(),
-                ValueRef::Borrowed(&doc),
-                None,
-                &mut data
-            )
+            .calc_internal(query.pest_root(), ValueRef::Borrowed(&doc), None, &mut data)
             .is_break());
         let cache = data.regex_cache.borrow();
         let regex_cache = cache.as_ref().unwrap();
@@ -3700,6 +3901,54 @@ mod json_path_compiler_tests {
             "@[0] != null",
         ] {
             assert!(!filter_needs_interpreter(text), "{text}");
+        }
+    }
+
+    #[test]
+    fn static_scanner_saturates_overflowing_indexes() {
+        use super::{scan_static_path, DummyTrackerGenerator, PathCalculator, StaticStep};
+        for (path, value) in [
+            ("$[99999999999999999999]", i64::MAX),
+            ("$[-99999999999999999999]", i64::MIN),
+        ] {
+            let text = &path[2..path.len() - 1];
+            assert_eq!(
+                scan_static_path(path),
+                Some(vec![StaticStep::Index { text, value }]),
+                "{path}"
+            );
+        }
+        // Like the pest path, a saturated negative index clamps to the first element.
+        let doc = serde_json::json!([1, 2]);
+        for (path, expected) in [
+            ("$[99999999999999999999]", vec![]),
+            ("$[-99999999999999999999]", vec![serde_json::json!(1)]),
+        ] {
+            let query = compile(path).unwrap();
+            let values: Vec<_> = PathCalculator::<DummyTrackerGenerator>::create(&query)
+                .calc(&doc)
+                .iter()
+                .map(|v| v.inner_cloned())
+                .collect();
+            assert_eq!(values, expected, "{path}");
+        }
+    }
+
+    #[test]
+    fn static_scanner_leaves_a_leading_space_key_to_pest() {
+        use super::{scan_static_path, DummyTrackerGenerator, PathCalculator};
+        // pest skips whitespace after the opening quote, so `[" a"]` names the key `a`.
+        for path in [r#"$[" a"]"#, "$[' a']"] {
+            assert_eq!(scan_static_path(path), None, "{path}");
+            let doc = serde_json::json!({"a": 1, " a": 2});
+            let mut query = compile(path).unwrap();
+            assert!(query.is_static(), "{path}");
+            let values: Vec<_> = PathCalculator::<DummyTrackerGenerator>::create(&query)
+                .calc(&doc)
+                .iter()
+                .map(|v| v.inner_cloned())
+                .collect();
+            assert_eq!(values, vec![serde_json::json!(1)], "{path}");
         }
     }
 
