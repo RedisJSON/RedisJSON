@@ -3003,7 +3003,7 @@ pub struct CalculationResult<'i, S: SelectValue, UPT: UserPathTracker> {
 #[cfg(test)]
 thread_local! { static FILTER_CLASSIFICATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
 
-// Classify only the first visited filter leaf. Its parse span is unique within
+// Classify only the first binary filter expression. Its parse span is unique within
 // the query. A fixed slot also remembers rejection across all nested subqueries.
 #[derive(Clone, Copy, Default)]
 enum CachedComparison {
@@ -3646,37 +3646,32 @@ impl<'i, UPTG: UserPathTrackerGenerator> PathCalculator<'i, UPTG> {
     // Keep comparison classification out of the recursive interpreter's frame.
     #[inline(never)]
     fn cached_comparison<'j: 'i, S: SelectValue>(
-        pair: &Pair<'i, Rule>,
+        left: &Pair<'i, Rule>,
+        operator: Rule,
+        right: &Pair<'i, Rule>,
         json: &ValueRef<'j, S>,
         data: &mut PathCalculatorData<'_, 'j, S, UPTG::PT>,
     ) -> Option<bool> {
-        fn classify(pair: &Pair<'_, Rule>) -> Option<CachedComparison> {
+        fn classify(
+            left: &Pair<'_, Rule>,
+            operator: Rule,
+            right: &Pair<'_, Rule>,
+        ) -> Option<CachedComparison> {
             #[cfg(test)]
             FILTER_CLASSIFICATIONS.with(|n| n.set(n.get() + 1));
-            // Every admitted comparison ends with an integer literal. Avoid
-            // walking the expression tree when a path or a container ends it.
-            if !matches!(
-                pair.as_str().trim_end_matches(' ').as_bytes().last(),
-                Some(b'0'..=b'9')
-            ) {
-                return None;
-            }
-            let mut p = pair.clone().into_inner();
-            let lhs = p.next()?;
-            let key = lhs.as_str().trim_end_matches(' ').strip_prefix("@.")?;
-            if key.is_empty() || !key.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_') {
-                return None;
-            }
-            let operator = p.next()?.as_rule();
             if !matches!(
                 operator,
                 Rule::eq | Rule::ne | Rule::le | Rule::lt | Rule::ge | Rule::gt
             ) {
                 return None;
             }
-            let rhs = p.next()?.as_str().trim_matches(' ').parse::<i32>().ok()?;
+            let rhs = right.as_str().trim_matches(' ').parse::<i32>().ok()?;
+            let key = left.as_str().trim_end_matches(' ').strip_prefix("@.")?;
+            if key.is_empty() || !key.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_') {
+                return None;
+            }
             Some(CachedComparison::Ready {
-                span: u32::try_from(pair.as_span().start()).ok()?,
+                span: u32::try_from(left.as_span().start()).ok()?,
                 key_len: u16::try_from(key.len()).ok()?,
                 operator,
                 rhs,
@@ -3685,7 +3680,8 @@ impl<'i, UPTG: UserPathTrackerGenerator> PathCalculator<'i, UPTG> {
         let cached = {
             let mut caches = data.caches.borrow_mut();
             if matches!(caches.comparison, CachedComparison::Empty) {
-                caches.comparison = classify(pair).unwrap_or(CachedComparison::Unsupported);
+                caches.comparison =
+                    classify(left, operator, right).unwrap_or(CachedComparison::Unsupported);
             }
             caches.comparison
         };
@@ -3698,10 +3694,10 @@ impl<'i, UPTG: UserPathTrackerGenerator> PathCalculator<'i, UPTG> {
         else {
             return None;
         };
-        if span as usize != pair.as_span().start() {
+        if span as usize != left.as_span().start() {
             return None;
         }
-        let key = pair.as_str().get(2..2 + usize::from(key_len))?;
+        let key = left.as_str().get(2..2 + usize::from(key_len))?;
         let lhs = value_ref_get_key!(json, key)
             .map_or(TermEvaluationResult::Invalid, TermEvaluationResult::Value);
         let rhs = TermEvaluationResult::Integer(rhs.into());
@@ -3722,9 +3718,6 @@ impl<'i, UPTG: UserPathTrackerGenerator> PathCalculator<'i, UPTG> {
         json: ValueRef<'j, S>,
         calc_data: &mut PathCalculatorData<'_, 'j, S, UPTG::PT>,
     ) -> bool {
-        if let Some(result) = Self::cached_comparison(&curr, &json, calc_data) {
-            return result;
-        }
         let mut curr = curr.into_inner();
         let Some(term1) = curr.next() else {
             trace!("evaluate_single_filter: missing first term");
@@ -3738,8 +3731,6 @@ impl<'i, UPTG: UserPathTrackerGenerator> PathCalculator<'i, UPTG> {
                 return self.path_exists(path, json, calc_data);
             }
         }
-        let term1_val = self.evaluate_arith_expr(term1, json.clone(), calc_data);
-        trace_user_data!("evaluate_single_filter term1_val {:?}", &term1_val);
         if let Some(op) = op {
             trace!("evaluate_single_filter op {:?}", &op);
             let Some(term2) = curr.next() else {
@@ -3747,6 +3738,13 @@ impl<'i, UPTG: UserPathTrackerGenerator> PathCalculator<'i, UPTG> {
                 return false;
             };
             trace_user_data!("evaluate_single_filter term2 {:?}", &term2);
+            if let Some(result) =
+                Self::cached_comparison(&term1, op.as_rule(), &term2, &json, calc_data)
+            {
+                return result;
+            }
+            let term1_val = self.evaluate_arith_expr(term1, json.clone(), calc_data);
+            trace_user_data!("evaluate_single_filter term1_val {:?}", &term1_val);
             let term2_val = self.evaluate_arith_expr(term2, json, calc_data);
             trace_user_data!("evaluate_single_filter term2_val {:?}", &term2_val);
             match op.as_rule() {
@@ -3780,7 +3778,7 @@ impl<'i, UPTG: UserPathTrackerGenerator> PathCalculator<'i, UPTG> {
             // value; any other present value is truthy (existence), `Invalid` is false.
             // A synthesized list (`keys()`/`~`/`append()`) exists iff it is non-empty, so
             // `?(@.obj.keys())` means "obj has at least one key".
-            match term1_val {
+            match self.evaluate_arith_expr(term1, json, calc_data) {
                 TermEvaluationResult::Bool(b) => b,
                 TermEvaluationResult::Results(vs) => !vs.is_empty(),
                 other => !matches!(other, TermEvaluationResult::Invalid),
@@ -4426,6 +4424,9 @@ mod json_path_compiler_tests {
         let group = serde_json::json!([row, row, row]);
         let doc = serde_json::json!({"groups": vec![group; 64]});
         for (path, expected, attempts) in [
+            ("$.groups[*][?$.groups]", 192, 0),
+            ("$.groups[*][?$.absent]", 0, 0),
+            ("$.groups[*][?$.groups && $.groups]", 192, 0),
             ("$.groups[*][?@.qty in [6,7,8]]", 192, 1),
             ("$.groups[*][?@.qty > 5 && @.qty in [6,7,8]]", 192, 1),
             ("$.groups[*][?@.children[?@.v in [1,2]]]", 192, 1),
