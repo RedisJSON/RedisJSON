@@ -2288,6 +2288,8 @@ mod json_path_tests {
             json!("scalar"),
         ];
         let paths = [
+            "$[?(@)]",
+            "$[*][?(@)]",
             "$.*",
             "$..*",
             "$..name",
@@ -2336,11 +2338,13 @@ mod json_path_tests {
             (values, create_with_generator(q).calc_paths(doc))
         };
         for path in paths {
-            // First sight on this thread is the pest tree. The second compile admits the
-            // path, and evaluating it by value builds and inserts the owned form.
-            let pest = compile(path).unwrap();
+            // Keep the oracle on pest across cloned by-value calls. Two separate
+            // evaluations of the production compiler admit the path to the cache.
+            let pest = crate::json_path::compile_with_pest(path, false).unwrap();
             assert!(matches!(pest.root, QueryRoot::Pest(_)), "{path}");
-            let _ = calc_once(compile(path).unwrap(), &docs[0]);
+            for _ in 0..2 {
+                let _ = calc_once(compile(path).unwrap(), &docs[0]);
+            }
             let cached = compile(path).unwrap();
             assert!(
                 matches!(cached.root, QueryRoot::Ir(_)),

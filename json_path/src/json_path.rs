@@ -239,7 +239,7 @@ pub struct Query<'i> {
     /// left empty and unused.
     #[allow(dead_code)]
     projection: Option<Pair<'i, Rule>>,
-    /// Whether the first evaluation should admit this pest query to the cache.
+    /// Whether by-value evaluation can record this path and admit it when repeated.
     /// The parse tree already retains its original input string.
     admit: bool,
 }
@@ -257,9 +257,7 @@ impl From<QueryCompilationError> for RedisError {
 }
 
 impl<'i> Query<'i> {
-    /// Called by the evaluation entry points that take the query by value. When the
-    /// compile of this query admitted its path to the compiled-path cache, build the
-    /// owned form now, insert it, and evaluate this query from it.
+    /// A by-value evaluation can admit a repeated path, then use its owned form.
     #[inline]
     #[allow(dead_code)] // The standalone binary evaluates through `PathCalculator` only.
     pub(crate) fn take_admission(&mut self) {
@@ -1619,20 +1617,11 @@ pub struct PathCacheStats {
     pub bytes: usize,
 }
 
-/// The compiled-path cache of one thread: path string -> owned form, for the paths
-/// `lower_path` accepts. It holds the 64 most recently used such paths that were compiled
-/// at least twice in a short while and evaluated. A path is looked up by its exact bytes,
-/// so two spellings of one path are two entries.
-///
-/// A path is admitted on its second compile: `seen` is a ring of the hashes of the last 64
-/// paths that missed for the first time, and a miss that finds its own hash there is
-/// admitted. The admitting compile builds nothing: it marks its query, and the first
-/// evaluation of that query lowers the path and inserts it (see [`Query::take_admission`]).
-/// So every compile of a path that is not held costs what it costs without the cache, plus
-/// one hash and two short scans; only a path that keeps coming back and is evaluated pays
-/// for building its owned form, once. A workload whose paths never repeat never builds an
-/// owned form. A path whose owned form cannot be built or is too large is marked in
-/// `seen_rejected` and not tried again while its hash stays in the ring.
+/// The calling thread's cache of owned dynamic paths, matched by exact path bytes.
+/// A miss becomes eligible for admission on its second by-value evaluation while
+/// its first evaluation remains in the 64-slot ring. Compiling a query to inspect
+/// its projection or its shape leaves the ring untouched. Rejected paths stay
+/// ineligible while their hash remains in the ring.
 ///
 /// The hash has fixed constants. Two paths with one hash are still told apart by their
 /// bytes; at worst the second is admitted sooner.
@@ -1691,7 +1680,8 @@ fn path_cache_hash(path: &str) -> u64 {
         h = (h ^ u64::from_le_bytes(word)).wrapping_mul(K);
         h ^= h >> 29;
     }
-    h
+    // Zero denotes an unused slot in the admission ring.
+    h.max(1)
 }
 
 /// Run `f` on the calling thread's cache. `None` while the thread is shutting down (its
@@ -1700,25 +1690,12 @@ fn with_path_cache<R>(f: impl FnOnce(&mut PathCache) -> R) -> Option<R> {
     PATH_CACHE.try_with(|cache| f(&mut cache.borrow_mut())).ok()
 }
 
-/// What the cache knows about a path about to be compiled.
-enum PathCacheLookup {
-    /// Compiled before and still held.
-    Hit(Arc<PathIr>),
-    /// Missed again while its first miss is among the last 64 first-time misses: worth
-    /// lowering and inserting when the query is evaluated.
-    Admit,
-    /// Not held, and either too long, seen for the first time, or rejected before.
-    Miss,
-}
-
-fn path_cache_lookup(path: &str) -> PathCacheLookup {
-    if path.len() > PATH_CACHE_MAX_PATH_BYTES {
-        return PathCacheLookup::Miss;
-    }
-    let hash = path_cache_hash(path);
+/// Find an already compiled path. Merely inspecting a query must not admit it.
+fn path_cache_lookup(path: &str) -> Option<Arc<PathIr>> {
     with_path_cache(|cache| {
         cache.tick += 1;
         if cache.stats.entries > 0 {
+            let hash = path_cache_hash(path);
             let tick = cache.tick;
             let hit = PATH_CACHE_SLOTS
                 .try_with(|table| {
@@ -1736,26 +1713,28 @@ fn path_cache_lookup(path: &str) -> PathCacheLookup {
                 .flatten();
             if let Some(ir) = hit {
                 cache.stats.hits += 1;
-                return PathCacheLookup::Hit(ir);
+                return Some(ir);
             }
         }
         cache.stats.misses += 1;
-        match cache.seen.iter().position(|h| *h == hash) {
-            Some(i) if cache.seen_rejected & (1u64 << i) != 0 => PathCacheLookup::Miss,
-            Some(_) => PathCacheLookup::Admit,
-            None => {
-                let i = cache.seen_next;
-                cache.seen[i] = hash;
-                cache.seen_rejected &= !(1u64 << i);
-                cache.seen_next = (i + 1) % PATH_CACHE_ENTRIES;
-                PathCacheLookup::Miss
-            }
-        }
+        None
     })
-    .unwrap_or(PathCacheLookup::Miss)
+    .flatten()
 }
 
 impl PathCache {
+    /// Count evaluations, so a compile used only to inspect a path cannot warm the ring.
+    fn should_admit(&mut self, hash: u64) -> bool {
+        if let Some(i) = self.seen.iter().position(|h| *h == hash) {
+            return self.seen_rejected & (1u64 << i) == 0;
+        }
+        let i = self.seen_next;
+        self.seen[i] = hash;
+        self.seen_rejected &= !(1u64 << i);
+        self.seen_next = (i + 1) % PATH_CACHE_ENTRIES;
+        false
+    }
+
     /// Stop admitting the path with this hash while its first miss stays in the ring.
     fn reject(&mut self, hash: u64) {
         if let Some(i) = self.seen.iter().position(|h| *h == hash) {
@@ -1764,7 +1743,7 @@ impl PathCache {
     }
 }
 
-/// An admitted path (see [`PathCacheLookup::Admit`]) has no owned form: do not lower it
+/// A repeatedly evaluated path has no owned form: do not lower it
 /// again on its next compiles.
 fn path_cache_reject(path: &str) {
     let hash = path_cache_hash(path);
@@ -1774,7 +1753,7 @@ fn path_cache_reject(path: &str) {
     });
 }
 
-/// Add an admitted path (see [`PathCacheLookup::Admit`]), evicting the least recently used
+/// Add a repeatedly evaluated path, evicting the least recently used
 /// one when the cache is full.
 fn path_cache_insert(path: &str, ir: &Arc<PathIr>) {
     let bytes = path.len() + ir.heap_bytes();
@@ -1840,8 +1819,11 @@ fn path_cache_insert(path: &str, ir: &Arc<PathIr>) {
 /// Build and insert the owned form of an admitted path (see [`Query::take_admission`]).
 /// `None` when the path has none or it is too large; the path is then not admitted again.
 fn path_cache_admit(path: &str, root: &Pairs<'_, Rule>) -> Option<IrPath> {
-    // A clone of the admitting query may have been evaluated first.
     let hash = path_cache_hash(path);
+    if !with_path_cache(|cache| cache.should_admit(hash))? {
+        return None;
+    }
+    // A clone of this query may already have admitted it.
     let held = PATH_CACHE_SLOTS
         .try_with(|table| {
             let table = table.borrow();
@@ -1965,27 +1947,25 @@ pub(crate) fn compile(path: &str) -> Result<Query<'_>, QueryCompilationError> {
 /// Keep cache lookup and pest parsing out of the static scanner’s return path.
 #[inline(never)]
 fn compile_dynamic_path(path: &str) -> Result<Query<'_>, QueryCompilationError> {
-    // A path compiled before on this thread, and still in the cache: no pest.
-    let admit = match path_cache_lookup(path) {
-        PathCacheLookup::Hit(ir) => {
-            return Ok(Query {
-                root: QueryRoot::Ir(IrPath {
-                    len: ir.segs.len(),
-                    ir,
-                }),
-                is_static: None,
-                size: None,
-                projection: None,
-                admit: false,
-            });
-        }
-        PathCacheLookup::Admit => true,
-        PathCacheLookup::Miss => false,
-    };
-    compile_with_pest(path, admit)
+    if path.len() > PATH_CACHE_MAX_PATH_BYTES {
+        return compile_with_pest(path, false);
+    }
+    if let Some(ir) = path_cache_lookup(path) {
+        return Ok(Query {
+            root: QueryRoot::Ir(IrPath {
+                len: ir.segs.len(),
+                ir,
+            }),
+            is_static: None,
+            size: None,
+            projection: None,
+            admit: false,
+        });
+    }
+    compile_with_pest(path, true)
 }
 
-/// The pest route of [`compile`]. `admit` marks a path the compiled-path cache admitted.
+/// The pest route of [`compile`]. `admit` enables admission on a repeated evaluation.
 pub(crate) fn compile_with_pest(
     path: &str,
     admit: bool,
@@ -2016,9 +1996,8 @@ pub(crate) fn compile_with_pest(
                 })?
                 .into_inner();
             match classify_query(&expr, &empty) {
-                // A path compiled for the second time is admitted: its owned form, which
-                // evaluates without the parse tree and is what the cache keeps, is built
-                // when this query is first evaluated, not here.
+                // Only evaluation of a path counts toward admission. Compiling it for
+                // an inspection such as `is_projection` never warms the cache.
                 QueryClass::Path(root) => Ok(Query {
                     root: QueryRoot::Pest(root),
                     is_static: None,
@@ -4920,12 +4899,12 @@ mod path_cache_tests {
     }
 
     #[test]
-    fn a_path_enters_when_an_admitted_compile_is_evaluated() {
+    fn a_path_enters_on_its_second_evaluation() {
         let doc = doc();
         let path = "$.items[?(@.qty>5)].name";
         // First sight: the pest tree, nothing built for the cache.
         assert!(matches!(compile(path).unwrap().root, QueryRoot::Pest(_)));
-        // Second sight admits the path, but a compile alone builds nothing.
+        // A second compile without evaluation leaves the admission ring unchanged.
         let q = compile(path).unwrap();
         assert!(matches!(q.root, QueryRoot::Pest(_)));
         assert!(q.admit);
@@ -4933,16 +4912,18 @@ mod path_cache_tests {
         let second = path_cache_stats();
         assert_eq!((second.hits, second.misses, second.inserts), (0, 2, 0));
         assert_eq!(second.entries, 0);
-        // An admitted compile that is evaluated is lowered and inserted.
+        // Only the second by-value evaluation can build this path.
+        assert_eq!(get(path, &doc), vec![json!("b"), json!("c")]);
+        assert_eq!(path_cache_stats().entries, 0);
         assert_eq!(get(path, &doc), vec![json!("b"), json!("c")]);
         let third = path_cache_stats();
-        assert_eq!((third.hits, third.misses, third.inserts), (0, 3, 1));
+        assert_eq!((third.hits, third.misses, third.inserts), (0, 4, 1));
         for _ in 0..3 {
             assert!(matches!(compile(path).unwrap().root, QueryRoot::Ir(_)));
             assert_eq!(get(path, &doc), vec![json!("b"), json!("c")]);
         }
         let later = path_cache_stats();
-        assert_eq!((later.hits, later.misses, later.inserts), (6, 3, 1));
+        assert_eq!((later.hits, later.misses, later.inserts), (6, 4, 1));
         assert_eq!((later.entries, later.bytes), (1, third.bytes));
     }
 
@@ -5132,7 +5113,7 @@ mod path_cache_tests {
         // Short to write, large in owned form: 80 wildcards.
         let wide = format!("$.items{}", "[*]".repeat(80));
         assert!(wide.len() <= PATH_CACHE_MAX_PATH_BYTES);
-        // The second compile is admitted and refused; later ones are not lowered again.
+        // The second evaluation is admitted and refused; later ones are not lowered again.
         for _ in 0..5 {
             assert!(get(&wide, &doc).is_empty());
         }
@@ -5143,7 +5124,7 @@ mod path_cache_tests {
     #[test]
     fn a_path_without_owned_form_is_lowered_once() {
         let doc = doc();
-        // `in` is not lowered, and the filter's text does not reveal it.
+        // The interpreter handles membership filters.
         let path = "$.items[?(@.qty in [7, 9])].name";
         for _ in 0..6 {
             assert!(matches!(compile(path).unwrap().root, QueryRoot::Pest(_)));
@@ -5172,7 +5153,7 @@ mod path_cache_tests {
     fn popping_a_cached_query_leaves_the_cache_entry_whole() {
         let doc = doc();
         let path = "$.items[?(@.qty>5)].name";
-        let _ = compile(path).unwrap();
+        let _ = get(path, &doc);
         // An admitted query that is popped before it is evaluated inserts nothing.
         let mut q = compile(path).unwrap();
         assert_eq!(q.pop_last_object_key(), Some("name".to_string()));
@@ -5208,10 +5189,49 @@ mod path_cache_tests {
         assert!(matches!(pest.root, QueryRoot::Pest(_)));
         let expected = popped(&mut pest);
         assert_eq!(expected.len(), 5); // the root, `items` and its three objects
-        let _ = get(path, &doc);
+        for _ in 0..2 {
+            let _ = get(path, &doc);
+        }
         let mut ir = compile(path).unwrap();
         assert!(matches!(ir.root, QueryRoot::Ir(_)));
         assert_eq!(popped(&mut ir), expected);
+    }
+
+    #[test]
+    fn inspecting_then_evaluating_unique_paths_leaves_the_cache_empty() {
+        let doc = doc();
+        for n in 0..128 {
+            let path = format!("$.items[?(@.qty>{n})].name");
+            assert!(!compile(&path).unwrap().is_projection());
+            assert_eq!(
+                get(&path, &doc).len(),
+                [1, 7, 9].into_iter().filter(|v| *v > n).count()
+            );
+        }
+        let stats = path_cache_stats();
+        assert_eq!(
+            (
+                stats.misses,
+                stats.hits,
+                stats.inserts,
+                stats.evictions,
+                stats.entries
+            ),
+            (256, 0, 0, 0, 0)
+        );
+    }
+
+    #[test]
+    fn clones_do_not_repeat_rejected_lowering() {
+        let doc = doc();
+        let path = "$.items[?(@.qty in [7, 9])].name";
+        let expected = get(path, &doc);
+        let q = compile(path).unwrap();
+        for _ in 0..4 {
+            assert_eq!(calc_owned(q.clone(), &doc), expected);
+        }
+        let stats = path_cache_stats();
+        assert_eq!((stats.entries, stats.inserts, stats.rejected), (0, 0, 1));
     }
 
     #[test]
