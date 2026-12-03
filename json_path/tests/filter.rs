@@ -601,6 +601,7 @@ fn singular_operand_filters_match_general_evaluation() {
         (r#"@['x','y']"#, json!([0, 1])),
         (r#"@.v[0] == 1"#, json!([0])),
         (r#"@.v[-1] == 3"#, json!([2])),
+        (r#"@.v[-1] == 2"#, json!([0])),
         (r#"@.v[0,1]"#, json!([0, 2])),
         (r#"@..x"#, json!([0, 1])),
         (r#"@.f == 1.5"#, json!([0])),
@@ -627,6 +628,21 @@ fn singular_operand_filters_match_general_evaluation() {
         ] {
             select_and_then_compare(&path, doc.clone(), ids.clone());
         }
+    }
+}
+
+#[test]
+fn nested_filter_negations_over_three_candidates() {
+    setup();
+    let doc = json!({"rows": [{"k": 1}, {"k": 3}, {"k": 2}]});
+    for depth in [16, 17] {
+        let path = format!("$.rows[?{}(@.k > 1)].k", "!".repeat(depth));
+        let expected = if depth % 2 == 0 {
+            json!([3, 2])
+        } else {
+            json!([1])
+        };
+        select_and_then_compare(&path, doc.clone(), expected);
     }
 }
 
