@@ -21,6 +21,7 @@ use crate::select_value::{SelectValue, ValueRef};
 // `json_path` module so the standalone `jsonpath` binary (which includes that
 // module directly) shares the same gate, and re-exported here for the module.
 pub use crate::json_path::{hide_user_data_from_log, set_hide_user_data_from_log};
+pub use crate::json_path::{path_cache_stats, PathCacheStats};
 
 /// Create a `PathCalculator` object. The path calculator can be re-used
 /// to calculate json paths on different JSONs.
@@ -60,7 +61,7 @@ pub const fn create<'i>(query: &'i Query<'i>) -> PathCalculator<'i, DummyTracker
 /// Create a `PathCalculator` object. The path calculator can be re-used
 /// to calculate json paths on different JSONs.
 /// Unlike create(), this function will return results with full path as `PTracker` object.
-/// It is possible to create your own path tracker by implement the `PTrackerGenerator` trait.
+/// A custom path tracker implements the `UserPathTrackerGenerator` trait.
 #[must_use]
 pub const fn create_with_generator<'i>(
     query: &'i Query<'i>,
@@ -78,7 +79,8 @@ pub fn compile(s: &str) -> Result<Query<'_>, QueryCompilationError> {
 /// The query ownership is taken so it can not be used after. This allows
 /// the get a better performance if there is a need to calculate the query
 /// only once.
-pub fn calc_once<'j, 'p, S: SelectValue>(q: Query<'j>, json: &'p S) -> Vec<ValueRef<'p, S>> {
+pub fn calc_once<'j, 'p, S: SelectValue>(mut q: Query<'j>, json: &'p S) -> Vec<ValueRef<'p, S>> {
+    q.take_admission();
     let calculator = PathCalculator::<'p, DummyTrackerGenerator> {
         query: None,
         tracker_generator: None,
@@ -92,6 +94,13 @@ pub fn calc_once<'j, 'p, S: SelectValue>(q: Query<'j>, json: &'p S) -> Vec<Value
                 .into_iter()
                 .collect();
         }
+        QueryRoot::Ir(path) => {
+            return calculator
+                .calc_with_paths_on_ir(ValueRef::Borrowed(json), &path)
+                .into_iter()
+                .map(|e| e.res)
+                .collect();
+        }
     };
     calculator
         .calc_with_paths_on_root(ValueRef::Borrowed(json), root)
@@ -102,7 +111,8 @@ pub fn calc_once<'j, 'p, S: SelectValue>(q: Query<'j>, json: &'p S) -> Vec<Value
 
 /// Test for a stored match without collecting values or tracking paths.
 /// The caller must reject projection queries before calling this function.
-pub fn exists<S: SelectValue>(q: Query<'_>, json: &S) -> bool {
+pub fn exists<S: SelectValue>(mut q: Query<'_>, json: &S) -> bool {
+    q.take_admission();
     let calculator = PathCalculator::<DummyTrackerGenerator> {
         query: None,
         tracker_generator: None,
@@ -116,6 +126,11 @@ pub fn exists<S: SelectValue>(q: Query<'_>, json: &S) -> bool {
         QueryRoot::Static(steps) => calculator
             .calc_static(&steps, ValueRef::Borrowed(json))
             .is_some(),
+        QueryRoot::Ir(path) => calculator
+            .visit_with_paths_on_ir(ValueRef::Borrowed(json), &path, &mut |_| {
+                std::ops::ControlFlow::Break(())
+            })
+            .is_break(),
     }
 }
 
@@ -137,9 +152,10 @@ pub fn calc_once_projection<S: SelectValue>(q: Query, json: &S) -> Vec<serde_jso
 
 /// A version of `calc_once` that returns also paths.
 pub fn calc_once_with_paths<'p, S: SelectValue>(
-    q: Query<'_>,
+    mut q: Query<'_>,
     json: &'p S,
 ) -> Vec<CalculationResult<'p, S, PTracker>> {
+    q.take_admission();
     let calculator = PathCalculator {
         query: None,
         tracker_generator: Some(PTrackerGenerator),
@@ -150,6 +166,7 @@ pub fn calc_once_with_paths<'p, S: SelectValue>(
             .calc_static(&steps, ValueRef::Borrowed(json))
             .into_iter()
             .collect(),
+        QueryRoot::Ir(path) => calculator.calc_with_paths_on_ir(ValueRef::Borrowed(json), &path),
     }
 }
 
@@ -157,10 +174,11 @@ pub fn calc_once_with_paths<'p, S: SelectValue>(
 /// Unlike `calc_once_with_paths`, this does not collect the matches into a vector.
 /// Return `ControlFlow::Break(value)` to stop traversal immediately and return `value`.
 pub fn visit_once_with_paths<'p, S: SelectValue, B>(
-    q: Query<'_>,
+    mut q: Query<'_>,
     json: &'p S,
     mut visit: impl FnMut(CalculationResult<'p, S, PTracker>) -> std::ops::ControlFlow<B>,
 ) -> std::ops::ControlFlow<B> {
+    q.take_admission();
     let calculator = PathCalculator {
         query: None,
         tracker_generator: Some(PTrackerGenerator),
@@ -174,6 +192,9 @@ pub fn visit_once_with_paths<'p, S: SelectValue, B>(
                 Some(matched) => visit(matched),
                 None => std::ops::ControlFlow::Continue(()),
             }
+        }
+        QueryRoot::Ir(path) => {
+            calculator.visit_with_paths_on_ir(ValueRef::Borrowed(json), &path, &mut visit)
         }
     }
 }
@@ -209,7 +230,7 @@ mod json_path_tests {
         keys.insert("nested".into(), json!([{"x": true}]));
         let docs = [Value::Object(keys), json!([0, 1, 2, 3, 4, 5, 6, 7, 8, 9])];
         let compare = |path: &str| {
-            let (mut scan, mut pest) = match (compile(path), compile_with_pest(path)) {
+            let (mut scan, mut pest) = match (compile(path), compile_with_pest(path, false)) {
                 (Ok(scan), Ok(pest)) => (scan, pest),
                 (Err(scan), Err(pest)) => {
                     assert_eq!(scan.to_string(), pest.to_string(), "{path:?}");
@@ -298,6 +319,24 @@ mod json_path_tests {
                 !crate::exists(crate::compile(path).unwrap(), &doc),
                 "{path}"
             );
+        }
+    }
+
+    #[test]
+    fn exists_answers_from_the_cached_form() {
+        let doc = json!({"items": [{"qty": 1}, {"qty": 7}]});
+        for (path, expected) in [
+            ("$.items[?(@.qty>5)]", true),
+            ("$.items[?(@.qty>50)]", false),
+        ] {
+            // A non-static path is cached on its second by-value evaluation.
+            for _ in 0..3 {
+                assert_eq!(crate::exists(crate::compile(path).unwrap(), &doc), expected);
+            }
+            assert!(matches!(
+                crate::compile(path).unwrap().root,
+                json_path::QueryRoot::Ir(_)
+            ));
         }
     }
 
@@ -2225,5 +2264,184 @@ mod json_path_tests {
 
         assert_eq!(shown, hidden);
         assert_eq!(shown, vec![json!(3), json!(4)]);
+    }
+    /// The owned form the compiled-path cache holds must answer exactly as the pest tree
+    /// it was lowered from: matched values and typed path trackers, existence,
+    /// `is_static`, `size`, both pops, and the evaluation of what the pops leave.
+    #[test]
+    fn cached_form_matches_the_interpreter() {
+        use crate::json_path::QueryRoot;
+        use crate::{calc_once, calc_once_with_paths, compile, exists};
+
+        let docs = [
+            json!({
+                "items": [
+                    {"qty": 1, "name": "a", "extra": [1, "x", null], "n": null},
+                    {"qty": 7, "name": "b", "extra": [2, [3, 4]], "tag": true},
+                    {"qty": 9, "name": "c", "extra": [], "n": 0}
+                ],
+                "one": [{"n": null, "qty": 5}],
+                "other": [1, "two", null, [5, 6], {"qty": 8}],
+                "name": "root"
+            }),
+            json!([[1, 2, 3], {"items": [{"qty": 6, "name": "z"}]}, "scalar", null]),
+            json!("scalar"),
+        ];
+        let paths = [
+            "$[?(@)]",
+            "$[*][?(@)]",
+            "$.*",
+            "$..*",
+            "$..name",
+            "$..[*]",
+            "$..[0]",
+            "$..[-1]",
+            "$..[0,-1]",
+            "$.items[*].name",
+            "$.items[*]['name','qty']",
+            "$['items','other']",
+            "$['items','other'][*]",
+            "$.items[0,2,-1]",
+            "$.items[0,-1].extra[-1]",
+            "$.items[*].extra[-1]",
+            "$.items[*].extra[-2,0]",
+            "$.items[1:]",
+            "$.items[:-1].name",
+            "$.items[::2].qty",
+            "$.items[-2:].extra[0:1]",
+            "$.other[1:4:2]",
+            "$.items[?(@.qty>5)].name",
+            "$.items[?(@.qty>=7)]",
+            "$.items[?(@.qty<=7 && @.name!='a')].name",
+            "$.items[?(@.name=='b' || @.qty<2)].qty",
+            "$.items[?(!(@.tag))].name",
+            "$.items[?(@.n)].name",
+            "$.one[?(@.n)]",
+            "$.one[?(@.n==null)].qty",
+            "$.one[?(@.qty>=5)]",
+            "$.one[?(@.missing)]",
+            "$.items[?(@.extra[0]==1)].extra[1]",
+            "$..[?(@.qty<9)]",
+            "$..[?(@.name)].name",
+            "$.other[?(@.qty)]",
+            "$[*]",
+            "$[*][0]",
+            "$[1:3]",
+            "$[?(@.items)]",
+        ];
+        let by_ref = |q: &json_path::Query<'_>, doc: &Value| {
+            let values: Vec<Value> = create(q)
+                .calc(doc)
+                .into_iter()
+                .map(|v| v.inner_cloned())
+                .collect();
+            (values, create_with_generator(q).calc_paths(doc))
+        };
+        for path in paths {
+            // Keep the oracle on pest across cloned by-value calls. Two separate
+            // evaluations of the production compiler admit the path to the cache.
+            let pest = crate::json_path::compile_with_pest(path, false).unwrap();
+            assert!(matches!(pest.root, QueryRoot::Pest(_)), "{path}");
+            for _ in 0..2 {
+                let _ = calc_once(compile(path).unwrap(), &docs[0]);
+            }
+            let cached = compile(path).unwrap();
+            assert!(
+                matches!(cached.root, QueryRoot::Ir(_)),
+                "{path} has no owned form"
+            );
+
+            for doc in &docs {
+                // CalculationResult equality covers the value and its typed path tracker.
+                assert_eq!(
+                    calc_once_with_paths(cached.clone(), doc),
+                    calc_once_with_paths(pest.clone(), doc),
+                    "{path}"
+                );
+                assert_eq!(
+                    exists(cached.clone(), doc),
+                    exists(pest.clone(), doc),
+                    "{path}"
+                );
+                assert_eq!(by_ref(&cached, doc), by_ref(&pest, doc), "{path}");
+            }
+            let (mut a, mut b) = (cached.clone(), pest.clone());
+            assert_eq!(a.is_static(), b.is_static(), "{path}");
+            assert_eq!(a.size(), b.size(), "{path}");
+
+            // Peel object keys, as the write path does, and evaluate each remainder.
+            let (mut a, mut b) = (cached.clone(), pest.clone());
+            loop {
+                let key = a.pop_last_object_key();
+                assert_eq!(key, b.pop_last_object_key(), "{path}");
+                assert_eq!(a.is_static(), b.is_static(), "{path}");
+                assert_eq!(a.size(), b.size(), "{path}");
+                for doc in &docs {
+                    assert_eq!(by_ref(&a, doc), by_ref(&b, doc), "{path}");
+                }
+                if key.is_none() {
+                    break;
+                }
+            }
+            // `pop_last` consumes a segment even when it returns `None`: pop them all.
+            let (mut a, mut b) = (cached.clone(), pest.clone());
+            for _ in 0..=cached.clone().size() {
+                assert_eq!(a.pop_last(), b.pop_last(), "{path}");
+                for doc in &docs {
+                    assert_eq!(by_ref(&a, doc), by_ref(&b, doc), "{path}");
+                }
+            }
+        }
+        // Absolute anchors, so that a fault shared by both routes does not pass unseen.
+        let get = |path: &str| -> Vec<Value> {
+            calc_once(compile(path).unwrap(), &docs[0])
+                .into_iter()
+                .map(|v| v.inner_cloned())
+                .collect()
+        };
+        assert_eq!(get("$.one[?(@.n)]"), vec![json!({"n": null, "qty": 5})]);
+        assert_eq!(
+            get("$.items[*].extra[-1]"),
+            vec![json!(null), json!([3, 4])]
+        );
+        assert_eq!(get("$.items[?(@.qty>=7)]").len(), 2);
+        assert_eq!(get("$.other[1:4:2]"), vec![json!("two"), json!([5, 6])]);
+    }
+
+    /// Shortening a compiled query must prevent its prefix from being cached as the full path.
+    #[test]
+    fn a_shortened_admitted_query_is_not_cached_as_the_full_path() {
+        use crate::{calc_once, compile};
+
+        let doc = json!({"items": [{"name": "a"}, {"name": "b"}]});
+        let values = |q: json_path::Query<'_>| -> Vec<Value> {
+            calc_once(q, &doc)
+                .into_iter()
+                .map(|v| v.inner_cloned())
+                .collect()
+        };
+        for (path, by_key) in [("$.items[*].name", true), ("$.items[*]['name']", false)] {
+            let inserts = crate::path_cache_stats().inserts;
+            for _ in 0..2 {
+                let mut q = compile(path).unwrap();
+                if by_key {
+                    assert_eq!(q.pop_last_object_key(), Some("name".to_string()));
+                } else {
+                    assert_eq!(
+                        q.pop_last(),
+                        Some(("name".to_string(), json_path::JsonPathToken::String))
+                    );
+                }
+                assert_eq!(values(q), vec![json!({"name": "a"}), json!({"name": "b"})]);
+            }
+            assert_eq!(crate::path_cache_stats().inserts, inserts, "{path}");
+            for _ in 0..3 {
+                assert_eq!(
+                    values(compile(path).unwrap()),
+                    vec![json!("a"), json!("b")],
+                    "{path}"
+                );
+            }
+        }
     }
 }
