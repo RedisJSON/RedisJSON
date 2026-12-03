@@ -1127,6 +1127,19 @@ def testArrPopErrors(env):
     r.assertOk(r.execute_command('JSON.SET', 'test','.', '1'))
     r.expect('JSON.ARRPOP', 'test').error().contains("not an array")
 
+def testArrPopNonIntegerIndex(env):
+    # A supplied non-integer index must be rejected, leaving the document unchanged
+    env.expect('JSON.SET', 'test', '$', '[10,20,30]').ok()
+    for path in ['$', '.']:
+        for index in ['not-an-integer', '1.5', '']:
+            env.expect('JSON.ARRPOP', 'test', path, index).raiseError()
+            env.expect('JSON.GET', 'test', '$').equal('[[10,20,30]]')
+
+    # Omitting the index still defaults to the last element
+    env.expect('JSON.ARRPOP', 'test', '$').equal(['30'])
+    env.expect('JSON.ARRPOP', 'test', '.').equal('20')
+    env.expect('JSON.GET', 'test', '$').equal('[[10]]')
+
 def testArrWrongChars(env):
     r = env
 
