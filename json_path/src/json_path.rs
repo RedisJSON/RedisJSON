@@ -926,27 +926,15 @@ fn function_keys<'i, 'j, S: SelectValue>(
 /// non-array node is appended alongside (`[node, x]`); an absent/Nothing receiver yields just
 /// `[x]`. `x` itself is appended as ONE element: a multi-value `x` (a multi-node path or a
 /// synthesized list) is wrapped in an array, and a Nothing `x` makes the whole result Nothing.
+/// `append(x1, x2, ...)` appends each argument in order, each as one element.
 fn function_append<'i, 'j, S: SelectValue>(
     receiver: Option<TermEvaluationResult<'i, 'j, S>>,
-    x: Option<TermEvaluationResult<'i, 'j, S>>,
+    xs: impl Iterator<Item = TermEvaluationResult<'i, 'j, S>>,
 ) -> TermEvaluationResult<'i, 'j, S> {
-    // The value to append, as one `serde_json::Value`. A Nothing argument (e.g. a
+    // The values to append, each as one `serde_json::Value`. A Nothing argument (e.g. a
     // non-matching `append($.missing)`) propagates -> the whole append is Nothing.
-    let to_append = match x {
-        None | Some(TermEvaluationResult::Invalid) => return TermEvaluationResult::Invalid,
-        // Wrap a multi-value argument so it is appended as a single collection (consistent
-        // for both a multi-node path and a synthesized `keys()`/`append()` list).
-        Some(TermEvaluationResult::NodeList(list)) => Value::Array(
-            list.iter()
-                .map(|v| serde_json::to_value(v).unwrap_or(Value::Null))
-                .collect(),
-        ),
-        Some(TermEvaluationResult::Results(vs)) => Value::Array(vs),
-        Some(other) => match term_to_outputs(other).into_iter().next() {
-            Some(v) => v,
-            // e.g. a non-finite float argument -> Nothing.
-            None => return TermEvaluationResult::Invalid,
-        },
+    let Some(to_append) = xs.map(append_operand).collect::<Option<Vec<Value>>>() else {
+        return TermEvaluationResult::Invalid;
     };
     let mut out = match receiver {
         // Multiple matched nodes (e.g. a filter result): each node is one element.
@@ -970,8 +958,25 @@ fn function_append<'i, 'j, S: SelectValue>(
         // A single non-array node / scalar: appended alongside as one element.
         Some(other) => term_to_outputs(other),
     };
-    out.push(to_append);
+    out.extend(to_append);
     TermEvaluationResult::Results(out)
+}
+
+/// One `append()` argument as the single element to append, or `None` (Nothing).
+fn append_operand<S: SelectValue>(x: TermEvaluationResult<'_, '_, S>) -> Option<Value> {
+    match x {
+        TermEvaluationResult::Invalid => None,
+        // Wrap a multi-value argument so it is appended as a single collection (consistent
+        // for both a multi-node path and a synthesized `keys()`/`append()` list).
+        TermEvaluationResult::NodeList(list) => Some(Value::Array(
+            list.iter()
+                .map(|v| serde_json::to_value(v).unwrap_or(Value::Null))
+                .collect(),
+        )),
+        TermEvaluationResult::Results(vs) => Some(Value::Array(vs)),
+        // e.g. a non-finite float argument -> Nothing.
+        other => term_to_outputs(other).into_iter().next(),
+    }
 }
 const FN_LENGTH: &str = "length";
 const FN_COUNT: &str = "count";
@@ -1006,8 +1011,10 @@ fn eval_function<'i, 'j, S: SelectValue>(
     // subset of its arguments instead of failing.
     let arity_ok = match name {
         FN_CONCAT => !args.is_empty(),
-        // `index`/`append` take the receiver plus one explicit argument.
-        FN_INDEX | FN_APPEND | FN_SUBSETOF | FN_ANYOF | FN_NONEOF => args.len() == 2,
+        // `index` takes the receiver plus one explicit argument.
+        FN_INDEX | FN_SUBSETOF | FN_ANYOF | FN_NONEOF => args.len() == 2,
+        // `append` takes the receiver plus one or more values.
+        FN_APPEND => args.len() >= 2,
         FN_LENGTH | FN_COUNT | FN_CEILING | FN_FLOOR | FN_ABS | FN_SUM | FN_MIN | FN_MAX
         | FN_AVG | FN_STDDEV | FN_FIRST | FN_LAST | FN_KEYS => args.len() == 1,
         _ => true,
@@ -1038,7 +1045,7 @@ fn eval_function<'i, 'j, S: SelectValue>(
         FN_KEYS => function_keys(args.first()),
         FN_APPEND => {
             let mut it = args.into_iter();
-            function_append(it.next(), it.next())
+            function_append(it.next(), it)
         }
         FN_FIRST => function_index(args.into_iter().next(), 0),
         FN_LAST => function_index(args.into_iter().next(), -1),
