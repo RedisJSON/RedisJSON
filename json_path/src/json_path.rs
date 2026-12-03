@@ -19,7 +19,7 @@ use serde_json::Value;
 use std::borrow::Cow;
 use std::cell::RefCell;
 use std::cmp::Ordering;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Debug;
 use std::ops::ControlFlow;
 use std::rc::Rc;
@@ -400,14 +400,13 @@ thread_local! {
 #[cfg(test)]
 thread_local! {
     pub(crate) static REGEX_COMPILE_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static FILTER_LOWERING_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// A cheap scan of a filter's text that finds the most common filters the lowering
-/// rejects, so they skip the attempt and its allocations: a `$` operand, a `~` (regex `=~`
-/// or the get-keys operator) and a function or method call (a name followed by `(`).
-/// Quoted strings are skipped. It only ever rejects: `true` sends the filter to the
-/// interpreter, which evaluates every filter, so a false `true` (an unquoted `$` inside a
-/// field name, say) costs speed, never correctness. `false` still tries the lowering.
+/// Recognize common interpreter-only syntax before constructing any operands: root
+/// references, function calls, word operators, wildcards, lists and recursive descent.
+/// Skip quoted strings. A conservative match in an unquoted field name also uses
+/// the interpreter; unrecognized syntax is still checked by the structural lowering.
 fn filter_needs_interpreter(text: &str) -> bool {
     let bytes = text.as_bytes();
     // The last byte before `i` outside quotes and spaces.
@@ -416,7 +415,18 @@ fn filter_needs_interpreter(text: &str) -> bool {
     while i < bytes.len() {
         let b = bytes[i];
         match b {
-            b'$' | b'~' => return true,
+            b'$' | b'~' | b',' | b'*' | b'{' => return true,
+            b'.' if prev == b'.' => return true,
+            // A word between two operands (in, anyof, sizeof, etc.). A number,
+            // quoted member or scalar on either side keeps its normal handling.
+            b'a'..=b'z'
+                if i > 0
+                    && bytes[i - 1].is_ascii_whitespace()
+                    && (prev.is_ascii_alphanumeric()
+                        || matches!(prev, b']' | b')' | b'"' | b'\'')) =>
+            {
+                return true;
+            }
             b'(' if prev.is_ascii_alphanumeric() || prev == b'_' => return true,
             b'"' | b'\'' => {
                 // Jump to the closing quote: the next one not escaped by an odd run of
@@ -2153,21 +2163,55 @@ pub struct CalculationResult<'i, S: SelectValue, UPT: UserPathTracker> {
     pub path_tracker: Option<UPT>,
 }
 
+/// A rejected filter depends only on the parse tree, even when a nested subquery
+/// changes the document root. Most queries reject at most one filter.
+#[derive(Default)]
+enum RejectedFilters {
+    #[default]
+    None,
+    One(usize),
+    #[allow(
+        clippy::box_collection,
+        reason = "Keep the first rejected span inline and the usual query cache small"
+    )]
+    Multiple(Box<HashSet<usize>>),
+}
+
+impl RejectedFilters {
+    fn contains(&self, span: usize) -> bool {
+        match self {
+            Self::None => false,
+            Self::One(first) => *first == span,
+            Self::Multiple(spans) => spans.contains(&span),
+        }
+    }
+
+    fn insert(&mut self, span: usize) {
+        match self {
+            Self::None => *self = Self::One(span),
+            Self::One(first) => *self = Self::Multiple(Box::new(HashSet::from([*first, span]))),
+            Self::Multiple(spans) => {
+                spans.insert(span);
+            }
+        }
+    }
+}
+
+/// One allocation shared by every evaluation context of the same compiled query.
+#[derive(Default)]
+struct QueryCaches {
+    regex: RegexCache,
+    literals: HashMap<usize, Rc<Value>>,
+    rejected_filters: RejectedFilters,
+}
+
 struct PathCalculatorData<'v, 'i, S: SelectValue, UPT: UserPathTracker> {
     results: Vec<CalculationResult<'i, S, UPT>>,
     visitor: Option<&'v mut dyn FnMut(CalculationResult<'i, S, UPT>) -> ControlFlow<()>>,
     root: ValueRef<'i, S>,
-    /// Per-query compiled-regex cache (see `RegexCache`). Shared (via `Rc<RefCell<_>>`)
-    /// with the data of every `@`/`$` subquery so a constant pattern inside a nested
-    /// filter is compiled once per query, not once per outer element. Dropped when the
-    /// last reference — the top-level query data — ends.
-    regex_cache: Rc<RefCell<RegexCache>>,
-    /// Per-query materialized literal cache, keyed by the literal's parse span start.
-    /// Shared with subquery data like `regex_cache`, so a constant literal (e.g. the array
-    /// in `$.a[?@.b[?@ in [1,2,3]]]`) is built once per query rather than once per outer
-    /// element. The parse span is stable across the whole query, so the key is unique
-    /// query-wide even when the same cache is reused across subqueries.
-    literal_cache: Rc<RefCell<HashMap<usize, Rc<Value>>>>,
+    /// Constant regexes, materialized literals and filter eligibility are invariant
+    /// across all `@` and `$` subqueries. Literal and filter spans are query-global.
+    caches: Rc<RefCell<QueryCaches>>,
     /// Root operands are invariant only within this context; `@` subqueries change the root.
     /// multi-match cache hits clone the vector; share it if copying becomes a bottleneck.
     /// Once this context visits a multi-candidate filter, later uses of the same
@@ -2209,8 +2253,7 @@ impl<'v, 'i, S: SelectValue, UPT: UserPathTracker> PathCalculatorData<'v, 'i, S,
             results: Vec::new(),
             visitor: None,
             root,
-            regex_cache: Rc::new(RefCell::new(RegexCache::default())),
-            literal_cache: Rc::new(RefCell::new(HashMap::new())),
+            caches: Rc::default(),
             root_cache: None,
             cache_root_operands: false,
         }
@@ -2218,17 +2261,12 @@ impl<'v, 'i, S: SelectValue, UPT: UserPathTracker> PathCalculatorData<'v, 'i, S,
 
     /// A subquery context rooted at `root` that reuses the parent query's constant caches
     /// (literals + regexes). Results start empty; only the caches are shared.
-    fn new_sharing(
-        root: ValueRef<'i, S>,
-        regex_cache: Rc<RefCell<RegexCache>>,
-        literal_cache: Rc<RefCell<HashMap<usize, Rc<Value>>>>,
-    ) -> Self {
+    fn new_sharing(root: ValueRef<'i, S>, caches: Rc<RefCell<QueryCaches>>) -> Self {
         PathCalculatorData {
             results: Vec::new(),
             visitor: None,
             root,
-            regex_cache,
-            literal_cache,
+            caches,
             root_cache: None,
             cache_root_operands: false,
         }
@@ -2554,8 +2592,9 @@ impl<'i, UPTG: UserPathTrackerGenerator> PathCalculator<'i, UPTG> {
             Rule::array_literal | Rule::object_literal => {
                 let key = term.as_span().start();
                 let literal = calc_data
-                    .literal_cache
+                    .caches
                     .borrow_mut()
+                    .literals
                     .entry(key)
                     .or_insert_with(|| Rc::new(build_literal(term)))
                     .clone();
@@ -2568,7 +2607,7 @@ impl<'i, UPTG: UserPathTrackerGenerator> PathCalculator<'i, UPTG> {
                 for arg in inner {
                     args.push(self.evaluate_single_term(arg, json.clone(), calc_data));
                 }
-                eval_function(name, args, &mut calc_data.regex_cache.borrow_mut())
+                eval_function(name, args, &mut calc_data.caches.borrow_mut().regex)
             }
             Rule::string_value | Rule::string_value_escape_1 | Rule::string_value_escape_2 => {
                 match unescape_string_value(term) {
@@ -2578,11 +2617,8 @@ impl<'i, UPTG: UserPathTrackerGenerator> PathCalculator<'i, UPTG> {
             }
             Rule::from_current => match term.into_inner().next() {
                 Some(term) => {
-                    let mut calc_data = PathCalculatorData::new_sharing(
-                        json.clone(),
-                        calc_data.regex_cache.clone(),
-                        calc_data.literal_cache.clone(),
-                    );
+                    let mut calc_data =
+                        PathCalculatorData::new_sharing(json.clone(), calc_data.caches.clone());
                     let _ = self.calc_internal(term.into_inner(), json, None, &mut calc_data);
                     Self::results_to_term(calc_data.results)
                 }
@@ -2602,8 +2638,7 @@ impl<'i, UPTG: UserPathTrackerGenerator> PathCalculator<'i, UPTG> {
                 }
                 let mut new_calc_data = PathCalculatorData::new_sharing(
                     calc_data.root.clone(),
-                    calc_data.regex_cache.clone(),
-                    calc_data.literal_cache.clone(),
+                    calc_data.caches.clone(),
                 );
                 let _ = self.calc_internal(
                     term.into_inner(),
@@ -2730,7 +2765,7 @@ impl<'i, UPTG: UserPathTrackerGenerator> PathCalculator<'i, UPTG> {
         for method in methods {
             // The terminal `~` operator is the alias for `keys()`.
             if method.as_rule() == Rule::get_keys_op {
-                acc = eval_function(FN_KEYS, vec![acc], &mut calc_data.regex_cache.borrow_mut());
+                acc = eval_function(FN_KEYS, vec![acc], &mut calc_data.caches.borrow_mut().regex);
                 continue;
             }
             let mut mi = method.into_inner();
@@ -2740,7 +2775,7 @@ impl<'i, UPTG: UserPathTrackerGenerator> PathCalculator<'i, UPTG> {
             for arg in mi {
                 args.push(self.evaluate_arith_operand(arg, json.clone(), calc_data));
             }
-            acc = eval_function(name, args, &mut calc_data.regex_cache.borrow_mut());
+            acc = eval_function(name, args, &mut calc_data.caches.borrow_mut().regex);
         }
         acc
     }
@@ -2788,11 +2823,7 @@ impl<'i, UPTG: UserPathTrackerGenerator> PathCalculator<'i, UPTG> {
             ControlFlow::Break(())
         };
         {
-            let mut data = PathCalculatorData::new_sharing(
-                root.clone(),
-                calc_data.regex_cache.clone(),
-                calc_data.literal_cache.clone(),
-            );
+            let mut data = PathCalculatorData::new_sharing(root.clone(), calc_data.caches.clone());
             data.visitor = Some(&mut visit);
             let _ = self.calc_internal(path.into_inner(), root, None, &mut data);
         }
@@ -2841,7 +2872,7 @@ impl<'i, UPTG: UserPathTrackerGenerator> PathCalculator<'i, UPTG> {
                 Rule::le => term1_val.le(&term2_val),
                 Rule::eq => term1_val.eq(&term2_val),
                 Rule::ne => term1_val.ne(&term2_val),
-                Rule::re => term1_val.re(&term2_val, &mut calc_data.regex_cache.borrow_mut()),
+                Rule::re => term1_val.re(&term2_val, &mut calc_data.caches.borrow_mut().regex),
                 Rule::in_op => term1_val.member_of(&term2_val),
                 // `nin` is the strict negation of `in`: a non-array / absent RHS makes
                 // `in` false, so `nin` is true.
@@ -3041,10 +3072,10 @@ impl<'i, UPTG: UserPathTrackerGenerator> PathCalculator<'i, UPTG> {
         single: Pair<'i, Rule>,
     ) -> Option<FastTest<'i, 'j, S>> {
         let mut inner = single.into_inner();
-        let lhs = Self::lower_filter_operand(inner.next()?)?;
+        let left = inner.next()?;
         let Some(op) = inner.next() else {
             // A bare literal used as a test keeps the interpreter's truthiness rules.
-            return match lhs {
+            return match Self::lower_filter_operand::<S>(left)? {
                 FastOperand::Current(steps) => Some(FastTest::Exists(steps)),
                 FastOperand::Const(_) => None,
             };
@@ -3058,6 +3089,7 @@ impl<'i, UPTG: UserPathTrackerGenerator> PathCalculator<'i, UPTG> {
             Rule::ne => FastCmp::Ne,
             _ => return None,
         };
+        let lhs = Self::lower_filter_operand(left)?;
         let rhs = Self::lower_filter_operand(inner.next()?)?;
         Some(FastTest::Compare(lhs, cmp, rhs))
     }
@@ -3085,6 +3117,8 @@ impl<'i, UPTG: UserPathTrackerGenerator> PathCalculator<'i, UPTG> {
     /// Lower a whole `filter`, once per filtered container. `None` if any part needs the
     /// interpreter.
     fn lower_filter<'j, S: SelectValue>(filter: &Pair<'i, Rule>) -> Option<FastFilter<'i, 'j, S>> {
+        #[cfg(test)]
+        FILTER_LOWERING_CALLS.with(|calls| calls.set(calls.get() + 1));
         if filter_needs_interpreter(filter.as_str()) {
             return None;
         }
@@ -3250,19 +3284,26 @@ impl<'i, UPTG: UserPathTrackerGenerator> PathCalculator<'i, UPTG> {
                         if json_type == SelectValueType::Array
                             || json_type == SelectValueType::Object
                         {
-                            // Classify the filter once for this container; candidates of a
-                            // lowered filter never touch the parse tree again. Lowering walks
-                            // the filter's parse tree about as far as one interpreted candidate
-                            // does, so skip that setup for zero or one candidate.
-                            let many = json.len().is_some_and(|len| len > 1);
-                            let fast = if many {
-                                Self::lower_filter(&curr)
+                            let len = json.len().unwrap_or(0);
+                            if len > 1 {
+                                calc_data.cache_root_operands = true;
+                            }
+                            // The setup can cost as much as interpreting two candidates.
+                            // Cache a failed attempt by parse span across all containers.
+                            let fast = if len > 2 {
+                                let key = curr.as_span().start();
+                                if calc_data.caches.borrow().rejected_filters.contains(key) {
+                                    None
+                                } else {
+                                    let plan = Self::lower_filter(&curr);
+                                    if plan.is_none() {
+                                        calc_data.caches.borrow_mut().rejected_filters.insert(key);
+                                    }
+                                    plan
+                                }
                             } else {
                                 None
                             };
-                            if many {
-                                calc_data.cache_root_operands = true;
-                            }
                             /* lets expend the array, this is how most json path engines work.
                              * Personally, I think this if should not exists. */
                             let unified_iter = if json_type == SelectValueType::Object {
@@ -3512,6 +3553,45 @@ mod json_path_compiler_tests {
     }
 
     #[test]
+    fn unsupported_filters_are_classified_once_across_subqueries() {
+        use super::{DummyTrackerGenerator, PathCalculator, FILTER_LOWERING_CALLS};
+        let row = serde_json::json!({"qty": 7, "children": [{"v": 1}, {"v": 2}, {"v": 3}]});
+        let group = serde_json::json!([row, row, row]);
+        let doc = serde_json::json!({"groups": vec![group; 64]});
+        for (path, expected, attempts) in [
+            ("$.groups[*][?@.qty in [6,7,8]]", 192, 1),
+            ("$.groups[*][?@.qty > 5 && @.qty in [6,7,8]]", 192, 1),
+            ("$.groups[*][?@.children[?@.v in [1,2]]]", 192, 2),
+        ] {
+            let query = compile(path).unwrap();
+            FILTER_LOWERING_CALLS.with(|count| count.set(0));
+            let out = PathCalculator::<DummyTrackerGenerator>::create(&query).calc(&doc);
+            assert_eq!(out.len(), expected, "{path}");
+            assert_eq!(
+                FILTER_LOWERING_CALLS.with(std::cell::Cell::get),
+                attempts,
+                "{path}"
+            );
+        }
+    }
+
+    #[test]
+    fn tiny_containers_use_the_interpreter_without_lowering() {
+        use super::{DummyTrackerGenerator, PathCalculator, FILTER_LOWERING_CALLS};
+        let row = serde_json::json!([{"qty": 7}, {"qty": 3}]);
+        let doc = serde_json::Value::Array(vec![row; 64]);
+        let query = compile("$[*][?@.qty > 5 && @.qty in [6,7,8]]").unwrap();
+        FILTER_LOWERING_CALLS.with(|count| count.set(0));
+        assert_eq!(
+            PathCalculator::<DummyTrackerGenerator>::create(&query)
+                .calc(&doc)
+                .len(),
+            64
+        );
+        assert_eq!(FILTER_LOWERING_CALLS.with(std::cell::Cell::get), 0);
+    }
+
+    #[test]
     fn root_operand_cache_survives_a_lowered_filter() {
         use super::{PTrackerGenerator, PathCalculator, PathCalculatorData, ValueRef};
 
@@ -3695,8 +3775,8 @@ mod json_path_compiler_tests {
         assert!(calculator
             .calc_internal(query.pest_root(), ValueRef::Borrowed(&doc), None, &mut data)
             .is_break());
-        let cache = data.regex_cache.borrow();
-        let regex_cache = cache.as_ref().unwrap();
+        let caches = data.caches.borrow();
+        let regex_cache = caches.regex.as_ref().unwrap();
         assert_eq!(
             regex_cache.search.len() + regex_cache.full.len(),
             1,
@@ -3881,6 +3961,10 @@ mod json_path_compiler_tests {
     fn filter_pre_scan_rejects_only_interpreter_filters() {
         use super::filter_needs_interpreter;
         for text in [
+            "@.qty in [6,7,8]",
+            "@.x > 1 && @.tags anyof [\"x\"]",
+            "@..x",
+            "@.tags[*]",
             "@.score > $.threshold",
             "length(@.name) == 2",
             "count (@.a) > 1",
@@ -3899,6 +3983,9 @@ mod json_path_compiler_tests {
             "@.a == 'it\\'s $'",
             "@.a == \"q\\\"$\"",
             "@[0] != null",
+            "@.qty > -1",
+            "@.qty == true",
+            "@['a,b'] != 'a*b'",
         ] {
             assert!(!filter_needs_interpreter(text), "{text}");
         }

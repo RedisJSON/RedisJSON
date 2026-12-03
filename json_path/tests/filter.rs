@@ -591,12 +591,13 @@ fn singular_operand_filters_match_general_evaluation() {
     let doc = json!({
         "t": 2, "on": true,
         "rows": [
-            {"id": 0, "k": 1, "name": "ab", "f": 1.5, "n": null, "s": "a\"b", "v": [1, 2], "x": 1},
+            {"id": 0, "a\"b": 7, "k": 1, "name": "ab", "f": 1.5, "n": null, "s": "a\"b", "v": [1, 2], "x": 1},
             {"id": 1, "k": 2, "name": "cd", "f": 2.5, "v": {"0": 1}, "y": 1, "d": {"x": 2}},
             {"id": 2, "k": 3, "name": "ab", "n": 0, "s": "ab", "v": [3]}
         ]
     });
     let cases = [
+        (r#"@["a\"b"] == 7"#, json!([0])),
         (r#"@["name"] == "ab""#, json!([0, 2])),
         (r#"@['x','y']"#, json!([0, 1])),
         (r#"@.v[0] == 1"#, json!([0])),
