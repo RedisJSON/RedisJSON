@@ -8,6 +8,7 @@
  */
 
 pub use ijson::FloatType;
+use json_path::json_path::WriteStep;
 use json_path::select_value::SelectValue;
 use redis_module::key::KeyFlags;
 use serde_json::Number;
@@ -31,6 +32,14 @@ pub struct AddUpdateInfo {
 pub enum UpdateInfo {
     SUI(SetUpdateInfo),
     AUI(AddUpdateInfo),
+}
+
+/// The arithmetic of JSON.NUMINCRBY, JSON.NUMMULTBY and JSON.NUMPOWBY.
+#[derive(Debug, Clone, Copy)]
+pub enum NumOp {
+    Incr,
+    Mult,
+    Pow,
 }
 
 pub trait ReadHolder<V: SelectValue> {
@@ -75,6 +84,68 @@ pub trait WriteHolder<O: Clone, V: SelectValue> {
     ) -> RedisResult;
     fn arr_trim(&mut self, path: Vec<String>, start: i64, stop: i64) -> RedisResult<usize>;
     fn clear(&mut self, path: Vec<String>) -> RedisResult<usize>;
+
+    // Multi-target forms. Each applies its operation to every node `steps` selects, in
+    // match order, during one walk of the document, and replies per match: `None` for a
+    // match of a type the operation does not take. The operand is decoded at the first
+    // match that takes it. The first error stops the walk and is returned; earlier
+    // matches keep their change, as with the per-path methods called in a loop.
+
+    /// [`WriteHolder::str_append`] on every match.
+    fn str_append_steps(
+        &mut self,
+        steps: &[WriteStep<'_>],
+        val: &str,
+    ) -> RedisResult<Vec<Option<usize>>>;
+    /// [`WriteHolder::arr_append`] on every match; `operand_depth` is checked once, at the
+    /// first array matched, since every match of `steps` has the same depth.
+    fn arr_append_steps(
+        &mut self,
+        steps: &[WriteStep<'_>],
+        args: &[O],
+        operand_depth: usize,
+    ) -> RedisResult<Vec<Option<usize>>>;
+    /// [`WriteHolder::incr_by`] (or `mult_by`, `pow_by`) on every number matched.
+    fn num_op_steps(
+        &mut self,
+        steps: &[WriteStep<'_>],
+        num: &str,
+        op: NumOp,
+    ) -> RedisResult<Vec<Option<Number>>>;
+
+    /// [`WriteHolder::bool_toggle`] on every boolean matched: the new value.
+    fn bool_toggle_steps(&mut self, steps: &[WriteStep<'_>]) -> RedisResult<Vec<Option<bool>>>;
+    /// [`WriteHolder::clear`] on every match that [`crate::commands::clear_takes`] (as
+    /// the match is when the walk reaches it): the number of matches cleared. A
+    /// typed-array element it takes is an error that stops the walk, as `clear` is. The
+    /// caller must not pass steps that can select one position twice (a union): the
+    /// two-phase command filters every match before it clears any.
+    fn clear_steps(&mut self, steps: &[WriteStep<'_>]) -> RedisResult<usize>;
+    /// [`WriteHolder::arr_insert_with_depth`] on every array matched. Every array is
+    /// checked (index, then depth, in match order) before any is changed, as the
+    /// two-phase command validates all its paths first.
+    fn arr_insert_steps(
+        &mut self,
+        steps: &[WriteStep<'_>],
+        args: &[O],
+        index: i64,
+        operand_depth: usize,
+    ) -> RedisResult<Vec<Option<usize>>>;
+    /// [`WriteHolder::arr_pop`] on every array matched: `Some(popped)` per array
+    /// (`Some(None)` for an empty one), `None` for a match that is not an array.
+    fn arr_pop_steps(
+        &mut self,
+        steps: &[WriteStep<'_>],
+        index: i64,
+    ) -> RedisResult<Vec<Option<Option<O>>>>;
+    /// [`WriteHolder::arr_trim`] on every array matched: the new length.
+    fn arr_trim_steps(
+        &mut self,
+        steps: &[WriteStep<'_>],
+        start: i64,
+        stop: i64,
+    ) -> RedisResult<Vec<Option<usize>>>;
+
     fn notify_keyspace_event(&mut self, ctx: &Context, command: &str) -> RedisResult<()>;
 }
 

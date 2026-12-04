@@ -9,7 +9,7 @@
 
 use crate::manager::{
     err_bson_trailing_bytes, err_invalid_path, err_json, err_recursion_limit_exceeded, Manager,
-    ReadHolder, WriteHolder,
+    NumOp, ReadHolder, WriteHolder,
 };
 use crate::number::number_op_result;
 use crate::redisjson::normalize_arr_start_index;
@@ -20,6 +20,7 @@ use ijson::array::{ArrayTag, IArray, TryExtend};
 use ijson::{
     DestructuredMut, FPHAConfig, FloatType, INumber, IObject, IString, IValue, IValueDeserSeed,
 };
+use json_path::json_path::WriteStep;
 use json_path::select_value::{SelectValue, MAX_DEPTH};
 use redis_module::key::{verify_type, KeyFlags, RedisKey, RedisKeyWritable};
 use redis_module::raw::{self as rawmod, RedisModuleKey, Status};
@@ -30,6 +31,7 @@ use serde_json::Number;
 use std::io::Cursor;
 use std::marker::PhantomData;
 use std::mem::size_of;
+use std::ops::ControlFlow;
 use std::ptr::null;
 
 use crate::redisjson::RedisJSON;
@@ -155,11 +157,657 @@ fn remove(mut path: Vec<String>, root: &mut IValue) -> bool {
         .is_some()
 }
 
+/// Visit every node `steps` selects below `node`, in match order, with mutable access.
+/// `depth` is the depth of `node`. Mirrors `calc_ir` / `calc_static` for the segments a
+/// [`WriteStep`] can hold; a typed-array element is visited as its `PathValue` variant,
+/// as [`follow_path`] would resolve it.
+///
+/// Steps that select at most one node (a key, a single index) are followed in a loop, so
+/// a static path costs no call per segment; the walk fans out only at a step that can
+/// select several nodes.
+#[inline]
+fn visit_steps_mut<F>(
+    mut node: &mut IValue,
+    mut steps: &[WriteStep<'_>],
+    mut depth: usize,
+    visit: &mut F,
+) -> ControlFlow<RedisError>
+where
+    F: FnMut(PathValue<'_, '_>, usize) -> ControlFlow<RedisError>,
+{
+    loop {
+        match steps {
+            [] => return visit(PathValue::IValue(node), depth),
+            [WriteStep::Key(key), rest @ ..] => {
+                match node.as_object_mut().and_then(|obj| obj.get_mut(*key)) {
+                    Some(child) => node = child,
+                    None => return ControlFlow::Continue(()),
+                }
+                steps = rest;
+                depth += 1;
+            }
+            [WriteStep::Indexes([index]), rest @ ..] => {
+                let Some(arr) = node.as_array_mut() else {
+                    return ControlFlow::Continue(());
+                };
+                let i = WriteStep::abs_index(*index, arr.len() as usize);
+                if rest.is_empty() {
+                    return PathValue::get_from_array(arr, i)
+                        .map_or(ControlFlow::Continue(()), |target| visit(target, depth + 1));
+                }
+                // A typed-array element is a number: no further segment selects anything below it.
+                match arr.get_mut(i) {
+                    Some(child) => node = child,
+                    None => return ControlFlow::Continue(()),
+                }
+                steps = rest;
+                depth += 1;
+            }
+            _ => return visit_fan_out_mut(node, steps, depth, visit),
+        }
+    }
+}
+
+/// [`visit_steps_mut`] at a step that can select several nodes.
+fn visit_fan_out_mut<F>(
+    node: &mut IValue,
+    steps: &[WriteStep<'_>],
+    depth: usize,
+    visit: &mut F,
+) -> ControlFlow<RedisError>
+where
+    F: FnMut(PathValue<'_, '_>, usize) -> ControlFlow<RedisError>,
+{
+    let Some((step, rest)) = steps.split_first() else {
+        return visit(PathValue::IValue(node), depth);
+    };
+    match *step {
+        WriteStep::Key(key) => {
+            if let Some(child) = node.as_object_mut().and_then(|obj| obj.get_mut(key)) {
+                visit_steps_mut(child, rest, depth + 1, visit)?;
+            }
+        }
+        WriteStep::Keys(keys) => {
+            if let Some(obj) = node.as_object_mut() {
+                for key in keys {
+                    if let Some(child) = obj.get_mut(&**key) {
+                        visit_steps_mut(child, rest, depth + 1, visit)?;
+                    }
+                }
+            }
+        }
+        WriteStep::All => match node.destructure_mut() {
+            DestructuredMut::Object(obj) => {
+                for (_, child) in obj.iter_mut() {
+                    visit_steps_mut(child, rest, depth + 1, visit)?;
+                }
+            }
+            DestructuredMut::Array(arr) => {
+                for i in 0..arr.len() as usize {
+                    visit_element_mut(arr, i, rest, depth + 1, visit)?;
+                }
+            }
+            _ => {}
+        },
+        WriteStep::Indexes(indexes) => {
+            if let Some(arr) = node.as_array_mut() {
+                let len = arr.len() as usize;
+                for &index in indexes {
+                    let i = WriteStep::abs_index(index, len);
+                    visit_element_mut(arr, i, rest, depth + 1, visit)?;
+                }
+            }
+        }
+        WriteStep::Range { start, end, step } => {
+            if let Some(arr) = node.as_array_mut() {
+                for i in WriteStep::range_indexes(start, end, step, arr.len() as usize) {
+                    visit_element_mut(arr, i, rest, depth + 1, visit)?;
+                }
+            }
+        }
+    }
+    ControlFlow::Continue(())
+}
+
+/// Element `i` of `arr` (none if out of range); `depth` is the element's depth.
+fn visit_element_mut<F>(
+    arr: &mut IArray,
+    i: usize,
+    rest: &[WriteStep<'_>],
+    depth: usize,
+    visit: &mut F,
+) -> ControlFlow<RedisError>
+where
+    F: FnMut(PathValue<'_, '_>, usize) -> ControlFlow<RedisError>,
+{
+    if rest.is_empty() {
+        return PathValue::get_from_array(arr, i)
+            .map_or(ControlFlow::Continue(()), |target| visit(target, depth));
+    }
+    // A typed-array element is a number: no further segment selects anything below it.
+    match arr.get_mut(i) {
+        Some(child) => visit_steps_mut(child, rest, depth, visit),
+        None => ControlFlow::Continue(()),
+    }
+}
+
+/// Run `op` on every match of `steps` below `root`, collecting one reply per match.
+/// `op` returns `None` for a match it does not take.
+fn for_each_match<T, F>(
+    root: &mut IValue,
+    steps: &[WriteStep<'_>],
+    mut op: F,
+) -> RedisResult<Vec<Option<T>>>
+where
+    F: FnMut(PathValue<'_, '_>, usize) -> RedisResult<Option<T>>,
+{
+    let mut res = Vec::new();
+    let flow = visit_steps_mut(
+        root,
+        steps,
+        0,
+        &mut |target, depth| match op(target, depth) {
+            Ok(r) => {
+                res.push(r);
+                ControlFlow::Continue(())
+            }
+            Err(e) => ControlFlow::Break(e),
+        },
+    );
+    match flow {
+        ControlFlow::Continue(()) => Ok(res),
+        ControlFlow::Break(e) => Err(e),
+    }
+}
+
+/// [`WriteHolder::bool_toggle_steps`] below `root`.
+fn bool_toggle_walk(root: &mut IValue, steps: &[WriteStep<'_>]) -> RedisResult<Vec<Option<bool>>> {
+    for_each_match(root, steps, |v, _depth| {
+        let PathValue::IValue(target) = &v else {
+            return Ok(None);
+        };
+        if !target.is_bool() {
+            return Ok(None);
+        }
+        bool_toggle_at(v).map(Some)
+    })
+}
+
+/// [`WriteHolder::clear_steps`] below `root`.
+fn clear_walk(root: &mut IValue, steps: &[WriteStep<'_>]) -> RedisResult<usize> {
+    let mut cleared = 0;
+    let flow = visit_steps_mut(root, steps, 0, &mut |v, _depth| {
+        if !takes(&v, crate::commands::clear_takes) {
+            return ControlFlow::Continue(());
+        }
+        match clear_at(v) {
+            Ok(n) => {
+                cleared += n;
+                ControlFlow::Continue(())
+            }
+            Err(e) => ControlFlow::Break(e),
+        }
+    });
+    match flow {
+        ControlFlow::Continue(()) => Ok(cleared),
+        ControlFlow::Break(e) => Err(e),
+    }
+}
+
+/// [`WriteHolder::arr_insert_steps`] below `root`.
+fn arr_insert_walk(
+    root: &mut IValue,
+    steps: &[WriteStep<'_>],
+    args: &[IValue],
+    index: i64,
+    operand_depth: usize,
+) -> RedisResult<Vec<Option<usize>>> {
+    // Check every array before changing any, in match order.
+    let checked = visit_steps_mut(root, steps, 0, &mut |v, depth| {
+        let PathValue::IValue(target) = &v else {
+            return ControlFlow::Continue(());
+        };
+        let Some(arr) = target.as_array() else {
+            return ControlFlow::Continue(());
+        };
+        match crate::array_index::insertion_index(index, arr.len() as usize)
+            .and_then(|_| crate::auto_create::validate_array_depth(depth, operand_depth))
+        {
+            Ok(()) => ControlFlow::Continue(()),
+            Err(e) => ControlFlow::Break(e),
+        }
+    });
+    if let ControlFlow::Break(e) = checked {
+        return Err(e);
+    }
+    for_each_match(root, steps, |v, depth| {
+        let PathValue::IValue(target) = &v else {
+            return Ok(None);
+        };
+        if !target.is_array() {
+            return Ok(None);
+        }
+        arr_insert_at(v, depth, args, index, operand_depth).map(Some)
+    })
+}
+
+/// [`WriteHolder::arr_pop_steps`] below `root`.
+fn arr_pop_walk(
+    root: &mut IValue,
+    steps: &[WriteStep<'_>],
+    index: i64,
+) -> RedisResult<Vec<Option<Option<IValue>>>> {
+    for_each_match(root, steps, |v, _depth| {
+        let PathValue::IValue(target) = &v else {
+            return Ok(None);
+        };
+        if !target.is_array() {
+            return Ok(None);
+        }
+        arr_pop_at(v, index).map(Some)
+    })
+}
+
+/// [`WriteHolder::arr_trim_steps`] below `root`.
+fn arr_trim_walk(
+    root: &mut IValue,
+    steps: &[WriteStep<'_>],
+    start: i64,
+    stop: i64,
+) -> RedisResult<Vec<Option<usize>>> {
+    for_each_match(root, steps, |v, _depth| {
+        let PathValue::IValue(target) = &v else {
+            return Ok(None);
+        };
+        if !target.is_array() {
+            return Ok(None);
+        }
+        arr_trim_at(v, start, stop).map(Some)
+    })
+}
+
+/// TOGGLE on one boolean: its new value.
+fn bool_toggle_at(v: PathValue<'_, '_>) -> RedisResult<bool> {
+    let PathValue::IValue(v) = v else {
+        return Err(crate::manager::err_bad_object());
+    };
+    if let DestructuredMut::Bool(mut bool_mut) = v.destructure_mut() {
+        //Using DestructuredMut in order to modify a `Bool` variant
+        let val = bool_mut.get() ^ true;
+        bool_mut.set(val);
+        Ok(val)
+    } else {
+        Err(err_json("bool"))
+    }
+}
+
+/// ARRINSERT on one array: its new length.
+fn arr_insert_at(
+    v: PathValue<'_, '_>,
+    depth: usize,
+    args: &[IValue],
+    idx: i64,
+    operand_depth: usize,
+) -> RedisResult<usize> {
+    let PathValue::IValue(v) = v else {
+        return Err(crate::manager::err_bad_object());
+    };
+    v.as_array_mut()
+        .map(|arr| {
+            let idx = crate::array_index::insertion_index(idx, arr.len() as usize)?;
+            if depth + 1 + operand_depth >= MAX_DEPTH {
+                return Err(err_recursion_limit_exceeded());
+            }
+
+            arr.try_extend(args.iter().cloned())
+                .map_err(|e| RedisError::String(e.to_string()))?;
+            use ijson::array::ArraySliceMut::*;
+            match arr.as_mut_slice() {
+                Heterogeneous(slice) => slice[idx as _..].rotate_right(args.len()),
+                I8(slice) => slice[idx as _..].rotate_right(args.len()),
+                U8(slice) => slice[idx as _..].rotate_right(args.len()),
+                I16(slice) => slice[idx as _..].rotate_right(args.len()),
+                U16(slice) => slice[idx as _..].rotate_right(args.len()),
+                F16(slice) => slice[idx as _..].rotate_right(args.len()),
+                BF16(slice) => slice[idx as _..].rotate_right(args.len()),
+                I32(slice) => slice[idx as _..].rotate_right(args.len()),
+                U32(slice) => slice[idx as _..].rotate_right(args.len()),
+                F32(slice) => slice[idx as _..].rotate_right(args.len()),
+                I64(slice) => slice[idx as _..].rotate_right(args.len()),
+                U64(slice) => slice[idx as _..].rotate_right(args.len()),
+                F64(slice) => slice[idx as _..].rotate_right(args.len()),
+            };
+            Ok(arr.len() as usize)
+        })
+        .unwrap_or_else(|| Err(err_json("array")))
+}
+
+/// ARRPOP on one array: the element removed (none for an empty array).
+fn arr_pop_at(v: PathValue<'_, '_>, index: i64) -> RedisResult<Option<IValue>> {
+    let PathValue::IValue(v) = v else {
+        return Err(crate::manager::err_bad_object());
+    };
+    v.as_array_mut()
+        .map(|array| {
+            if array.is_empty() {
+                return None;
+            }
+            // Verify legal index in bounds
+            let len = array.len() as i64;
+            let index = normalize_arr_start_index(index, len) as usize;
+            array.remove(index)
+        })
+        .ok_or_else(|| err_json("array"))
+}
+
+/// ARRTRIM on one array: its new length.
+fn arr_trim_at(v: PathValue<'_, '_>, start: i64, stop: i64) -> RedisResult<usize> {
+    let PathValue::IValue(v) = v else {
+        return Err(crate::manager::err_bad_object());
+    };
+    v.as_array_mut()
+        .map(|array| {
+            let len = array.len() as i64;
+            let stop = stop.normalize(len);
+            let start = if start < 0 || start < len {
+                start.normalize(len)
+            } else {
+                stop + 1 //  start >=0 && start >= len
+            };
+            let range = if start > stop || len == 0 {
+                0..0 // Return an empty array
+            } else {
+                start..(stop + 1)
+            };
+
+            use ijson::array::ArraySliceMut::*;
+            match array.as_mut_slice() {
+                Heterogeneous(slice) => slice[0..].rotate_left(range.start),
+                I8(slice) => slice[0..].rotate_left(range.start),
+                U8(slice) => slice[0..].rotate_left(range.start),
+                I16(slice) => slice[0..].rotate_left(range.start),
+                U16(slice) => slice[0..].rotate_left(range.start),
+                F16(slice) => slice[0..].rotate_left(range.start),
+                BF16(slice) => slice[0..].rotate_left(range.start),
+                I32(slice) => slice[0..].rotate_left(range.start),
+                U32(slice) => slice[0..].rotate_left(range.start),
+                F32(slice) => slice[0..].rotate_left(range.start),
+                I64(slice) => slice[0..].rotate_left(range.start),
+                U64(slice) => slice[0..].rotate_left(range.start),
+                F64(slice) => slice[0..].rotate_left(range.start),
+            };
+            array.truncate(range.end - range.start);
+            array.len() as usize
+        })
+        .ok_or_else(|| err_json("array"))
+}
+
+/// CLEAR on one match: 1 when it was cleared, 0 when it holds nothing to clear.
+fn clear_at(v: PathValue<'_, '_>) -> RedisResult<usize> {
+    let PathValue::IValue(v) = v else {
+        return Err(crate::manager::err_bad_object());
+    };
+    match v.destructure_mut() {
+        DestructuredMut::Object(obj) => {
+            obj.clear();
+            Ok(1)
+        }
+        DestructuredMut::Array(arr) => {
+            arr.clear();
+            Ok(1)
+        }
+        DestructuredMut::Number(n) => {
+            *n = INumber::from(0);
+            Ok(1)
+        }
+        _ => Ok(0),
+    }
+}
+
+/// Whether `pred` holds for the value at `v`, read as the path evaluator reads it (a
+/// typed-array element as an owned number).
+fn takes(v: &PathValue<'_, '_>, pred: impl Fn(&IValue) -> bool) -> bool {
+    match v {
+        PathValue::IValue(target) => pred(target),
+        PathValue::I8(arr, i)
+        | PathValue::U8(arr, i)
+        | PathValue::I16(arr, i)
+        | PathValue::U16(arr, i)
+        | PathValue::F16(arr, i)
+        | PathValue::BF16(arr, i)
+        | PathValue::I32(arr, i)
+        | PathValue::U32(arr, i)
+        | PathValue::F32(arr, i)
+        | PathValue::I64(arr, i)
+        | PathValue::U64(arr, i)
+        | PathValue::F64(arr, i) => {
+            SelectValue::get_index(<IArray as AsRef<IValue>>::as_ref(arr), *i)
+                .is_some_and(|e| pred(&e))
+        }
+    }
+}
+
+/// STRAPPEND on one string.
+fn str_append_at(v: PathValue<'_, '_>, s: &str) -> RedisResult<usize> {
+    let PathValue::IValue(v) = v else {
+        return Err(crate::manager::err_bad_object());
+    };
+    v.as_string_mut()
+        .map(|v_str| {
+            let new_str = [v_str.as_str(), s].concat();
+            *v_str = IString::intern(&new_str);
+            Ok(new_str.len())
+        })
+        .unwrap_or_else(|| Err(err_json("string")))
+}
+
+/// ARRAPPEND on one array.
+fn arr_append_at(
+    v: PathValue<'_, '_>,
+    depth: usize,
+    args: impl IntoIterator<Item = IValue>,
+    operand_depth: usize,
+) -> RedisResult<usize> {
+    let PathValue::IValue(v) = v else {
+        return Err(crate::manager::err_bad_object());
+    };
+    v.as_array_mut()
+        .map(|arr| {
+            crate::auto_create::validate_array_depth(depth, operand_depth)?;
+
+            arr.try_extend(args)
+                .map_err(|e| RedisError::String(e.to_string()))?;
+            Ok(arr.len() as usize)
+        })
+        .unwrap_or_else(|| Err(err_json("array")))
+}
+
+/// Decode a STRAPPEND operand: it must be a JSON string.
+fn str_append_operand(val: &str) -> RedisResult<String> {
+    match serde_json::from_str(val)? {
+        serde_json::Value::String(s) => Ok(s),
+        _ => Err(err_json("string")),
+    }
+}
+
 enum NumOpResult {
     INumber(INumber),
     U64(u64),
     I64(i64),
     F64(f64),
+}
+
+/// A decoded NUMINCRBY / NUMMULTBY / NUMPOWBY operand.
+struct NumOperand {
+    value: serde_json::Value,
+    as_f64: f64,
+}
+
+impl NumOperand {
+    fn parse(num: &str) -> RedisResult<Self> {
+        let value = serde_json::from_str(num)?;
+        let serde_json::Value::Number(n) = &value else {
+            return Err(RedisError::Str("bad input number"));
+        };
+        let as_f64 = n.as_f64().ok_or(crate::manager::err_not_a_number())?;
+        Ok(Self { value, as_f64 })
+    }
+}
+
+impl NumOpResult {
+    fn into_number(self) -> RedisResult<Number> {
+        match self {
+            Self::INumber(n) => if n.has_decimal_point() {
+                n.to_f64().and_then(serde_json::Number::from_f64)
+            } else {
+                n.to_i64().map(Into::into)
+            }
+            .ok_or(crate::manager::err_not_a_number()),
+            Self::U64(n) => Ok(n.into()),
+            Self::I64(n) => Ok(n.into()),
+            Self::F64(n) => {
+                Ok(serde_json::Number::from_f64(n).ok_or(crate::manager::err_not_a_number())?)
+            }
+        }
+    }
+}
+
+/// Apply a number operation to one number (a document value or a typed-array element).
+fn num_op_at<F1, F2>(
+    v: PathValue<'_, '_>,
+    operand: &NumOperand,
+    op_int: F1,
+    op_float: F2,
+) -> RedisResult<NumOpResult>
+where
+    F1: Fn(i128, i128) -> Option<i128>,
+    F2: Fn(f64, f64) -> f64,
+{
+    let in_value = &operand.value;
+    use half::{bf16, f16};
+
+    // Macro to generate repetitive match arms for different numeric array types
+    macro_rules! generate_array_match_arms {
+        (
+            $v:expr,
+            $in_value_f64:expr,
+            integer: [$($int_variant:ident => $int_type:ty),* $(,)?],
+            half_float: [$($hf_variant:ident => $hf_type:ty),* $(,)?],
+            float: [$($f_variant:ident => $f_type:ty),* $(,)?]
+        ) => {
+            match $v {
+                PathValue::IValue(v) => {
+                    let new_val = number_op_result(v, in_value, op_int, op_float)?;
+                    *v = IValue::from(new_val.clone());
+                    Ok(NumOpResult::INumber(new_val))
+                }
+                $(
+                    PathValue::$int_variant(num1_slice, index) => {
+                        let num2_i128 = in_value.as_i64().map(|v| v as i128)
+                            .or_else(|| in_value.as_u64().map(|v| v as i128));
+
+                        let new_val = match num2_i128 {
+                            Some(num2) => {
+                                // SAFETY: index is in bounds and type is checked at creation of PathValue
+                                let current = num1_slice
+                                    .as_mut_slice_of::<$int_type>()
+                                    .unwrap()
+                                    .get_mut(index)
+                                    .unwrap();
+                                let result = op_int(*current as i128, num2)
+                                    .ok_or(crate::manager::err_numeric_overflow())?;
+                                let ret = i64::try_from(result).map(NumOpResult::I64)
+                                    .or_else(|_| u64::try_from(result).map(NumOpResult::U64))
+                                    .map_err(|_| crate::manager::err_numeric_overflow())?;
+                                if let Ok(fit_val) = <$int_type>::try_from(result) {
+                                    *current = fit_val;
+                                } else {
+                                    // If the result is not a $int_type, we need remove the current value and insert the new value
+                                    // Promotion mechanism will promote the array to the smallest type that can fit the result
+                                    num1_slice.remove(index);
+                                    match ret {
+                                        NumOpResult::I64(v) => num1_slice.insert(index, v)?,
+                                        NumOpResult::U64(v) => num1_slice.insert(index, v)?,
+                                        _ => unreachable!(),
+                                    }
+                                }
+                                ret
+                            }
+                            // Not an integer
+                            None => {
+                                let num1 = num1_slice
+                                    .as_mut_slice_of::<$int_type>()
+                                    .unwrap()
+                                    .get(index)
+                                    .unwrap().clone();
+                                let new_val = op_float(num1 as f64, $in_value_f64).try_into()?;
+                                num1_slice.remove(index);
+                                num1_slice.insert(index, new_val)?;
+                                NumOpResult::F64(new_val)
+                            }
+                        };
+                        Ok(new_val)
+                    }
+                )*
+                $(
+                    PathValue::$hf_variant(num1_slice, index) => {
+                        let num1 = num1_slice
+                            .as_mut_slice_of::<$hf_type>()
+                            .unwrap()
+                            .get_mut(index)
+                            .unwrap();
+                        let new_val = op_float(f64::from(*num1), $in_value_f64);
+                        if !new_val.is_finite() {
+                            return Err(crate::manager::err_not_a_number());
+                        }
+                        let narrowed = <$hf_type>::from_f64(new_val);
+                        if narrowed.is_finite() {
+                            *num1 = narrowed;
+                            Ok(NumOpResult::F64(f64::from(narrowed)))
+                        } else {
+                            num1_slice.remove(index);
+                            num1_slice.insert(index, new_val)?;
+                            Ok(NumOpResult::F64(new_val))
+                        }
+                    }
+                )*
+                $(
+                    PathValue::$f_variant(num1_slice, index) => {
+                        let num1 = num1_slice
+                            .as_mut_slice_of::<$f_type>()
+                            .unwrap()
+                            .get_mut(index)
+                            .unwrap();
+                        let new_val = op_float(f64::from(*num1), $in_value_f64);
+                        if !new_val.is_finite() {
+                            return Err(crate::manager::err_numeric_overflow());
+                        }
+                        let narrowed = new_val as $f_type;
+                        if narrowed.is_finite() {
+                            *num1 = narrowed;
+                            Ok(NumOpResult::F64(narrowed as f64))
+                        } else {
+                            num1_slice.remove(index);
+                            num1_slice.insert(index, new_val)?;
+                            Ok(NumOpResult::F64(new_val))
+                        }
+                    }
+                )*
+            }
+        };
+    }
+
+    // SAFETY: index is in bounds and type is checked at creation of PathValue
+    generate_array_match_arms!(
+        v,
+        operand.as_f64,
+        integer: [
+            I8 => i8, U8 => u8, I16 => i16, U16 => u16,
+            I32 => i32, U32 => u32, I64 => i64, U64 => u64,
+        ],
+        half_float: [F16 => f16, BF16 => bf16],
+        float: [F32 => f32, F64 => f64]
+    )
 }
 
 impl<'a> IValueKeyHolderWrite<'a> {
@@ -179,156 +827,12 @@ impl<'a> IValueKeyHolderWrite<'a> {
         op_float: F2,
     ) -> RedisResult<Number>
     where
-        F1: FnOnce(i128, i128) -> Option<i128>,
-        F2: FnOnce(f64, f64) -> f64,
+        F1: Fn(i128, i128) -> Option<i128>,
+        F2: Fn(f64, f64) -> f64,
     {
-        let in_value = &serde_json::from_str(num)?;
-        use half::{bf16, f16};
-
-        // Macro to generate repetitive match arms for different numeric array types
-        macro_rules! generate_array_match_arms {
-            (
-                $v:expr,
-                $in_value_f64:expr,
-                integer: [$($int_variant:ident => $int_type:ty),* $(,)?],
-                half_float: [$($hf_variant:ident => $hf_type:ty),* $(,)?],
-                float: [$($f_variant:ident => $f_type:ty),* $(,)?]
-            ) => {
-                match $v {
-                    PathValue::IValue(v) => {
-                        let new_val = number_op_result(v, in_value, op_int, op_float)?;
-                        *v = IValue::from(new_val.clone());
-                        Ok(NumOpResult::INumber(new_val))
-                    }
-                    $(
-                        PathValue::$int_variant(num1_slice, index) => {
-                            let num2_i128 = in_value.as_i64().map(|v| v as i128)
-                                .or_else(|| in_value.as_u64().map(|v| v as i128));
-
-                            let new_val = match num2_i128 {
-                                Some(num2) => {
-                                    // SAFETY: index is in bounds and type is checked at creation of PathValue
-                                    let current = num1_slice
-                                        .as_mut_slice_of::<$int_type>()
-                                        .unwrap()
-                                        .get_mut(index)
-                                        .unwrap();
-                                    let result = op_int(*current as i128, num2)
-                                        .ok_or(crate::manager::err_numeric_overflow())?;
-                                    let ret = i64::try_from(result).map(NumOpResult::I64)
-                                        .or_else(|_| u64::try_from(result).map(NumOpResult::U64))
-                                        .map_err(|_| crate::manager::err_numeric_overflow())?;
-                                    if let Ok(fit_val) = <$int_type>::try_from(result) {
-                                        *current = fit_val;
-                                    } else {
-                                        // If the result is not a $int_type, we need remove the current value and insert the new value
-                                        // Promotion mechanism will promote the array to the smallest type that can fit the result
-                                        num1_slice.remove(index);
-                                        match ret {
-                                            NumOpResult::I64(v) => num1_slice.insert(index, v)?,
-                                            NumOpResult::U64(v) => num1_slice.insert(index, v)?,
-                                            _ => unreachable!(),
-                                        }
-                                    }
-                                    ret
-                                }
-                                // Not an integer
-                                None => {
-                                    let num1 = num1_slice
-                                        .as_mut_slice_of::<$int_type>()
-                                        .unwrap()
-                                        .get(index)
-                                        .unwrap().clone();
-                                    let new_val = op_float(num1 as f64, $in_value_f64).try_into()?;
-                                    num1_slice.remove(index);
-                                    num1_slice.insert(index, new_val)?;
-                                    NumOpResult::F64(new_val)
-                                }
-                            };
-                            Ok(new_val)
-                        }
-                    )*
-                    $(
-                        PathValue::$hf_variant(num1_slice, index) => {
-                            let num1 = num1_slice
-                                .as_mut_slice_of::<$hf_type>()
-                                .unwrap()
-                                .get_mut(index)
-                                .unwrap();
-                            let new_val = op_float(f64::from(*num1), $in_value_f64);
-                            if !new_val.is_finite() {
-                                return Err(crate::manager::err_not_a_number());
-                            }
-                            let narrowed = <$hf_type>::from_f64(new_val);
-                            if narrowed.is_finite() {
-                                *num1 = narrowed;
-                                Ok(NumOpResult::F64(f64::from(narrowed)))
-                            } else {
-                                num1_slice.remove(index);
-                                num1_slice.insert(index, new_val)?;
-                                Ok(NumOpResult::F64(new_val))
-                            }
-                        }
-                    )*
-                    $(
-                        PathValue::$f_variant(num1_slice, index) => {
-                            let num1 = num1_slice
-                                .as_mut_slice_of::<$f_type>()
-                                .unwrap()
-                                .get_mut(index)
-                                .unwrap();
-                            let new_val = op_float(f64::from(*num1), $in_value_f64);
-                            if !new_val.is_finite() {
-                                return Err(crate::manager::err_numeric_overflow());
-                            }
-                            let narrowed = new_val as $f_type;
-                            if narrowed.is_finite() {
-                                *num1 = narrowed;
-                                Ok(NumOpResult::F64(narrowed as f64))
-                            } else {
-                                num1_slice.remove(index);
-                                num1_slice.insert(index, new_val)?;
-                                Ok(NumOpResult::F64(new_val))
-                            }
-                        }
-                    )*
-                }
-            };
-        }
-
-        if let serde_json::Value::Number(in_value) = in_value {
-            let in_value_f64 = in_value
-                .as_f64()
-                .ok_or(crate::manager::err_not_a_number())?;
-            let n = self.do_op(path, |v, _depth| {
-                // SAFETY: index is in bounds and type is checked at creation of PathValue
-                generate_array_match_arms!(
-                    v,
-                    in_value_f64,
-                    integer: [
-                        I8 => i8, U8 => u8, I16 => i16, U16 => u16,
-                        I32 => i32, U32 => u32, I64 => i64, U64 => u64,
-                    ],
-                    half_float: [F16 => f16, BF16 => bf16],
-                    float: [F32 => f32, F64 => f64]
-                )
-            })?;
-            match n {
-                NumOpResult::INumber(n) => if n.has_decimal_point() {
-                    n.to_f64().and_then(serde_json::Number::from_f64)
-                } else {
-                    n.to_i64().map(Into::into)
-                }
-                .ok_or(crate::manager::err_not_a_number()),
-                NumOpResult::U64(n) => Ok(n.into()),
-                NumOpResult::I64(n) => Ok(n.into()),
-                NumOpResult::F64(n) => {
-                    Ok(serde_json::Number::from_f64(n).ok_or(crate::manager::err_not_a_number())?)
-                }
-            }
-        } else {
-            Err(RedisError::Str("bad input number"))
-        }
+        let operand = NumOperand::parse(num)?;
+        let n = self.do_op(path, |v, _depth| num_op_at(v, &operand, op_int, op_float))?;
+        n.into_number()
     }
 
     fn get_json_holder(&mut self) -> RedisResult<()> {
@@ -479,37 +983,12 @@ impl<'a> WriteHolder<IValue, IValue> for IValueKeyHolderWrite<'a> {
     }
 
     fn bool_toggle(&mut self, path: Vec<String>) -> RedisResult<bool> {
-        self.do_op(path, |v, _depth| {
-            let PathValue::IValue(v) = v else {
-                return Err(crate::manager::err_bad_object());
-            };
-            if let DestructuredMut::Bool(mut bool_mut) = v.destructure_mut() {
-                //Using DestructuredMut in order to modify a `Bool` variant
-                let val = bool_mut.get() ^ true;
-                bool_mut.set(val);
-                Ok(val)
-            } else {
-                Err(err_json("bool"))
-            }
-        })
+        self.do_op(path, |v, _depth| bool_toggle_at(v))
     }
 
     fn str_append(&mut self, path: Vec<String>, val: String) -> RedisResult<usize> {
-        match serde_json::from_str(&val)? {
-            serde_json::Value::String(s) => self.do_op(path, |v, _depth| {
-                let PathValue::IValue(v) = v else {
-                    return Err(crate::manager::err_bad_object());
-                };
-                v.as_string_mut()
-                    .map(|v_str| {
-                        let new_str = [v_str.as_str(), s.as_str()].concat();
-                        *v_str = IString::intern(&new_str);
-                        Ok(new_str.len())
-                    })
-                    .unwrap_or_else(|| Err(err_json("string")))
-            }),
-            _ => Err(err_json("string")),
-        }
+        let s = str_append_operand(&val)?;
+        self.do_op(path, |v, _depth| str_append_at(v, &s))
     }
 
     fn arr_append(
@@ -519,18 +998,7 @@ impl<'a> WriteHolder<IValue, IValue> for IValueKeyHolderWrite<'a> {
         operand_depth: usize,
     ) -> RedisResult<usize> {
         self.do_op(path, |v, depth| {
-            let PathValue::IValue(v) = v else {
-                return Err(crate::manager::err_bad_object());
-            };
-            v.as_array_mut()
-                .map(|arr| {
-                    crate::auto_create::validate_array_depth(depth, operand_depth)?;
-
-                    arr.try_extend(args)
-                        .map_err(|e| RedisError::String(e.to_string()))?;
-                    Ok(arr.len() as usize)
-                })
-                .unwrap_or_else(|| Err(err_json("array")))
+            arr_append_at(v, depth, args, operand_depth)
         })
     }
 
@@ -551,37 +1019,7 @@ impl<'a> WriteHolder<IValue, IValue> for IValueKeyHolderWrite<'a> {
         operand_depth: usize,
     ) -> RedisResult<usize> {
         self.do_op(paths, |v, depth| {
-            let PathValue::IValue(v) = v else {
-                return Err(crate::manager::err_bad_object());
-            };
-            v.as_array_mut()
-                .map(|arr| {
-                    let idx = crate::array_index::insertion_index(idx, arr.len() as usize)?;
-                    if depth + 1 + operand_depth >= MAX_DEPTH {
-                        return Err(err_recursion_limit_exceeded());
-                    }
-
-                    arr.try_extend(args.iter().cloned())
-                        .map_err(|e| RedisError::String(e.to_string()))?;
-                    use ijson::array::ArraySliceMut::*;
-                    match arr.as_mut_slice() {
-                        Heterogeneous(slice) => slice[idx as _..].rotate_right(args.len()),
-                        I8(slice) => slice[idx as _..].rotate_right(args.len()),
-                        U8(slice) => slice[idx as _..].rotate_right(args.len()),
-                        I16(slice) => slice[idx as _..].rotate_right(args.len()),
-                        U16(slice) => slice[idx as _..].rotate_right(args.len()),
-                        F16(slice) => slice[idx as _..].rotate_right(args.len()),
-                        BF16(slice) => slice[idx as _..].rotate_right(args.len()),
-                        I32(slice) => slice[idx as _..].rotate_right(args.len()),
-                        U32(slice) => slice[idx as _..].rotate_right(args.len()),
-                        F32(slice) => slice[idx as _..].rotate_right(args.len()),
-                        I64(slice) => slice[idx as _..].rotate_right(args.len()),
-                        U64(slice) => slice[idx as _..].rotate_right(args.len()),
-                        F64(slice) => slice[idx as _..].rotate_right(args.len()),
-                    };
-                    Ok(arr.len() as usize)
-                })
-                .unwrap_or_else(|| Err(err_json("array")))
+            arr_insert_at(v, depth, args, idx, operand_depth)
         })
     }
 
@@ -589,89 +1027,143 @@ impl<'a> WriteHolder<IValue, IValue> for IValueKeyHolderWrite<'a> {
     where
         C: FnOnce(Option<&IValue>) -> RedisResult,
     {
-        let res = self.do_op(path, |v, _depth| {
-            let PathValue::IValue(v) = v else {
-                return Err(crate::manager::err_bad_object());
-            };
-            v.as_array_mut()
-                .map(|array| {
-                    if array.is_empty() {
-                        return None;
-                    }
-                    // Verify legal index in bounds
-                    let len = array.len() as i64;
-                    let index = normalize_arr_start_index(index, len) as usize;
-                    array.remove(index)
-                })
-                .ok_or_else(|| err_json("array"))
-        })?;
+        let res = self.do_op(path, |v, _depth| arr_pop_at(v, index))?;
         serialize_callback(res.as_ref())
     }
 
     fn arr_trim(&mut self, path: Vec<String>, start: i64, stop: i64) -> RedisResult<usize> {
-        self.do_op(path, |v, _depth| {
-            let PathValue::IValue(v) = v else {
-                return Err(crate::manager::err_bad_object());
-            };
-            v.as_array_mut()
-                .map(|array| {
-                    let len = array.len() as i64;
-                    let stop = stop.normalize(len);
-                    let start = if start < 0 || start < len {
-                        start.normalize(len)
-                    } else {
-                        stop + 1 //  start >=0 && start >= len
-                    };
-                    let range = if start > stop || len == 0 {
-                        0..0 // Return an empty array
-                    } else {
-                        start..(stop + 1)
-                    };
+        self.do_op(path, |v, _depth| arr_trim_at(v, start, stop))
+    }
 
-                    use ijson::array::ArraySliceMut::*;
-                    match array.as_mut_slice() {
-                        Heterogeneous(slice) => slice[0..].rotate_left(range.start),
-                        I8(slice) => slice[0..].rotate_left(range.start),
-                        U8(slice) => slice[0..].rotate_left(range.start),
-                        I16(slice) => slice[0..].rotate_left(range.start),
-                        U16(slice) => slice[0..].rotate_left(range.start),
-                        F16(slice) => slice[0..].rotate_left(range.start),
-                        BF16(slice) => slice[0..].rotate_left(range.start),
-                        I32(slice) => slice[0..].rotate_left(range.start),
-                        U32(slice) => slice[0..].rotate_left(range.start),
-                        F32(slice) => slice[0..].rotate_left(range.start),
-                        I64(slice) => slice[0..].rotate_left(range.start),
-                        U64(slice) => slice[0..].rotate_left(range.start),
-                        F64(slice) => slice[0..].rotate_left(range.start),
-                    };
-                    array.truncate(range.end - range.start);
-                    array.len() as usize
-                })
-                .ok_or_else(|| err_json("array"))
+    fn str_append_steps(
+        &mut self,
+        steps: &[WriteStep<'_>],
+        val: &str,
+    ) -> RedisResult<Vec<Option<usize>>> {
+        let root = self.get_value()?.ok_or(RedisError::nonexistent_key())?;
+        let mut operand = None;
+        for_each_match(root, steps, |v, _depth| {
+            let PathValue::IValue(target) = &v else {
+                return Ok(None);
+            };
+            if !target.is_string() {
+                return Ok(None);
+            }
+            let s = match &operand {
+                Some(s) => s,
+                None => operand.insert(str_append_operand(val)?),
+            };
+            str_append_at(v, s).map(Some)
         })
     }
 
-    fn clear(&mut self, path: Vec<String>) -> RedisResult<usize> {
-        self.do_op(path, |v, _depth| {
-            let PathValue::IValue(v) = v else {
-                return Err(crate::manager::err_bad_object());
+    fn arr_append_steps(
+        &mut self,
+        steps: &[WriteStep<'_>],
+        args: &[IValue],
+        operand_depth: usize,
+    ) -> RedisResult<Vec<Option<usize>>> {
+        let root = self.get_value()?.ok_or(RedisError::nonexistent_key())?;
+        for_each_match(root, steps, |v, depth| {
+            let PathValue::IValue(target) = &v else {
+                return Ok(None);
             };
-            match v.destructure_mut() {
-                DestructuredMut::Object(obj) => {
-                    obj.clear();
-                    Ok(1)
-                }
-                DestructuredMut::Array(arr) => {
-                    arr.clear();
-                    Ok(1)
-                }
-                DestructuredMut::Number(n) => {
-                    *n = INumber::from(0);
-                    Ok(1)
-                }
-                _ => Ok(0),
+            if !target.is_array() {
+                return Ok(None);
             }
+            arr_append_at(v, depth, args.iter().cloned(), operand_depth).map(Some)
         })
+    }
+
+    fn num_op_steps(
+        &mut self,
+        steps: &[WriteStep<'_>],
+        num: &str,
+        op: NumOp,
+    ) -> RedisResult<Vec<Option<Number>>> {
+        fn run<F1, F2>(
+            root: &mut IValue,
+            steps: &[WriteStep<'_>],
+            num: &str,
+            op_int: F1,
+            op_float: F2,
+        ) -> RedisResult<Vec<Option<Number>>>
+        where
+            F1: Fn(i128, i128) -> Option<i128>,
+            F2: Fn(f64, f64) -> f64,
+        {
+            let mut operand = None;
+            for_each_match(root, steps, |v, _depth| {
+                if let PathValue::IValue(target) = &v {
+                    if !target.is_number() {
+                        return Ok(None);
+                    }
+                }
+                let operand = match &operand {
+                    Some(operand) => operand,
+                    None => operand.insert(NumOperand::parse(num)?),
+                };
+                num_op_at(v, operand, &op_int, &op_float)?
+                    .into_number()
+                    .map(Some)
+            })
+        }
+        let root = self.get_value()?.ok_or(RedisError::nonexistent_key())?;
+        match op {
+            NumOp::Incr => run(root, steps, num, i128::checked_add, |f1, f2| f1 + f2),
+            NumOp::Mult => run(root, steps, num, i128::checked_mul, |f1, f2| f1 * f2),
+            NumOp::Pow => run(
+                root,
+                steps,
+                num,
+                |i1, i2| i1.checked_pow(u32::try_from(i2).ok()?),
+                f64::powf,
+            ),
+        }
+    }
+
+    fn clear(&mut self, path: Vec<String>) -> RedisResult<usize> {
+        self.do_op(path, |v, _depth| clear_at(v))
+    }
+
+    fn bool_toggle_steps(&mut self, steps: &[WriteStep<'_>]) -> RedisResult<Vec<Option<bool>>> {
+        let root = self.get_value()?.ok_or(RedisError::nonexistent_key())?;
+        bool_toggle_walk(root, steps)
+    }
+
+    fn clear_steps(&mut self, steps: &[WriteStep<'_>]) -> RedisResult<usize> {
+        let root = self.get_value()?.ok_or(RedisError::nonexistent_key())?;
+        clear_walk(root, steps)
+    }
+
+    fn arr_insert_steps(
+        &mut self,
+        steps: &[WriteStep<'_>],
+        args: &[IValue],
+        index: i64,
+        operand_depth: usize,
+    ) -> RedisResult<Vec<Option<usize>>> {
+        let root = self.get_value()?.ok_or(RedisError::nonexistent_key())?;
+        arr_insert_walk(root, steps, args, index, operand_depth)
+    }
+
+    fn arr_pop_steps(
+        &mut self,
+        steps: &[WriteStep<'_>],
+        index: i64,
+    ) -> RedisResult<Vec<Option<Option<IValue>>>> {
+        let root = self.get_value()?.ok_or(RedisError::nonexistent_key())?;
+        arr_pop_walk(root, steps, index)
+    }
+
+    fn arr_trim_steps(
+        &mut self,
+        steps: &[WriteStep<'_>],
+        start: i64,
+        stop: i64,
+    ) -> RedisResult<Vec<Option<usize>>> {
+        let root = self.get_value()?.ok_or(RedisError::nonexistent_key())?;
+        arr_trim_walk(root, steps, start, stop)
     }
 }
 
@@ -878,6 +1370,8 @@ impl<'a> Manager for RedisIValueJsonKeyManager<'a> {
 mod tests {
     use super::*;
     use crate::auto_create::nest_in_objects;
+    use json_path::json_path::UserPathTracker;
+    use json_path::select_value::SelectValueType;
 
     static SINGLE_THREAD_TEST_MUTEX: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
@@ -889,6 +1383,321 @@ mod tests {
 
     fn keys(names: &[&str]) -> Vec<String> {
         names.iter().map(|n| (*n).to_string()).collect()
+    }
+
+    /// The paths the one-walk writes are checked on: keys, unions, indexes, slices and
+    /// wildcards, over objects, heterogeneous arrays and typed arrays.
+    const ONE_WALK_PATHS: &[&str] = &[
+        "$",
+        "$.s",
+        "$.n",
+        "$.a",
+        "$.a[0]",
+        "$.a[-1]",
+        "$.a[7]",
+        "$.t[*]",
+        "$.t[0,0,-1]",
+        "$.t[1:3]",
+        "$.t[::2]",
+        "$.t[-2:]",
+        "$.f[*]",
+        "$.items[*].name",
+        "$.items[*].extra",
+        "$.items[*].qty",
+        "$.items[*].*",
+        "$.items[0,1,0].name",
+        "$.items[1:].extra",
+        "$.*",
+        "$.*.*",
+        "$['s','n','s']",
+        "$.o['x','y','x']",
+        "$.items[*].missing",
+        "$.s[0]",
+        "$.n.x",
+        "$.t[*].x",
+        "$[*]",
+    ];
+
+    const ONE_WALK_DOC: &str = r#"{
+        "s": "str", "n": 7, "a": [[1, 2], "x", [true]], "t": [1, 2, 3, 120],
+        "f": [1.5, 2.25, -3.0],
+        "items": [
+            {"name": "Item", "qty": 3, "extra": [1, 2, 3, 4, 5, 6, 7, 8]},
+            {"name": "Other", "qty": 2.5, "extra": ["a"]},
+            {"qty": 9223372036854775807, "extra": 4}
+        ],
+        "o": {"x": "1", "y": [2], "z": 3}
+    }"#;
+
+    /// Compile `path` until the compiled-path cache has lowered it, so the one-walk form
+    /// is available.
+    fn one_walk_steps(path: &str, f: impl FnOnce(&[WriteStep<'_>])) {
+        for _ in 0..4 {
+            let mut query = json_path::compile(path).unwrap();
+            let steps = query.write_steps();
+            if let Some(steps) = steps {
+                f(&steps);
+                return;
+            }
+            let _ = json_path::calc_once_paths(json_path::compile(path).unwrap(), &IValue::NULL);
+        }
+        panic!("{path}: no one-walk form");
+    }
+
+    /// Apply `op` to each match of `path` the two-phase way (collect concrete paths,
+    /// then re-walk each from the root) and the one-walk way, on two copies of the
+    /// document; the replies and the resulting documents must be equal.
+    fn check_one_walk<T: PartialEq + std::fmt::Debug>(
+        path: &str,
+        accepts: impl Fn(SelectValueType) -> bool,
+        op: impl Fn(PathValue<'_, '_>, usize) -> RedisResult<T>,
+    ) {
+        let mut two_phase: IValue = serde_json::from_str(ONE_WALK_DOC).unwrap();
+        let mut one_walk = two_phase.clone();
+        let paths: Vec<_> =
+            json_path::calc_once_with_paths(json_path::compile(path).unwrap(), &two_phase)
+                .into_iter()
+                .map(|m| {
+                    accepts(m.res.get_type()).then(|| m.path_tracker.unwrap().to_string_path())
+                })
+                .collect();
+        let expected: RedisResult<Vec<Option<T>>> = paths
+            .into_iter()
+            .map(|p| p.map(|p| update(p, &mut two_phase, &op)).transpose())
+            .collect();
+        one_walk_steps(path, |steps| {
+            let got = for_each_match(&mut one_walk, steps, |v, depth| {
+                let take = match &v {
+                    PathValue::IValue(v) => accepts(v.get_type()),
+                    _ => accepts(SelectValueType::Long),
+                };
+                take.then(|| op(v, depth)).transpose()
+            });
+            assert_eq!(
+                format!("{expected:?}"),
+                format!("{got:?}"),
+                "{path}: replies differ"
+            );
+        });
+        assert_eq!(two_phase, one_walk, "{path}: documents differ");
+    }
+
+    #[test]
+    fn one_walk_writes_match_the_two_phase_writes() {
+        let _guard = SINGLE_THREAD_TEST_MUTEX.lock().unwrap();
+        for path in ONE_WALK_PATHS {
+            check_one_walk(
+                path,
+                |t| t == SelectValueType::String,
+                |v, _| str_append_at(v, "-x"),
+            );
+            let args: Vec<IValue> = vec![IValue::from("tag"), IValue::from(9)];
+            check_one_walk(
+                path,
+                |t| t == SelectValueType::Array,
+                |v, depth| arr_append_at(v, depth, args.iter().cloned(), 0),
+            );
+            for (num, int, float) in [
+                (
+                    "1",
+                    i128::checked_add as fn(i128, i128) -> Option<i128>,
+                    (|a, b| a + b) as fn(f64, f64) -> f64,
+                ),
+                ("200", i128::checked_add, |a, b| a + b),
+                ("0.5", i128::checked_add, |a, b| a + b),
+                ("3", i128::checked_mul, |a, b| a * b),
+                ("9223372036854775807", i128::checked_mul, |a, b| a * b),
+            ] {
+                let operand = NumOperand::parse(num).unwrap();
+                check_one_walk(
+                    path,
+                    |t| matches!(t, SelectValueType::Long | SelectValueType::Double),
+                    |v, _| num_op_at(v, &operand, int, float).and_then(NumOpResult::into_number),
+                );
+            }
+        }
+    }
+
+    const R4C_DOC: &str = r#"{
+        "s": "str", "n": 7, "z": 0, "zf": 0.0, "e": [], "eo": {},
+        "a": [[1, 2], "x", [true], [], [0]],
+        "t": [1, 0, 3, 120], "tz": [0, 0], "f": [1.5, 0.0, -3.0],
+        "b": [true, false, true],
+        "items": [
+            {"name": "Item", "qty": 3, "active": true, "tags": ["a", "b", "c"], "extra": [1, 2, 3, 4, 5, 6, 7, 8]},
+            {"name": "Other", "qty": 0, "active": false, "tags": [], "extra": ["a"]},
+            {"qty": 9223372036854775807, "active": "no", "tags": [1], "extra": 4}
+        ],
+        "o": {"x": "1", "y": [2], "z": 3, "a,b": [1, 2], "w": true, "1": [5, 6]},
+        "c": {"a": {"b": [1]}, "a,b": {"b": [2, 3]}}
+    }"#;
+
+    const R4C_PATHS: &[&str] = &[
+        "$.items[*].active",
+        "$.items[*].tags",
+        "$.items[*].qty",
+        "$.items[*]",
+        "$.items[0,1,0].tags",
+        "$.items[2,0].active",
+        "$.b[*]",
+        "$.b[0,0]",
+        "$.t[*]",
+        "$.t[1]",
+        "$.t[0]",
+        "$.tz[*]",
+        "$.f[*]",
+        "$.a[*]",
+        "$.a[1:]",
+        "$.o.*",
+        "$.o['y','a,b','y']",
+        "$.c.*.b",
+        "$.c['a,b'].b",
+        "$.*",
+        "$.e",
+        "$.z",
+        "$.zf",
+        "$.n",
+    ];
+
+    /// One-walk TOGGLE / CLEAR / ARRINSERT / ARRPOP / ARRTRIM against the two-phase
+    /// commands as `commands.rs` runs them: concrete paths collected and filtered first,
+    /// ARRINSERT validated on every array first, ARR* applied in
+    /// `sort_paths_for_mutation` order with replies in match order, TOGGLE and CLEAR in
+    /// match order. Replies (incl. errors) and documents must be equal.
+    #[test]
+    fn r4c_one_walk_writes_match_the_two_phase_commands() {
+        let _guard = SINGLE_THREAD_TEST_MUTEX.lock().unwrap();
+        let paths: Vec<&str> = ONE_WALK_PATHS.iter().chain(R4C_PATHS).copied().collect();
+        let doc: IValue = serde_json::from_str(R4C_DOC).unwrap();
+        // The document holds typed arrays: the typed-element cases are exercised.
+        assert!(doc["t"].as_array().unwrap().as_slice().type_tag() != ArrayTag::Heterogeneous);
+
+        /// Matches of `path` in `doc` as (value, concrete path).
+        fn matches(doc: &IValue, path: &str) -> Vec<(IValue, Vec<String>)> {
+            json_path::calc_once_with_paths(json_path::compile(path).unwrap(), doc)
+                .into_iter()
+                .map(|m| {
+                    (
+                        m.res.inner_cloned(),
+                        m.path_tracker.unwrap().to_string_path(),
+                    )
+                })
+                .collect()
+        }
+
+        /// The two-phase ARR* loop: `op` on the accepted paths in mutation order, the
+        /// replies back in match order.
+        fn sorted_apply<T: Clone>(
+            doc: &mut IValue,
+            found: Vec<(IValue, Vec<String>)>,
+            mut op: impl FnMut(&mut IValue, Vec<String>) -> RedisResult<T>,
+        ) -> RedisResult<Vec<Option<T>>> {
+            let mut res = vec![None; found.len()];
+            let mut indexed: Vec<(usize, Vec<String>)> = found
+                .into_iter()
+                .enumerate()
+                .filter(|(_, (v, _))| v.is_array())
+                .map(|(i, (_, p))| (i, p))
+                .collect();
+            crate::commands::sort_paths_for_mutation(&mut indexed);
+            for (i, p) in indexed {
+                res[i] = Some(op(doc, p)?);
+            }
+            Ok(res)
+        }
+
+        let mut checked = 0;
+        for path in &paths {
+            let base: IValue = serde_json::from_str(R4C_DOC).unwrap();
+            let same = |what: &str, a: &dyn std::fmt::Debug, b: &dyn std::fmt::Debug| {
+                assert_eq!(format!("{a:?}"), format!("{b:?}"), "{path}: {what} differ");
+            };
+            one_walk_steps(path, |steps| {
+                // TOGGLE
+                let (mut two, mut one) = (base.clone(), base.clone());
+                let found = matches(&two, path);
+                let expected: RedisResult<Vec<Option<bool>>> = found
+                    .into_iter()
+                    .map(|(v, p)| {
+                        (v.get_type() == SelectValueType::Bool)
+                            .then(|| update(p, &mut two, |v, _| bool_toggle_at(v)))
+                            .transpose()
+                    })
+                    .collect();
+                same(
+                    "TOGGLE replies",
+                    &expected,
+                    &bool_toggle_walk(&mut one, steps),
+                );
+                same("TOGGLE documents", &two, &one);
+
+                // CLEAR (one walk only without a union; the command falls back otherwise)
+                if !crate::commands::has_union(steps) {
+                    let (mut two, mut one) = (base.clone(), base.clone());
+                    let found: Vec<_> = matches(&two, path)
+                        .into_iter()
+                        .filter(|(v, _)| crate::commands::clear_takes(v))
+                        .collect();
+                    let expected = found.into_iter().try_fold(0, |acc, (_, p)| {
+                        update(p, &mut two, |v, _| clear_at(v)).map(|n| acc + n)
+                    });
+                    same("CLEAR replies", &expected, &clear_walk(&mut one, steps));
+                    same("CLEAR documents", &two, &one);
+                }
+
+                // ARRINSERT
+                let args = vec![IValue::from("v"), IValue::from(7)];
+                for index in [0, 1, -1, 2, 5, -10] {
+                    for operand_depth in [0, MAX_DEPTH - 3] {
+                        let (mut two, mut one) = (base.clone(), base.clone());
+                        let found = matches(&two, path);
+                        let valid: RedisResult<()> = found.iter().try_for_each(|(v, p)| {
+                            if v.is_array() {
+                                crate::array_index::insertion_index(index, v.len().unwrap())?;
+                                crate::auto_create::validate_array_depth(p.len(), operand_depth)?;
+                            }
+                            Ok(())
+                        });
+                        let expected = valid.and_then(|()| {
+                            sorted_apply(&mut two, found, |doc, p| {
+                                update(p, doc, |v, depth| {
+                                    arr_insert_at(v, depth, &args, index, operand_depth)
+                                })
+                            })
+                        });
+                        let got = arr_insert_walk(&mut one, steps, &args, index, operand_depth);
+                        same("ARRINSERT replies", &expected, &got);
+                        same("ARRINSERT documents", &two, &one);
+                    }
+                }
+
+                // ARRPOP
+                for index in [-1, 0, 1, 100, -100] {
+                    let (mut two, mut one) = (base.clone(), base.clone());
+                    let found = matches(&two, path);
+                    let expected = sorted_apply(&mut two, found, |doc, p| {
+                        update(p, doc, |v, _| arr_pop_at(v, index))
+                    });
+                    let got = arr_pop_walk(&mut one, steps, index);
+                    same("ARRPOP replies", &expected, &got);
+                    same("ARRPOP documents", &two, &one);
+                }
+
+                // ARRTRIM
+                for (start, stop) in [(0, 1), (1, -1), (5, 10), (-2, -1), (2, 1), (0, 0)] {
+                    let (mut two, mut one) = (base.clone(), base.clone());
+                    let found = matches(&two, path);
+                    let expected = sorted_apply(&mut two, found, |doc, p| {
+                        update(p, doc, |v, _| arr_trim_at(v, start, stop))
+                    });
+                    let got = arr_trim_walk(&mut one, steps, start, stop);
+                    same("ARRTRIM replies", &expected, &got);
+                    same("ARRTRIM documents", &two, &one);
+                }
+                checked += 1;
+            });
+        }
+        assert_eq!(checked, paths.len());
     }
 
     #[test]
