@@ -168,6 +168,10 @@ impl<'a> From<ArrayIterItem<'a>> for ValueRef<'a, IValue> {
 }
 
 impl SelectValue for IValue {
+    fn write_compact_json(&self, out: &mut Vec<u8>) -> std::io::Result<()> {
+        ijson::to_writer(out, self)
+    }
+
     fn get_type(&self) -> SelectValueType {
         match self.type_() {
             ValueType::Bool => SelectValueType::Bool,
