@@ -1,0 +1,17 @@
+version: 0.2
+name: "json_del_wide_object_wildcard"
+description: "JSON.DEL $.* on an object with 2000 keys. Each request resets the document before deleting."
+
+# Covers nested-path filtering in JSON.DEL, which is quadratic if every selected
+# path is compared with every other path. Throughput includes JSON.SET and Lua overhead.
+clientconfig:
+  - tool: redis-benchmark
+  - min-tool-version: "6.2.0"
+  - parameters:
+    - clients: 16
+    - requests: 2000
+    - threads: 2
+    - pipeline: 1
+    - command: >-
+        "EVAL" "redis.call('JSON.SET',KEYS[1],'$',ARGV[2]);return redis.call('JSON.DEL',KEYS[1],ARGV[1])" "1" "del:bench" "$.*"
+    - x: "./datasets/del_wide_object_2000_keys.json"
