@@ -19,8 +19,8 @@ use crate::{
     commands::{prepare_paths_for_updating, FoundIndex, ObjectLen, Values},
     formatter::{RedisJsonFormatter, ReplyFormatOptions},
     manager::{
-        err_invalid_path, err_json, err_projection_readonly, AddUpdateInfo, SetUpdateInfo,
-        UpdateInfo,
+        compile_readonly, err_invalid_path, err_json, err_projection_readonly, AddUpdateInfo,
+        SetUpdateInfo, UpdateInfo,
     },
     redisjson::{normalize_arr_indices, Path, ReplyFormat, SetOptions},
 };
@@ -140,11 +140,7 @@ impl<'a, V: SelectValue + 'a> KeyValue<'a, V> {
     }
 
     pub fn get_values<'b>(&'a self, path: &'b str) -> RedisResult<Vec<ValueRef<'a, V>>> {
-        let query = compile(path)?;
-
-        if query.is_projection() {
-            return Err(err_projection_readonly());
-        }
+        let query = compile_readonly(path)?;
         Ok(calc_once(query, self.val.as_ref()))
     }
 
