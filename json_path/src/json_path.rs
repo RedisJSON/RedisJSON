@@ -1218,7 +1218,7 @@ fn function_append<'i, 'j, S: SelectValue>(
         // A single matched array is appended INTO — its elements are the sequence.
         Some(TermEvaluationResult::Value(v)) if v.as_ref().get_type() == SelectValueType::Array => {
             v.as_ref().values().map_or_else(Vec::new, |it| {
-                it.map(|e| serde_json::to_value(&e).unwrap_or(Value::Null))
+                it.map(|e| serde_json::to_value(&e).unwrap_or_default())
                     .collect()
             })
         }
@@ -3094,26 +3094,43 @@ pub struct CalculationResult<'i, S: SelectValue, UPT: UserPathTracker> {
 #[cfg(test)]
 thread_local! { static FILTER_CLASSIFICATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
 
-// Classify only the first binary filter expression. Its parse span is unique within
-// the query. A fixed slot also remembers rejection across all nested subqueries.
+// Each binary comparison filter of a query is classified once, keyed by the parse span
+// of its left operand, which is unique within the query. A slot also remembers a
+// rejection, across all nested subqueries. A query with more comparisons than slots
+// evaluates the rest with the interpreter.
 #[derive(Clone, Copy, Default)]
 enum CachedComparison {
     #[default]
     Empty,
-    Unsupported,
+    Unsupported {
+        span: u32,
+    },
     Ready {
         span: u32,
         key_len: u16,
         operator: Rule,
-        rhs: i32,
+        rhs: i64,
     },
 }
+
+impl CachedComparison {
+    fn span(self) -> Option<u32> {
+        match self {
+            Self::Empty => None,
+            Self::Unsupported { span } | Self::Ready { span, .. } => Some(span),
+        }
+    }
+}
+
+/// Comparison slots per query. Four covers a filter on each of four path levels,
+/// or a filter with four `&&`/`||` comparisons, without allocating.
+const COMPARISON_SLOTS: usize = 4;
 
 #[derive(Default)]
 struct QueryCaches {
     literal: HashMap<usize, Rc<Value>>,
     regex: RegexCache,
-    comparison: CachedComparison,
+    comparisons: [CachedComparison; COMPARISON_SLOTS],
 }
 
 struct PathCalculatorData<'v, 'i, S: SelectValue, UPT: UserPathTracker> {
@@ -3743,55 +3760,80 @@ impl<'i, UPTG: UserPathTrackerGenerator> PathCalculator<'i, UPTG> {
         json: &ValueRef<'j, S>,
         data: &mut PathCalculatorData<'_, 'j, S, UPTG::PT>,
     ) -> Option<bool> {
+        /// The interpreter evaluates a leading `-` as a negation of the unsigned literal,
+        /// so `-9223372036854775808` is a float there. Mirror that, and leave any other
+        /// form (spaces after the sign, a fraction, an exponent) to the interpreter.
+        fn integer_literal(text: &str) -> Option<i64> {
+            let text = text.trim_matches(' ');
+            let (negative, digits) = match text.as_bytes().first()? {
+                b'-' => (true, &text[1..]),
+                b'+' => (false, &text[1..]),
+                _ => (false, text),
+            };
+            if digits.is_empty() || !digits.bytes().all(|c| c.is_ascii_digit()) {
+                return None;
+            }
+            let value = digits.parse::<i64>().ok()?;
+            if negative {
+                value.checked_neg()
+            } else {
+                Some(value)
+            }
+        }
         fn classify(
             left: &Pair<'_, Rule>,
+            span: u32,
             operator: Rule,
             right: &Pair<'_, Rule>,
-        ) -> Option<CachedComparison> {
+        ) -> CachedComparison {
             #[cfg(test)]
             FILTER_CLASSIFICATIONS.with(|n| n.set(n.get() + 1));
-            if !matches!(
-                operator,
-                Rule::eq | Rule::ne | Rule::le | Rule::lt | Rule::ge | Rule::gt
-            ) {
-                return None;
-            }
-            let rhs = right.as_str().trim_matches(' ').parse::<i32>().ok()?;
-            let key = left.as_str().trim_end_matches(' ').strip_prefix("@.")?;
-            if key.is_empty() || !key.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_') {
-                return None;
-            }
-            Some(CachedComparison::Ready {
-                span: u32::try_from(left.as_span().start()).ok()?,
-                key_len: u16::try_from(key.len()).ok()?,
-                operator,
-                rhs,
-            })
+            let ready = || {
+                let rhs = integer_literal(right.as_str())?;
+                let key = left.as_str().trim_end_matches(' ').strip_prefix("@.")?;
+                if key.is_empty() || !key.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_') {
+                    return None;
+                }
+                Some(CachedComparison::Ready {
+                    span,
+                    key_len: u16::try_from(key.len()).ok()?,
+                    operator,
+                    rhs,
+                })
+            };
+            ready().unwrap_or(CachedComparison::Unsupported { span })
         }
+        if !matches!(
+            operator,
+            Rule::eq | Rule::ne | Rule::le | Rule::lt | Rule::ge | Rule::gt
+        ) {
+            return None;
+        }
+        let span = u32::try_from(left.as_span().start()).ok()?;
         let cached = {
             let mut caches = data.caches.borrow_mut();
-            if matches!(caches.comparison, CachedComparison::Empty) {
-                caches.comparison =
-                    classify(left, operator, right).unwrap_or(CachedComparison::Unsupported);
+            let slot = caches
+                .comparisons
+                .iter_mut()
+                .find(|slot| slot.span().is_none_or(|s| s == span))?;
+            if matches!(slot, CachedComparison::Empty) {
+                *slot = classify(left, span, operator, right);
             }
-            caches.comparison
+            *slot
         };
         let CachedComparison::Ready {
-            span,
             key_len,
             operator,
             rhs,
+            ..
         } = cached
         else {
             return None;
         };
-        if span as usize != left.as_span().start() {
-            return None;
-        }
         let key = left.as_str().get(2..2 + usize::from(key_len))?;
         let lhs = value_ref_get_key!(json, key)
             .map_or(TermEvaluationResult::Invalid, TermEvaluationResult::Value);
-        let rhs = TermEvaluationResult::Integer(rhs.into());
+        let rhs = TermEvaluationResult::Integer(rhs);
         Some(match operator {
             Rule::eq => lhs.eq(&rhs),
             Rule::ne => lhs.ne(&rhs),
@@ -4465,7 +4507,7 @@ mod json_path_compiler_tests {
             assert_eq!(data.results.len(), 2);
             assert!(
                 matches!(
-                    data.caches.borrow().comparison,
+                    data.caches.borrow().comparisons[0],
                     CachedComparison::Ready { .. }
                 ),
                 "{path}"
@@ -4518,9 +4560,13 @@ mod json_path_compiler_tests {
             ("$.groups[*][?$.groups]", 192, 0),
             ("$.groups[*][?$.absent]", 0, 0),
             ("$.groups[*][?$.groups && $.groups]", 192, 0),
-            ("$.groups[*][?@.qty in [6,7,8]]", 192, 1),
+            // Membership is not one of the six comparisons, so it is never classified.
+            ("$.groups[*][?@.qty in [6,7,8]]", 192, 0),
             ("$.groups[*][?@.qty > 5 && @.qty in [6,7,8]]", 192, 1),
-            ("$.groups[*][?@.children[?@.v in [1,2]]]", 192, 1),
+            ("$.groups[*][?@.children[?@.v in [1,2]]]", 192, 0),
+            ("$.groups[*][?@.qty == \"7\"]", 0, 1),
+            ("$.groups[*][?@.children[?@.v > $.groups]]", 0, 1),
+            ("$.groups[*][?@.qty > 5 && @.qty < 9 && @.qty != 8]", 192, 3),
         ] {
             let query = compile(path).unwrap();
             FILTER_CLASSIFICATIONS.with(|count| count.set(0));
@@ -4530,6 +4576,129 @@ mod json_path_compiler_tests {
                 FILTER_CLASSIFICATIONS.with(std::cell::Cell::get),
                 attempts,
                 "{path}"
+            );
+        }
+    }
+
+    #[test]
+    fn every_comparison_of_a_query_is_cached() {
+        use super::{
+            CachedComparison, DummyTrackerGenerator, PTrackerGenerator, PathCalculator,
+            PathCalculatorData, ValueRef, FILTER_CLASSIFICATIONS,
+        };
+        // A rejected filter on one level no longer hides a cacheable filter on the next.
+        let item = |s: &str, ks: &[i64]| {
+            serde_json::json!({
+                "s": s,
+                "b": ks.iter().map(|k| serde_json::json!({"k": k, "v": k * 10})).collect::<Vec<_>>()
+            })
+        };
+        let doc = serde_json::json!({
+            "a": [item("x", &[0, 2, 3]), item("y", &[5]), item("x", &[1, 4])]
+        });
+        let path = r#"$.a[?@.s == "x"].b[?@.k > 1].v"#;
+        let query = compile(path).unwrap();
+        let calc = PathCalculator::<PTrackerGenerator>::create(&query);
+        let mut data = PathCalculatorData::new(ValueRef::Borrowed(&doc));
+        FILTER_CLASSIFICATIONS.with(|count| count.set(0));
+        let _ = calc.calc_internal(query.pest_root(), ValueRef::Borrowed(&doc), None, &mut data);
+        let got: Vec<_> = data.results.iter().map(|r| r.res.inner_cloned()).collect();
+        assert_eq!(got, [20, 30, 40].map(serde_json::Value::from));
+        assert_eq!(FILTER_CLASSIFICATIONS.with(std::cell::Cell::get), 2);
+        let caches = data.caches.borrow();
+        assert!(matches!(
+            caches.comparisons[0],
+            CachedComparison::Unsupported { .. }
+        ));
+        assert!(matches!(
+            caches.comparisons[1],
+            CachedComparison::Ready {
+                rhs: 1,
+                operator: super::Rule::gt,
+                ..
+            }
+        ));
+        assert!(matches!(caches.comparisons[2], CachedComparison::Empty));
+        drop(caches);
+
+        // More comparisons than slots: the rest use the interpreter, with the same result.
+        let row = serde_json::json!({"a": 1, "b": 2, "c": 3, "d": 4, "e": 5, "f": 6});
+        let doc = serde_json::json!([row, row, {"a": 1}]);
+        let query =
+            compile("$[?@.a == 1 && @.b == 2 && @.c == 3 && @.d == 4 && @.e == 5 && @.f > 5]")
+                .unwrap();
+        FILTER_CLASSIFICATIONS.with(|count| count.set(0));
+        let out = PathCalculator::<DummyTrackerGenerator>::create(&query).calc(&doc);
+        assert_eq!(out.len(), 2);
+        assert_eq!(
+            FILTER_CLASSIFICATIONS.with(std::cell::Cell::get),
+            super::COMPARISON_SLOTS
+        );
+    }
+
+    #[test]
+    fn cached_integer_comparisons_match_the_interpreter() {
+        use super::{CachedComparison, PTrackerGenerator, PathCalculator, PathCalculatorData};
+        use super::{DummyTrackerGenerator, ValueRef};
+        // A parenthesized literal is not cached, so it is evaluated by the interpreter.
+        let values = [
+            serde_json::json!(i64::MIN),
+            serde_json::json!(i64::MIN + 1),
+            serde_json::json!(-3_000_000_000_i64),
+            serde_json::json!(-1),
+            serde_json::json!(0),
+            serde_json::json!(2_147_483_648_i64),
+            serde_json::json!(3_000_000_000_i64),
+            serde_json::json!(i64::MAX),
+            serde_json::json!(u64::MAX),
+            serde_json::json!(-9.223_372_036_854_776e18),
+            serde_json::json!(3e9),
+            serde_json::json!("3000000000"),
+            serde_json::json!(null),
+        ];
+        let doc =
+            serde_json::Value::Array(values.iter().map(|v| serde_json::json!({"n": v})).collect());
+        for literal in [
+            "3000000000",
+            "-3000000000",
+            "+3000000000",
+            "2147483648",
+            "-2147483649",
+            "9223372036854775807",
+            "-9223372036854775807",
+            "-9223372036854775808",
+            "9223372036854775808",
+            "0",
+            "-0",
+        ] {
+            for op in ["==", "!=", "<", "<=", ">", ">="] {
+                let cached = format!("$[?@.n {op} {literal}].n");
+                let interpreted = format!("$[?@.n {op} ({literal})].n");
+                let run = |path: &str| {
+                    let query = compile(path).unwrap();
+                    PathCalculator::<DummyTrackerGenerator>::create(&query)
+                        .calc(&doc)
+                        .iter()
+                        .map(ValueRef::inner_cloned)
+                        .collect::<Vec<_>>()
+                };
+                assert_eq!(run(&cached), run(&interpreted), "{cached}");
+            }
+            let path = format!("$[?@.n > {literal}]");
+            let query = compile(&path).unwrap();
+            let calc = PathCalculator::<PTrackerGenerator>::create(&query);
+            let mut data = PathCalculatorData::new(ValueRef::Borrowed(&doc));
+            let _ =
+                calc.calc_internal(query.pest_root(), ValueRef::Borrowed(&doc), None, &mut data);
+            // The interpreter turns these two into floats, so they are not cached.
+            let expect_ready = !matches!(literal, "-9223372036854775808" | "9223372036854775808");
+            assert_eq!(
+                matches!(
+                    data.caches.borrow().comparisons[0],
+                    CachedComparison::Ready { .. }
+                ),
+                expect_ready,
+                "{literal}"
             );
         }
     }
