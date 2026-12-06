@@ -1003,7 +1003,7 @@ fn function_append<'i, 'j, S: SelectValue>(
         // A single matched array is appended INTO — its elements are the sequence.
         Some(TermEvaluationResult::Value(v)) if v.as_ref().get_type() == SelectValueType::Array => {
             v.as_ref().values().map_or_else(Vec::new, |it| {
-                it.map(|e| serde_json::to_value(&e).unwrap_or(Value::Null))
+                it.map(|e| serde_json::to_value(&e).unwrap_or_default())
                     .collect()
             })
         }
