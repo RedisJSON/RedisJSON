@@ -10,6 +10,7 @@
 pub use ijson::FloatType;
 use json_path::json_path::WriteStep;
 use json_path::select_value::SelectValue;
+use json_path::{compile, json_path::Query};
 use redis_module::key::KeyFlags;
 use serde_json::Number;
 use std::borrow::Borrow;
@@ -173,6 +174,16 @@ pub fn err_projection_readonly() -> RedisError {
     RedisError::Str(
         "ERR computed/projection expressions are only supported by JSON.GET/JSON.MGET/JSON.RESP",
     )
+}
+
+/// Compile `path` for a command that addresses existing nodes, rejecting a
+/// computed/projection expression (only JSON.GET/JSON.MGET/JSON.RESP evaluate those).
+pub fn compile_readonly(path: &str) -> RedisResult<Query<'_>> {
+    let query = compile(path)?;
+    if query.is_projection() {
+        return Err(err_projection_readonly());
+    }
+    Ok(query)
 }
 
 pub fn err_invalid_path_or(or: &str) -> RedisError {
