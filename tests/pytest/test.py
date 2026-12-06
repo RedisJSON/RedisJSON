@@ -687,6 +687,19 @@ def testToggleCommand(env):
     r.assertOk(r.execute_command('JSON.SET', 'test', '.', '{"foo":"bar"}'))
     r.expect('JSON.TOGGLE','test','.foo').raiseError()
 
+def testMutateCommaNamedSiblings(env):
+    # A member whose name contains a comma is a sibling, not nested under the prefix member
+    env.expect('JSON.SET', 'k', '$', '{"a":1,"a,b":2}').ok()
+    env.expect('JSON.SET', 'k', '$..*', '0').ok()
+    env.expect('JSON.GET', 'k', '$').equal('[{"a":0,"a,b":0}]')
+    env.expect('JSON.DEL', 'k', '$..*').equal(2)
+    env.expect('EXISTS', 'k').equal(0)
+
+    # Real nesting is still collapsed to the top-most ancestor
+    env.expect('JSON.SET', 'k', '$', '{"a":{"b":1},"a,b":2}').ok()
+    env.expect('JSON.DEL', 'k', '$..*').equal(2)
+    env.expect('EXISTS', 'k').equal(0)
+
 def testDelCommand(env):
     """Test REJSON.DEL command"""
     r = env
