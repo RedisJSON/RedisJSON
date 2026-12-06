@@ -183,6 +183,22 @@ def testSetGetWholeBasicDocumentShouldBeEqual(env):
     r.assertExists('test')
     r.assertEqual(json.dumps(json.loads(r.execute_command('JSON.GET', 'test'))), data)
 
+def testCompactRootGetReplyBytes(env):
+    for doc in ('null', 'true', '[]', '{}', '[1,256,-2]', '[18446744073709551615]',
+                r'"0123456789abcdef\ntrailing"', r'{"s":"a\"b\n","n":1.5}'):
+        env.expect('JSON.SET', 'root', '$', doc).ok()
+        env.expect('JSON.GET', 'root').equal(doc)
+        env.expect('JSON.GET', 'root', '.').equal(doc)
+        env.expect('JSON.GET', 'root', '$').equal('[' + doc + ']')
+
+    env.expect('JSON.GET', 'root', 'SPACE', ' ', '$').equal(r'[{"s": "a\"b\n","n": 1.5}]')
+    env.expect('JSON.GET', 'root', '$.missing').equal('[]')
+    env.expect('JSON.GET', 'root', '$.n').equal('[1.5]')
+
+    env.expect('JSON.SET', 'root', '$', '[1.5,-2.25,3.0]', 'FPHA', 'FP16').ok()
+    env.expect('JSON.GET', 'root', '$').equal('[[1.5,-2.25,3.0]]')
+
+
 def testSetBehaviorModifyingSubcommands(env):
     """Test JSON.SET's NX and XX subcommands"""
     r = env
@@ -855,7 +871,7 @@ def testClearScalar(env):
     r.assertEqual(r.execute_command('JSON.GET', 'test', '$.int'), '[0]')
 
     r.assertEqual(r.execute_command('JSON.CLEAR', 'test', '$.num'), 1)
-    r.assertEqual(r.execute_command('JSON.GET', 'test', '$.num'), '[0]')
+    r.assertEqual(r.execute_command('JSON.GET', 'test', '$.num'), '[0.0]')
 
     r.assertEqual(r.execute_command('JSON.CLEAR', 'test', '$..a'), 1)
     r.assertEqual(r.execute_command('JSON.GET', 'test', '$..a'), '[0]')
@@ -870,6 +886,17 @@ def testClearScalar(env):
 
     # Do not clear null scalar
     r.assertEqual(r.execute_command('JSON.CLEAR', 'test', '$.NoneType'), 0)
+
+
+def testClearPreservesNumericType(env):
+    for delta, expected in [('6', '0'), ('-6', '0'), ('6.2', '0.0')]:
+        for initial, path in [('4', '.'), ('{"field":4}', '.field')]:
+            env.expect('JSON.SET', 'test', '.', initial).ok()
+            env.cmd('JSON.NUMINCRBY', 'test', path, delta)
+            env.expect('JSON.CLEAR', 'test', path).equal(1)
+            env.expect('JSON.GET', 'test', path).equal(expected)
+            env.expect('JSON.CLEAR', 'test', path).equal(0)
+            env.expect('JSON.GET', 'test', path).equal(expected)
 
 
 def testArrayCRUD(env):
@@ -1929,6 +1956,16 @@ def testFilterNegation(env):
     r.expect('JSON.GET', 'doc', '$[?!@.a && @.b]').equal('[{"b":2}]')
     # !(@.a || @.b)
     r.expect('JSON.GET', 'doc', '$[?!(@.a || @.b)]').equal('[{"c":3}]')
+
+def testStaticPathEdgeCases(env):
+    # Overflowing indexes saturate, as in the full path parser.
+    r = env
+    r.expect('JSON.SET', 'doc', '$', json.dumps({"arr": [1, 2], "a": 1, " a": 2})).ok()
+    r.expect('JSON.GET', 'doc', '$.arr[99999999999999999999]').equal('[]')
+    r.expect('JSON.GET', 'doc', '$.arr[-99999999999999999999]').equal('[1]')
+    # The parser skips whitespace after an opening quote: `[" a"]` names the key `a`.
+    r.expect('JSON.GET', 'doc', '$[" a"]').equal('[1]')
+    r.expect('JSON.GET', 'doc', "$[' a']").equal('[1]')
 
 def testFilterFunctions(env):
     # Test RFC 9535 filter functions: length, count, value, match, search
