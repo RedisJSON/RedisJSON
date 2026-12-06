@@ -1957,6 +1957,56 @@ def testFilterNegation(env):
     # !(@.a || @.b)
     r.expect('JSON.GET', 'doc', '$[?!(@.a || @.b)]').equal('[{"c":3}]')
 
+def testFilterSingularOperands(env):
+    # Reusing a direct field/integer comparison must preserve selection and
+    # compose with general predicates such as a root-relative operand.
+    r = env
+    doc = {
+        "t": 2, "on": True,
+        "rows": [
+            {"id": 0, "k": 1, "name": "ab", "f": 1.5, "n": None, "s": "a\"b", "v": [1, 2], "x": 1},
+            {"id": 1, "k": 2, "name": "cd", "f": 2.5, "v": {"0": 1}, "y": 1, "d": {"x": 2}},
+            {"id": 2, "k": 3, "name": "ab", "n": 0, "s": "ab", "v": [3]},
+        ],
+        "one": [{"id": 0, "k": 1}],
+    }
+    r.expect('JSON.SET', 'doc', '$', json.dumps(doc)).ok()
+    cases = [
+        ('@["name"] == "ab"', [0, 2]),
+        ("@['x','y']", [0, 1]),
+        ('@.v[0] == 1', [0]),
+        ('@.v[-1] == 3', [2]),
+        ('@.v[-1] == 2', [0]),
+        ('@.v[0,1]', [0, 2]),
+        ('@..x', [0, 1]),
+        ('@.f == 1.5', [0]),
+        ('@.n == null', [0]),
+        ('@.s == "a\\"b"', [0]),
+        ('@.k <= 2', [0, 1]),
+        ('@.k != 2', [0, 2]),
+        ('@.s =~ "^a"', [0, 2]),
+        ('!(@.k == $.t)', [0, 2]),
+        ('@.k >= 2 && !@.n || @.k < 2', [0, 1]),
+        ('@.k > 2', [2]),
+        ('@.k + 1 == 2', [0]),
+        ('@.k * 2 == 4', [1]),
+        ('-@.k == -3', [2]),
+        ('(@.k == 1 || @.k == 3) && @.name == "ab"', [0, 2]),
+        ('true', [0, 1, 2]),
+        ('false', []),
+    ]
+    for filt, ids in cases:
+        for path in ['$.rows[?{}].id'.format(filt),
+                     '$.rows[?({}) && $.on].id'.format(filt),
+                     '$.rows[?!$.missing && ({})].id'.format(filt)]:
+            r.assertEqual(json.loads(r.execute_command('JSON.GET', 'doc', path)), ids, message=path)
+    # A single candidate is evaluated directly.
+    r.expect('JSON.GET', 'doc', '$.one[?@.k == 1].id').equal('[0]')
+    r.expect('JSON.GET', 'doc', '$.one[?@.k == 2].id').equal('[]')
+    # Commands that track the matched paths.
+    r.expect('JSON.NUMINCRBY', 'doc', '$.rows[?@.k > 2].k', 1).equal('[4]')
+    r.expect('JSON.NUMINCRBY', 'doc', '$.rows[?@.k > $.t].k', -1).equal('[3]')
+
 def testStaticPathEdgeCases(env):
     # Overflowing indexes saturate, as in the full path parser.
     r = env

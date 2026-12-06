@@ -16,8 +16,8 @@ use crate::defrag::defrag_info;
 use crate::formatter::ReplyFormatOptions;
 use crate::key_value::KeyValue;
 use crate::manager::{
-    err_invalid_path, err_invalid_path_or, err_projection_readonly, Manager, NumOp, ReadHolder,
-    UpdateInfo, WriteHolder, ERR_RECURSION_LIMIT_EXCEEDED,
+    compile_readonly, err_invalid_path, err_invalid_path_or, err_projection_readonly, Manager,
+    NumOp, ReadHolder, UpdateInfo, WriteHolder, ERR_RECURSION_LIMIT_EXCEEDED,
 };
 use crate::redisjson::{Format, Path, ReplyFormat, SetOptions, JSON_ROOT_PATH};
 use ijson::FloatType;
@@ -31,7 +31,9 @@ use std::mem;
 use std::str::FromStr;
 
 use json_path::json_path::WriteStep;
-use json_path::{calc_once_with_paths, compile, json_path::Query, json_path::UserPathTracker};
+use json_path::{
+    calc_once, calc_once_with_paths, compile, json_path::Query, json_path::UserPathTracker,
+};
 
 use serde_json::{Number, Value};
 
@@ -256,10 +258,7 @@ pub fn json_exist_command_impl<M: Manager>(
     let key = args.next_arg()?;
     let path = Path::new(args.next_str()?);
     args.done()?;
-    let query = compile(path.get_path())?;
-    if query.is_projection() {
-        return Err(err_projection_readonly());
-    }
+    let query = compile_readonly(path.get_path())?;
     let key = manager.open_key_read(ctx, &key)?;
     let exists = match key.get_value()? {
         Some(value) => json_path::exists(query, value),
@@ -992,9 +991,7 @@ pub fn json_mset_command_impl<M: Manager>(
             // Earlier triplets may create this key or change what the path
             // matches. Validate syntax and projections now; resolve targets
             // in pass two, where an unapplied triplet contributes a nil reply.
-            if compile(path.get_path())?.is_projection() {
-                return Err(err_projection_readonly());
-            }
+            compile_readonly(path.get_path())?;
             Vec::new()
         } else if let Some(existing) = key_value {
             if create_intermediates {
@@ -1219,13 +1216,7 @@ fn find_paths<T: SelectValue, F: Fn(&ValueRef<'_, T>) -> bool>(
     doc: &T,
     f: F,
 ) -> RedisResult<Vec<Vec<String>>> {
-    let query = match compile(path) {
-        Ok(q) => q,
-        Err(e) => return Err(RedisError::String(e.to_string())),
-    };
-    if query.is_projection() {
-        return Err(err_projection_readonly());
-    }
+    let query = compile_readonly(path)?;
     Ok(find_paths_compiled(query, doc, f))
 }
 
@@ -1247,13 +1238,7 @@ fn get_all_values_and_paths<'a, T: SelectValue>(
     path: &str,
     doc: &'a T,
 ) -> RedisResult<Vec<(ValueRef<'a, T>, Vec<String>)>> {
-    let query = match compile(path) {
-        Ok(q) => q,
-        Err(e) => return Err(RedisError::String(e.to_string())),
-    };
-    if query.is_projection() {
-        return Err(err_projection_readonly());
-    }
+    let query = compile_readonly(path)?;
     Ok(values_and_paths(query, doc))
 }
 
@@ -1283,20 +1268,6 @@ where
         .collect()
 }
 
-/// Returns a Vec of Values with `None` for Values that do not match the filter
-fn filter_values<T: SelectValue, F>(
-    values_and_paths: Vec<(ValueRef<'_, T>, Vec<String>)>,
-    f: F,
-) -> Vec<Option<ValueRef<'_, T>>>
-where
-    F: Fn(ValueRef<'_, T>) -> bool,
-{
-    values_and_paths
-        .into_iter()
-        .map(|(v, _)| f(v.clone()).then_some(v))
-        .collect()
-}
-
 /// The concrete path of every match of a compiled plain path, with `None` for a match
 /// that `f` rejects.
 fn find_all_paths_compiled<T: SelectValue, F>(
@@ -1318,11 +1289,13 @@ fn find_all_values<'a, T: SelectValue, F>(
 where
     F: Fn(ValueRef<'_, T>) -> bool,
 {
-    let res = get_all_values_and_paths(path, doc)?;
-    match res.is_empty() {
-        false => Ok(filter_values(res, f)),
-        _ => Ok(vec![]),
-    }
+    // The callers reply with the values only, so evaluate without path tracking:
+    // no concrete path is built (and dropped) per match.
+    let query = compile_readonly(path)?;
+    Ok(calc_once(query, doc)
+        .into_iter()
+        .map(|v| f(v.clone()).then_some(v))
+        .collect())
 }
 
 fn to_json_value<T>(values: Vec<Option<T>>, none_value: Value) -> Vec<Value>
