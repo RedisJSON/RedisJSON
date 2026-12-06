@@ -2037,21 +2037,53 @@ pub struct CalculationResult<'i, S: SelectValue, UPT: UserPathTracker> {
     pub path_tracker: Option<UPT>,
 }
 
+#[cfg(test)]
+thread_local! { static FILTER_CLASSIFICATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+
+// Each binary comparison filter of a query is classified once, keyed by the parse span
+// of its left operand, which is unique within the query. A slot also remembers a
+// rejection, across all nested subqueries. A query with more comparisons than slots
+// evaluates the rest with the interpreter.
+#[derive(Clone, Copy, Default)]
+enum CachedComparison {
+    #[default]
+    Empty,
+    Unsupported {
+        span: u32,
+    },
+    Ready {
+        span: u32,
+        key_len: u16,
+        operator: Rule,
+        rhs: i64,
+    },
+}
+
+impl CachedComparison {
+    fn span(self) -> Option<u32> {
+        match self {
+            Self::Empty => None,
+            Self::Unsupported { span } | Self::Ready { span, .. } => Some(span),
+        }
+    }
+}
+
+/// Comparison slots per query. Four covers a filter on each of four path levels,
+/// or a filter with four `&&`/`||` comparisons, without allocating.
+const COMPARISON_SLOTS: usize = 4;
+
+#[derive(Default)]
+struct QueryCaches {
+    literal: HashMap<usize, Rc<Value>>,
+    regex: RegexCache,
+    comparisons: [CachedComparison; COMPARISON_SLOTS],
+}
+
 struct PathCalculatorData<'v, 'i, S: SelectValue, UPT: UserPathTracker> {
     results: Vec<CalculationResult<'i, S, UPT>>,
     visitor: Option<&'v mut dyn FnMut(CalculationResult<'i, S, UPT>) -> ControlFlow<()>>,
     root: ValueRef<'i, S>,
-    /// Per-query compiled-regex cache (see `RegexCache`). Shared (via `Rc<RefCell<_>>`)
-    /// with the data of every `@`/`$` subquery so a constant pattern inside a nested
-    /// filter is compiled once per query, not once per outer element. Dropped when the
-    /// last reference — the top-level query data — ends.
-    regex_cache: Rc<RefCell<RegexCache>>,
-    /// Per-query materialized literal cache, keyed by the literal's parse span start.
-    /// Shared with subquery data like `regex_cache`, so a constant literal (e.g. the array
-    /// in `$.a[?@.b[?@ in [1,2,3]]]`) is built once per query rather than once per outer
-    /// element. The parse span is stable across the whole query, so the key is unique
-    /// query-wide even when the same cache is reused across subqueries.
-    literal_cache: Rc<RefCell<HashMap<usize, Rc<Value>>>>,
+    caches: Rc<RefCell<QueryCaches>>,
     /// Root operands are invariant only within this context; `@` subqueries change the root.
     /// multi-match cache hits clone the vector; share it if copying becomes a bottleneck.
     /// Enabled only for multi-candidate filters; single-use projections cannot reuse it.
@@ -2089,25 +2121,19 @@ impl<'v, 'i, S: SelectValue, UPT: UserPathTracker> PathCalculatorData<'v, 'i, S,
             results: Vec::new(),
             visitor: None,
             root,
-            regex_cache: Rc::new(RefCell::new(RegexCache::default())),
-            literal_cache: Rc::new(RefCell::new(HashMap::new())),
+            caches: Rc::new(RefCell::new(QueryCaches::default())),
             root_cache: None,
         }
     }
 
     /// A subquery context rooted at `root` that reuses the parent query's constant caches
     /// (literals + regexes). Results start empty; only the caches are shared.
-    fn new_sharing(
-        root: ValueRef<'i, S>,
-        regex_cache: Rc<RefCell<RegexCache>>,
-        literal_cache: Rc<RefCell<HashMap<usize, Rc<Value>>>>,
-    ) -> Self {
+    fn new_sharing(root: ValueRef<'i, S>, caches: Rc<RefCell<QueryCaches>>) -> Self {
         PathCalculatorData {
             results: Vec::new(),
             visitor: None,
             root,
-            regex_cache,
-            literal_cache,
+            caches,
             root_cache: None,
         }
     }
@@ -2440,8 +2466,9 @@ impl<'i, UPTG: UserPathTrackerGenerator> PathCalculator<'i, UPTG> {
             Rule::array_literal | Rule::object_literal => {
                 let key = term.as_span().start();
                 let literal = calc_data
-                    .literal_cache
+                    .caches
                     .borrow_mut()
+                    .literal
                     .entry(key)
                     .or_insert_with(|| Rc::new(build_literal(term)))
                     .clone();
@@ -2454,7 +2481,7 @@ impl<'i, UPTG: UserPathTrackerGenerator> PathCalculator<'i, UPTG> {
                 for arg in inner {
                     args.push(self.evaluate_single_term(arg, json.clone(), calc_data));
                 }
-                eval_function(name, args, &mut calc_data.regex_cache.borrow_mut())
+                eval_function(name, args, &mut calc_data.caches.borrow_mut().regex)
             }
             Rule::string_value | Rule::string_value_escape_1 | Rule::string_value_escape_2 => {
                 match unescape_string_value(term) {
@@ -2464,11 +2491,8 @@ impl<'i, UPTG: UserPathTrackerGenerator> PathCalculator<'i, UPTG> {
             }
             Rule::from_current => match term.into_inner().next() {
                 Some(term) => {
-                    let mut calc_data = PathCalculatorData::new_sharing(
-                        json.clone(),
-                        calc_data.regex_cache.clone(),
-                        calc_data.literal_cache.clone(),
-                    );
+                    let mut calc_data =
+                        PathCalculatorData::new_sharing(json.clone(), calc_data.caches.clone());
                     let _ = self.calc_internal(term.into_inner(), json, None, &mut calc_data);
                     Self::results_to_term(calc_data.results)
                 }
@@ -2488,8 +2512,7 @@ impl<'i, UPTG: UserPathTrackerGenerator> PathCalculator<'i, UPTG> {
                 }
                 let mut new_calc_data = PathCalculatorData::new_sharing(
                     calc_data.root.clone(),
-                    calc_data.regex_cache.clone(),
-                    calc_data.literal_cache.clone(),
+                    calc_data.caches.clone(),
                 );
                 let _ = self.calc_internal(
                     term.into_inner(),
@@ -2616,7 +2639,7 @@ impl<'i, UPTG: UserPathTrackerGenerator> PathCalculator<'i, UPTG> {
         for method in methods {
             // The terminal `~` operator is the alias for `keys()`.
             if method.as_rule() == Rule::get_keys_op {
-                acc = eval_function(FN_KEYS, vec![acc], &mut calc_data.regex_cache.borrow_mut());
+                acc = eval_function(FN_KEYS, vec![acc], &mut calc_data.caches.borrow_mut().regex);
                 continue;
             }
             let mut mi = method.into_inner();
@@ -2626,7 +2649,7 @@ impl<'i, UPTG: UserPathTrackerGenerator> PathCalculator<'i, UPTG> {
             for arg in mi {
                 args.push(self.evaluate_arith_operand(arg, json.clone(), calc_data));
             }
-            acc = eval_function(name, args, &mut calc_data.regex_cache.borrow_mut());
+            acc = eval_function(name, args, &mut calc_data.caches.borrow_mut().regex);
         }
         acc
     }
@@ -2674,11 +2697,7 @@ impl<'i, UPTG: UserPathTrackerGenerator> PathCalculator<'i, UPTG> {
             ControlFlow::Break(())
         };
         {
-            let mut data = PathCalculatorData::new_sharing(
-                root.clone(),
-                calc_data.regex_cache.clone(),
-                calc_data.literal_cache.clone(),
-            );
+            let mut data = PathCalculatorData::new_sharing(root.clone(), calc_data.caches.clone());
             data.visitor = Some(&mut visit);
             let _ = self.calc_internal(path.into_inner(), root, None, &mut data);
         }
@@ -2688,6 +2707,100 @@ impl<'i, UPTG: UserPathTrackerGenerator> PathCalculator<'i, UPTG> {
             calc_data.cache_root_result(key, &first);
         }
         exists
+    }
+
+    // Keep comparison classification out of the recursive interpreter's frame.
+    #[inline(never)]
+    fn cached_comparison<'j: 'i, S: SelectValue>(
+        left: &Pair<'i, Rule>,
+        operator: Rule,
+        right: &Pair<'i, Rule>,
+        json: &ValueRef<'j, S>,
+        data: &mut PathCalculatorData<'_, 'j, S, UPTG::PT>,
+    ) -> Option<bool> {
+        /// The interpreter evaluates a leading `-` as a negation of the unsigned literal,
+        /// so `-9223372036854775808` is a float there. Mirror that, and leave any other
+        /// form (spaces after the sign, a fraction, an exponent) to the interpreter.
+        fn integer_literal(text: &str) -> Option<i64> {
+            let text = text.trim_matches(' ');
+            let (negative, digits) = match text.as_bytes().first()? {
+                b'-' => (true, &text[1..]),
+                b'+' => (false, &text[1..]),
+                _ => (false, text),
+            };
+            if digits.is_empty() || !digits.bytes().all(|c| c.is_ascii_digit()) {
+                return None;
+            }
+            let value = digits.parse::<i64>().ok()?;
+            if negative {
+                value.checked_neg()
+            } else {
+                Some(value)
+            }
+        }
+        fn classify(
+            left: &Pair<'_, Rule>,
+            span: u32,
+            operator: Rule,
+            right: &Pair<'_, Rule>,
+        ) -> CachedComparison {
+            #[cfg(test)]
+            FILTER_CLASSIFICATIONS.with(|n| n.set(n.get() + 1));
+            let ready = || {
+                let rhs = integer_literal(right.as_str())?;
+                let key = left.as_str().trim_end_matches(' ').strip_prefix("@.")?;
+                if key.is_empty() || !key.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_') {
+                    return None;
+                }
+                Some(CachedComparison::Ready {
+                    span,
+                    key_len: u16::try_from(key.len()).ok()?,
+                    operator,
+                    rhs,
+                })
+            };
+            ready().unwrap_or(CachedComparison::Unsupported { span })
+        }
+        if !matches!(
+            operator,
+            Rule::eq | Rule::ne | Rule::le | Rule::lt | Rule::ge | Rule::gt
+        ) {
+            return None;
+        }
+        let span = u32::try_from(left.as_span().start()).ok()?;
+        let cached = {
+            let mut caches = data.caches.borrow_mut();
+            let slot = caches
+                .comparisons
+                .iter_mut()
+                .find(|slot| slot.span().is_none_or(|s| s == span))?;
+            if matches!(slot, CachedComparison::Empty) {
+                *slot = classify(left, span, operator, right);
+            }
+            *slot
+        };
+        let CachedComparison::Ready {
+            key_len,
+            operator,
+            rhs,
+            ..
+        } = cached
+        else {
+            return None;
+        };
+        let key = left.as_str().get(2..2 + usize::from(key_len))?;
+        let lhs = value_ref_get_key!(json, key)
+            .map_or(TermEvaluationResult::Invalid, TermEvaluationResult::Value);
+        let rhs = TermEvaluationResult::Integer(rhs);
+        Some(match operator {
+            Rule::eq => lhs.eq(&rhs),
+            Rule::ne => lhs.ne(&rhs),
+            Rule::le => lhs.le(&rhs),
+            Rule::lt => lhs.lt(&rhs),
+            Rule::ge => lhs.ge(&rhs),
+            Rule::gt => lhs.gt(&rhs),
+            _ => return None,
+        })
     }
 
     fn evaluate_single_filter<'j: 'i, S: SelectValue>(
@@ -2709,8 +2822,6 @@ impl<'i, UPTG: UserPathTrackerGenerator> PathCalculator<'i, UPTG> {
                 return self.path_exists(path, json, calc_data);
             }
         }
-        let term1_val = self.evaluate_arith_expr(term1, json.clone(), calc_data);
-        trace_user_data!("evaluate_single_filter term1_val {:?}", &term1_val);
         if let Some(op) = op {
             trace!("evaluate_single_filter op {:?}", &op);
             let Some(term2) = curr.next() else {
@@ -2718,6 +2829,13 @@ impl<'i, UPTG: UserPathTrackerGenerator> PathCalculator<'i, UPTG> {
                 return false;
             };
             trace_user_data!("evaluate_single_filter term2 {:?}", &term2);
+            if let Some(result) =
+                Self::cached_comparison(&term1, op.as_rule(), &term2, &json, calc_data)
+            {
+                return result;
+            }
+            let term1_val = self.evaluate_arith_expr(term1, json.clone(), calc_data);
+            trace_user_data!("evaluate_single_filter term1_val {:?}", &term1_val);
             let term2_val = self.evaluate_arith_expr(term2, json, calc_data);
             trace_user_data!("evaluate_single_filter term2_val {:?}", &term2_val);
             match op.as_rule() {
@@ -2727,7 +2845,7 @@ impl<'i, UPTG: UserPathTrackerGenerator> PathCalculator<'i, UPTG> {
                 Rule::le => term1_val.le(&term2_val),
                 Rule::eq => term1_val.eq(&term2_val),
                 Rule::ne => term1_val.ne(&term2_val),
-                Rule::re => term1_val.re(&term2_val, &mut calc_data.regex_cache.borrow_mut()),
+                Rule::re => term1_val.re(&term2_val, &mut calc_data.caches.borrow_mut().regex),
                 Rule::in_op => term1_val.member_of(&term2_val),
                 // `nin` is the strict negation of `in`: a non-array / absent RHS makes
                 // `in` false, so `nin` is true.
@@ -2751,7 +2869,7 @@ impl<'i, UPTG: UserPathTrackerGenerator> PathCalculator<'i, UPTG> {
             // value; any other present value is truthy (existence), `Invalid` is false.
             // A synthesized list (`keys()`/`~`/`append()`) exists iff it is non-empty, so
             // `?(@.obj.keys())` means "obj has at least one key".
-            match term1_val {
+            match self.evaluate_arith_expr(term1, json, calc_data) {
                 TermEvaluationResult::Bool(b) => b,
                 TermEvaluationResult::Results(vs) => !vs.is_empty(),
                 other => !matches!(other, TermEvaluationResult::Invalid),
@@ -3113,6 +3231,29 @@ mod json_path_compiler_tests {
     use crate::json_path::JsonPathToken;
 
     #[test]
+    fn simple_comparison_is_reused_with_or_without_spaces() {
+        use super::{
+            CachedComparison, PTrackerGenerator, PathCalculator, PathCalculatorData, ValueRef,
+        };
+        let doc = serde_json::json!({"items": [{"qty": 1}, {"qty": 9}, {"qty": 7}]});
+        for path in ["$.items[?@.qty > 5].qty", "$.items[?(@.qty>5)].qty"] {
+            let query = compile(path).unwrap();
+            let calc = PathCalculator::<PTrackerGenerator>::create(&query);
+            let mut data = PathCalculatorData::new(ValueRef::Borrowed(&doc));
+            let _ =
+                calc.calc_internal(query.pest_root(), ValueRef::Borrowed(&doc), None, &mut data);
+            assert_eq!(data.results.len(), 2);
+            assert!(
+                matches!(
+                    data.caches.borrow().comparisons[0],
+                    CachedComparison::Ready { .. }
+                ),
+                "{path}"
+            );
+        }
+    }
+
+    #[test]
     fn root_operand_cache_is_reserved_for_repeated_filters() {
         use super::{PTrackerGenerator, PathCalculator, PathCalculatorData, ValueRef};
 
@@ -3144,6 +3285,257 @@ mod json_path_compiler_tests {
                 );
             }
             assert_eq!(data.root_cache.iter().count() != 0, cached, "{path}");
+        }
+    }
+
+    #[test]
+    fn unsupported_filters_are_classified_once_across_subqueries() {
+        use super::{DummyTrackerGenerator, PathCalculator, FILTER_CLASSIFICATIONS};
+        let row = serde_json::json!({"qty": 7, "children": [{"v": 1}, {"v": 2}, {"v": 3}]});
+        let group = serde_json::json!([row, row, row]);
+        let doc = serde_json::json!({"groups": vec![group; 64]});
+        for (path, expected, attempts) in [
+            ("$.groups[*][?$.groups]", 192, 0),
+            ("$.groups[*][?$.absent]", 0, 0),
+            ("$.groups[*][?$.groups && $.groups]", 192, 0),
+            // Membership is not one of the six comparisons, so it is never classified.
+            ("$.groups[*][?@.qty in [6,7,8]]", 192, 0),
+            ("$.groups[*][?@.qty > 5 && @.qty in [6,7,8]]", 192, 1),
+            ("$.groups[*][?@.children[?@.v in [1,2]]]", 192, 0),
+            ("$.groups[*][?@.qty == \"7\"]", 0, 1),
+            ("$.groups[*][?@.children[?@.v > $.groups]]", 0, 1),
+            ("$.groups[*][?@.qty > 5 && @.qty < 9 && @.qty != 8]", 192, 3),
+        ] {
+            let query = compile(path).unwrap();
+            FILTER_CLASSIFICATIONS.with(|count| count.set(0));
+            let out = PathCalculator::<DummyTrackerGenerator>::create(&query).calc(&doc);
+            assert_eq!(out.len(), expected, "{path}");
+            assert_eq!(
+                FILTER_CLASSIFICATIONS.with(std::cell::Cell::get),
+                attempts,
+                "{path}"
+            );
+        }
+    }
+
+    #[test]
+    fn every_comparison_of_a_query_is_cached() {
+        use super::{
+            CachedComparison, DummyTrackerGenerator, PTrackerGenerator, PathCalculator,
+            PathCalculatorData, ValueRef, FILTER_CLASSIFICATIONS,
+        };
+        // A rejected filter on one level no longer hides a cacheable filter on the next.
+        let item = |s: &str, ks: &[i64]| {
+            serde_json::json!({
+                "s": s,
+                "b": ks.iter().map(|k| serde_json::json!({"k": k, "v": k * 10})).collect::<Vec<_>>()
+            })
+        };
+        let doc = serde_json::json!({
+            "a": [item("x", &[0, 2, 3]), item("y", &[5]), item("x", &[1, 4])]
+        });
+        let path = r#"$.a[?@.s == "x"].b[?@.k > 1].v"#;
+        let query = compile(path).unwrap();
+        let calc = PathCalculator::<PTrackerGenerator>::create(&query);
+        let mut data = PathCalculatorData::new(ValueRef::Borrowed(&doc));
+        FILTER_CLASSIFICATIONS.with(|count| count.set(0));
+        let _ = calc.calc_internal(query.pest_root(), ValueRef::Borrowed(&doc), None, &mut data);
+        let got: Vec<_> = data.results.iter().map(|r| r.res.inner_cloned()).collect();
+        assert_eq!(got, [20, 30, 40].map(serde_json::Value::from));
+        assert_eq!(FILTER_CLASSIFICATIONS.with(std::cell::Cell::get), 2);
+        let caches = data.caches.borrow();
+        assert!(matches!(
+            caches.comparisons[0],
+            CachedComparison::Unsupported { .. }
+        ));
+        assert!(matches!(
+            caches.comparisons[1],
+            CachedComparison::Ready {
+                rhs: 1,
+                operator: super::Rule::gt,
+                ..
+            }
+        ));
+        assert!(matches!(caches.comparisons[2], CachedComparison::Empty));
+        drop(caches);
+
+        // More comparisons than slots: the rest use the interpreter, with the same result.
+        let row = serde_json::json!({"a": 1, "b": 2, "c": 3, "d": 4, "e": 5, "f": 6});
+        let doc = serde_json::json!([row, row, {"a": 1}]);
+        let query =
+            compile("$[?@.a == 1 && @.b == 2 && @.c == 3 && @.d == 4 && @.e == 5 && @.f > 5]")
+                .unwrap();
+        FILTER_CLASSIFICATIONS.with(|count| count.set(0));
+        let out = PathCalculator::<DummyTrackerGenerator>::create(&query).calc(&doc);
+        assert_eq!(out.len(), 2);
+        assert_eq!(
+            FILTER_CLASSIFICATIONS.with(std::cell::Cell::get),
+            super::COMPARISON_SLOTS
+        );
+    }
+
+    #[test]
+    fn cached_integer_comparisons_match_the_interpreter() {
+        use super::{CachedComparison, PTrackerGenerator, PathCalculator, PathCalculatorData};
+        use super::{DummyTrackerGenerator, ValueRef};
+        // A parenthesized literal is not cached, so it is evaluated by the interpreter.
+        let values = [
+            serde_json::json!(i64::MIN),
+            serde_json::json!(i64::MIN + 1),
+            serde_json::json!(-3_000_000_000_i64),
+            serde_json::json!(-1),
+            serde_json::json!(0),
+            serde_json::json!(2_147_483_648_i64),
+            serde_json::json!(3_000_000_000_i64),
+            serde_json::json!(i64::MAX),
+            serde_json::json!(u64::MAX),
+            serde_json::json!(-9.223_372_036_854_776e18),
+            serde_json::json!(3e9),
+            serde_json::json!("3000000000"),
+            serde_json::json!(null),
+        ];
+        let doc =
+            serde_json::Value::Array(values.iter().map(|v| serde_json::json!({"n": v})).collect());
+        for literal in [
+            "3000000000",
+            "-3000000000",
+            "+3000000000",
+            "2147483648",
+            "-2147483649",
+            "9223372036854775807",
+            "-9223372036854775807",
+            "-9223372036854775808",
+            "9223372036854775808",
+            "0",
+            "-0",
+        ] {
+            for op in ["==", "!=", "<", "<=", ">", ">="] {
+                let cached = format!("$[?@.n {op} {literal}].n");
+                let interpreted = format!("$[?@.n {op} ({literal})].n");
+                let run = |path: &str| {
+                    let query = compile(path).unwrap();
+                    PathCalculator::<DummyTrackerGenerator>::create(&query)
+                        .calc(&doc)
+                        .iter()
+                        .map(ValueRef::inner_cloned)
+                        .collect::<Vec<_>>()
+                };
+                assert_eq!(run(&cached), run(&interpreted), "{cached}");
+            }
+            let path = format!("$[?@.n > {literal}]");
+            let query = compile(&path).unwrap();
+            let calc = PathCalculator::<PTrackerGenerator>::create(&query);
+            let mut data = PathCalculatorData::new(ValueRef::Borrowed(&doc));
+            let _ =
+                calc.calc_internal(query.pest_root(), ValueRef::Borrowed(&doc), None, &mut data);
+            // The interpreter turns these two into floats, so they are not cached.
+            let expect_ready = !matches!(literal, "-9223372036854775808" | "9223372036854775808");
+            assert_eq!(
+                matches!(
+                    data.caches.borrow().comparisons[0],
+                    CachedComparison::Ready { .. }
+                ),
+                expect_ready,
+                "{literal}"
+            );
+        }
+    }
+
+    #[test]
+    fn tiny_containers_reuse_one_leaf_across_the_query() {
+        use super::{DummyTrackerGenerator, PathCalculator, FILTER_CLASSIFICATIONS};
+        let row = serde_json::json!([{"qty": 7}, {"qty": 3}]);
+        let doc = serde_json::Value::Array(vec![row; 64]);
+        let query = compile("$[*][?@.qty > 5 && @.qty in [6,7,8]]").unwrap();
+        FILTER_CLASSIFICATIONS.with(|count| count.set(0));
+        assert_eq!(
+            PathCalculator::<DummyTrackerGenerator>::create(&query)
+                .calc(&doc)
+                .len(),
+            64
+        );
+        assert_eq!(FILTER_CLASSIFICATIONS.with(std::cell::Cell::get), 1);
+    }
+
+    #[test]
+    fn root_operand_cache_survives_a_cached_leaf() {
+        use super::{PTrackerGenerator, PathCalculator, PathCalculatorData, ValueRef};
+
+        // A multi-candidate filter enables the `$` operand cache for the rest of the query,
+        // also when its first comparison is cached: the later filter sees one candidate per
+        // container, so it cannot enable the cache itself.
+        crate::json_node::setup_ijson_tests();
+        for value in [serde_json::json!(true), serde_json::json!(1)] {
+            let doc: ijson::IValue = serde_json::from_value(serde_json::json!({
+                "featured": "s1",
+                "orders": [
+                    {"open": value, "lines": [{"sku": "s0"}]},
+                    {"open": value, "lines": [{"sku": "s1"}]},
+                    {"open": value, "lines": [{"sku": "s1"}]}
+                ]
+            }))
+            .unwrap();
+            let path = format!("$.orders[?@.open == {value}].lines[?@.sku == $.featured].sku");
+            let query = compile(&path).unwrap();
+            let calculator = PathCalculator::<PTrackerGenerator>::create(&query);
+            let mut data = PathCalculatorData::new(ValueRef::Borrowed(&doc));
+            let _ = calculator.calc_internal(
+                query.pest_root(),
+                ValueRef::Borrowed(&doc),
+                None,
+                &mut data,
+            );
+            assert_eq!(data.results.len(), 2);
+            assert_eq!(data.root_cache.as_ref().map(|cache| cache.len()), Some(1));
+        }
+    }
+
+    #[test]
+    fn signed_numeric_filter_literals_use_the_interpreters_conversion() {
+        use super::{DummyTrackerGenerator, PathCalculator};
+        let doc = serde_json::json!({"values": [-3, -1.5, 0, 3], "compare": true});
+        for literal in [
+            "-3",
+            "-1.5",
+            "+0",
+            "-0",
+            "+3",
+            "-9223372036854775808",
+            "+9223372036854775808",
+        ] {
+            let path = format!("$.values[?@ >= {literal}]");
+            let query = compile(&path).unwrap();
+            let fallback = format!("$.values[?@ >= {literal} && $.compare]");
+            let interpreted = compile(&fallback).unwrap();
+            let fast = PathCalculator::<DummyTrackerGenerator>::create(&query).calc(&doc);
+            let slow = PathCalculator::<DummyTrackerGenerator>::create(&interpreted).calc(&doc);
+            assert!(
+                fast.iter()
+                    .map(|value| value.as_ref())
+                    .eq(slow.iter().map(|value| value.as_ref())),
+                "{path}"
+            );
+        }
+    }
+
+    #[test]
+    fn deeply_nested_filters_stay_on_the_interpreter() {
+        use super::{DummyTrackerGenerator, PathCalculator};
+
+        // Logical negation and grouping continue to run through the interpreter.
+        for (nots, groups) in [(1, 0), (16, 0), (17, 0), (1, 15), (1, 16)] {
+            let path = format!(
+                "$.a[?{}{}@.x{}]",
+                "!".repeat(nots),
+                "(".repeat(groups),
+                ")".repeat(groups)
+            );
+            let query = compile(&path).unwrap();
+            let doc = serde_json::json!({"a": [{"x": 1}, {"y": 2}]});
+            let expected = if nots % 2 == 1 { "y" } else { "x" };
+            let found = PathCalculator::<DummyTrackerGenerator>::create(&query).calc(&doc);
+            assert_eq!(found.len(), 1, "{nots}");
+            assert!(found[0].as_ref().get(expected).is_some(), "{nots}");
         }
     }
 
@@ -3233,8 +3625,8 @@ mod json_path_compiler_tests {
         assert!(calculator
             .calc_internal(query.pest_root(), ValueRef::Borrowed(&doc), None, &mut data)
             .is_break());
-        let cache = data.regex_cache.borrow();
-        let regex_cache = cache.as_ref().unwrap();
+        let cache = data.caches.borrow();
+        let regex_cache = cache.regex.as_ref().unwrap();
         assert_eq!(
             regex_cache.search.len() + regex_cache.full.len(),
             1,
