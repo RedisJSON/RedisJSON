@@ -16,8 +16,8 @@ use crate::defrag::defrag_info;
 use crate::formatter::ReplyFormatOptions;
 use crate::key_value::KeyValue;
 use crate::manager::{
-    err_invalid_path, err_invalid_path_or, err_projection_readonly, Manager, ReadHolder,
-    UpdateInfo, WriteHolder, ERR_RECURSION_LIMIT_EXCEEDED,
+    compile_readonly, err_invalid_path, err_invalid_path_or, err_projection_readonly, Manager,
+    ReadHolder, UpdateInfo, WriteHolder, ERR_RECURSION_LIMIT_EXCEEDED,
 };
 use crate::redisjson::{Format, Path, ReplyFormat, SetOptions, JSON_ROOT_PATH};
 use ijson::FloatType;
@@ -256,10 +256,7 @@ pub fn json_exist_command_impl<M: Manager>(
     let key = args.next_arg()?;
     let path = Path::new(args.next_str()?);
     args.done()?;
-    let query = compile(path.get_path())?;
-    if query.is_projection() {
-        return Err(err_projection_readonly());
-    }
+    let query = compile_readonly(path.get_path())?;
     let key = manager.open_key_read(ctx, &key)?;
     let exists = match key.get_value()? {
         Some(value) => json_path::exists(query, value),
@@ -992,9 +989,7 @@ pub fn json_mset_command_impl<M: Manager>(
             // Earlier triplets may create this key or change what the path
             // matches. Validate syntax and projections now; resolve targets
             // in pass two, where an unapplied triplet contributes a nil reply.
-            if compile(path.get_path())?.is_projection() {
-                return Err(err_projection_readonly());
-            }
+            compile_readonly(path.get_path())?;
             Vec::new()
         } else if let Some(existing) = key_value {
             if create_intermediates {
@@ -1200,13 +1195,7 @@ fn find_paths<T: SelectValue, F: Fn(&ValueRef<'_, T>) -> bool>(
     doc: &T,
     f: F,
 ) -> RedisResult<Vec<Vec<String>>> {
-    let query = match compile(path) {
-        Ok(q) => q,
-        Err(e) => return Err(RedisError::String(e.to_string())),
-    };
-    if query.is_projection() {
-        return Err(err_projection_readonly());
-    }
+    let query = compile_readonly(path)?;
     let res = calc_once_with_paths(query, doc);
     Ok(res
         .into_iter()
@@ -1220,13 +1209,7 @@ fn get_all_values_and_paths<'a, T: SelectValue>(
     path: &str,
     doc: &'a T,
 ) -> RedisResult<Vec<(ValueRef<'a, T>, Vec<String>)>> {
-    let query = match compile(path) {
-        Ok(q) => q,
-        Err(e) => return Err(RedisError::String(e.to_string())),
-    };
-    if query.is_projection() {
-        return Err(err_projection_readonly());
-    }
+    let query = compile_readonly(path)?;
     let res = calc_once_with_paths(query, doc);
     Ok(res
         .into_iter()
@@ -1274,13 +1257,7 @@ where
 {
     // The callers reply with the values only, so evaluate without path tracking:
     // no concrete path is built (and dropped) per match.
-    let query = match compile(path) {
-        Ok(q) => q,
-        Err(e) => return Err(RedisError::String(e.to_string())),
-    };
-    if query.is_projection() {
-        return Err(err_projection_readonly());
-    }
+    let query = compile_readonly(path)?;
     Ok(calc_once(query, doc)
         .into_iter()
         .map(|v| f(v.clone()).then_some(v))

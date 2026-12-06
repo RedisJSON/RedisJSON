@@ -76,8 +76,8 @@ use serde_json::Value;
 use crate::commands::prepare_paths_for_updating;
 use crate::key_value::KeyValue;
 use crate::manager::{
-    err_invalid_path, err_json, err_projection_readonly, err_recursion_limit_exceeded, Manager,
-    SetUpdateInfo, UpdateInfo, WriteHolder,
+    compile_readonly, err_invalid_path, err_json, err_projection_readonly,
+    err_recursion_limit_exceeded, Manager, SetUpdateInfo, UpdateInfo, WriteHolder,
 };
 use crate::redisjson::{Format, Path, SetOptions, JSON_ROOT_PATH};
 
@@ -807,10 +807,7 @@ pub(crate) fn seed_missing_paths<M: Manager>(
     seed: Seed<'_>,
 ) -> RedisResult<Vec<Option<Vec<String>>>> {
     let root = key.get_value()?.ok_or_else(RedisError::nonexistent_key)?;
-    let query = compile(path)?;
-    if query.is_projection() {
-        return Err(err_projection_readonly());
-    }
+    let query = compile_readonly(path)?;
     if !auto_create_enabled() {
         let paths = calc_once_with_paths(query, root)
             .into_iter()
