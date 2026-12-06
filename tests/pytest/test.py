@@ -687,6 +687,19 @@ def testToggleCommand(env):
     r.assertOk(r.execute_command('JSON.SET', 'test', '.', '{"foo":"bar"}'))
     r.expect('JSON.TOGGLE','test','.foo').raiseError()
 
+def testMutateCommaNamedSiblings(env):
+    # A member whose name contains a comma is a sibling, not nested under the prefix member
+    env.expect('JSON.SET', 'k', '$', '{"a":1,"a,b":2}').ok()
+    env.expect('JSON.SET', 'k', '$..*', '0').ok()
+    env.expect('JSON.GET', 'k', '$').equal('[{"a":0,"a,b":0}]')
+    env.expect('JSON.DEL', 'k', '$..*').equal(2)
+    env.expect('EXISTS', 'k').equal(0)
+
+    # Real nesting is still collapsed to the top-most ancestor
+    env.expect('JSON.SET', 'k', '$', '{"a":{"b":1},"a,b":2}').ok()
+    env.expect('JSON.DEL', 'k', '$..*').equal(2)
+    env.expect('EXISTS', 'k').equal(0)
+
 def testDelCommand(env):
     """Test REJSON.DEL command"""
     r = env
@@ -858,7 +871,7 @@ def testClearScalar(env):
     r.assertEqual(r.execute_command('JSON.GET', 'test', '$.int'), '[0]')
 
     r.assertEqual(r.execute_command('JSON.CLEAR', 'test', '$.num'), 1)
-    r.assertEqual(r.execute_command('JSON.GET', 'test', '$.num'), '[0]')
+    r.assertEqual(r.execute_command('JSON.GET', 'test', '$.num'), '[0.0]')
 
     r.assertEqual(r.execute_command('JSON.CLEAR', 'test', '$..a'), 1)
     r.assertEqual(r.execute_command('JSON.GET', 'test', '$..a'), '[0]')
@@ -873,6 +886,17 @@ def testClearScalar(env):
 
     # Do not clear null scalar
     r.assertEqual(r.execute_command('JSON.CLEAR', 'test', '$.NoneType'), 0)
+
+
+def testClearPreservesNumericType(env):
+    for delta, expected in [('6', '0'), ('-6', '0'), ('6.2', '0.0')]:
+        for initial, path in [('4', '.'), ('{"field":4}', '.field')]:
+            env.expect('JSON.SET', 'test', '.', initial).ok()
+            env.cmd('JSON.NUMINCRBY', 'test', path, delta)
+            env.expect('JSON.CLEAR', 'test', path).equal(1)
+            env.expect('JSON.GET', 'test', path).equal(expected)
+            env.expect('JSON.CLEAR', 'test', path).equal(0)
+            env.expect('JSON.GET', 'test', path).equal(expected)
 
 
 def testArrayCRUD(env):
