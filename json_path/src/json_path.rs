@@ -1821,19 +1821,22 @@ pub fn path_cache_stats() -> PathCacheStats {
     with_path_cache(|cache| cache.stats).unwrap_or_default()
 }
 
+/// Heap bytes of the steps of a singular `@` query.
+fn fast_steps_heap_bytes(steps: &Vec<FastStep>) -> usize {
+    steps.capacity() * std::mem::size_of::<FastStep>()
+        + steps
+            .iter()
+            .map(|step| match step {
+                FastStep::Key(key) => key.len(),
+                FastStep::Index(_) => 0,
+            })
+            .sum::<usize>()
+}
+
 impl FastOperand {
     fn heap_bytes(&self) -> usize {
         match self {
-            FastOperand::Current(steps) => {
-                steps.capacity() * std::mem::size_of::<FastStep>()
-                    + steps
-                        .iter()
-                        .map(|step| match step {
-                            FastStep::Key(key) => key.len(),
-                            FastStep::Index(_) => 0,
-                        })
-                        .sum::<usize>()
-            }
+            FastOperand::Current(steps) => fast_steps_heap_bytes(steps),
             FastOperand::Const(FastConst::Str(s)) => s.len(),
             FastOperand::Const(_) => 0,
         }
@@ -1843,8 +1846,9 @@ impl FastOperand {
 impl FastNode {
     fn heap_bytes(&self) -> usize {
         match self {
-            FastNode::Test(test) => {
-                test.lhs.heap_bytes() + test.cmp.as_ref().map_or(0, |(_, rhs)| rhs.heap_bytes())
+            FastNode::Test(FastTest::Exists(steps)) => fast_steps_heap_bytes(steps),
+            FastNode::Test(FastTest::Compare { lhs, rhs, .. }) => {
+                lhs.heap_bytes() + rhs.heap_bytes()
             }
             FastNode::Group(filter) => filter.heap_bytes(),
             FastNode::Not(node) => std::mem::size_of::<FastNode>() + node.heap_bytes(),
@@ -2679,12 +2683,17 @@ enum FastOperand {
     Const(FastConst),
 }
 
-/// A lowered `single_filter`: `lhs` alone is an existence test, `lhs op rhs` is a
-/// comparison.
+/// A lowered `single_filter`.
 #[derive(Debug)]
-struct FastTest {
-    lhs: FastOperand,
-    cmp: Option<(FastCmp, FastOperand)>,
+enum FastTest {
+    /// A bare `@` query: true when it selects a node (`path_exists`).
+    Exists(Vec<FastStep>),
+    /// `lhs op rhs`.
+    Compare {
+        lhs: FastOperand,
+        op: FastCmp,
+        rhs: FastOperand,
+    },
 }
 
 /// One operand of `&&` / `||` in a lowered filter.
@@ -2787,10 +2796,12 @@ fn lower_single_filter(single: Pair<'_, Rule>) -> Option<FastTest> {
     let left = inner.next()?;
     let Some(op) = inner.next() else {
         // A bare literal used as a test keeps the interpreter's truthiness rules.
-        let lhs = lower_filter_operand(left)?;
-        return matches!(lhs, FastOperand::Current(_)).then_some(FastTest { lhs, cmp: None });
+        return match lower_filter_operand(left)? {
+            FastOperand::Current(steps) => Some(FastTest::Exists(steps)),
+            FastOperand::Const(_) => None,
+        };
     };
-    let cmp = match op.as_rule() {
+    let op = match op.as_rule() {
         Rule::gt => FastCmp::Gt,
         Rule::ge => FastCmp::Ge,
         Rule::lt => FastCmp::Lt,
@@ -2801,10 +2812,7 @@ fn lower_single_filter(single: Pair<'_, Rule>) -> Option<FastTest> {
     };
     let lhs = lower_filter_operand(left)?;
     let rhs = lower_filter_operand(inner.next()?)?;
-    Some(FastTest {
-        lhs,
-        cmp: Some((cmp, rhs)),
-    })
+    Some(FastTest::Compare { lhs, op, rhs })
 }
 
 /// Lower one operand of `&&` / `||` (see `evaluate_filter_operand`).
@@ -2946,16 +2954,13 @@ fn fast_operand<'a, 'j, S: SelectValue>(
 }
 
 fn fast_test<S: SelectValue>(test: &FastTest, json: &ValueRef<'_, S>) -> bool {
-    match &test.cmp {
+    match test {
         // Existence: any selected node counts (`path_exists`).
-        None => match &test.lhs {
-            FastOperand::Current(steps) => fast_resolve(steps, json).is_some(),
-            FastOperand::Const(_) => false, // not lowered
-        },
-        Some((cmp, rhs)) => {
-            let lhs = fast_operand(&test.lhs, json);
+        FastTest::Exists(steps) => fast_resolve(steps, json).is_some(),
+        FastTest::Compare { lhs, op, rhs } => {
+            let lhs = fast_operand(lhs, json);
             let rhs = fast_operand(rhs, json);
-            match cmp {
+            match op {
                 FastCmp::Gt => lhs.gt(&rhs),
                 FastCmp::Ge => lhs.ge(&rhs),
                 FastCmp::Lt => lhs.lt(&rhs),
