@@ -1582,8 +1582,8 @@ pub struct PathCacheStats {
 /// its projection or its shape leaves the ring untouched. Rejected paths stay
 /// ineligible while their hash remains in the ring.
 ///
-/// The hash has fixed constants. Two paths with one hash are still told apart by their
-/// bytes; at worst the second is admitted sooner.
+/// The hash is aHash with fixed seeds. Two paths with one hash are still told apart by
+/// their bytes; at worst the second is admitted sooner.
 struct PathCache {
     tick: u64,
     stats: PathCacheStats,
@@ -1630,17 +1630,17 @@ thread_local! {
     };
 }
 
+/// Fixed seeds: the hash only has to be stable within the process.
+static PATH_CACHE_HASHER: ahash::RandomState = ahash::RandomState::with_seeds(
+    0x243F_6A88_85A3_08D3,
+    0x1319_8A2E_0370_7344,
+    0xA409_3822_299F_31D0,
+    0x082E_FA98_EC4E_6C89,
+);
+
 fn path_cache_hash(path: &str) -> u64 {
-    const K: u64 = 0x9E37_79B9_7F4A_7C15;
-    let mut h = K ^ path.len() as u64;
-    for chunk in path.as_bytes().chunks(8) {
-        let mut word = [0u8; 8];
-        word[..chunk.len()].copy_from_slice(chunk);
-        h = (h ^ u64::from_le_bytes(word)).wrapping_mul(K);
-        h ^= h >> 29;
-    }
     // Zero denotes an unused slot in the admission ring.
-    h.max(1)
+    PATH_CACHE_HASHER.hash_one(path).max(1)
 }
 
 /// Run `f` on the calling thread's cache. `None` while the thread is shutting down (its
