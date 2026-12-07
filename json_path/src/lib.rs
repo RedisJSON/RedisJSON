@@ -2409,6 +2409,96 @@ mod json_path_tests {
         assert_eq!(get("$.other[1:4:2]"), vec![json!("two"), json!([5, 6])]);
     }
 
+    /// A filter has three evaluators: the interpreter (`evaluate_filter`), its cached
+    /// integer comparison, and the lowered filter of a cached path (`fast_filter`). Each
+    /// must select what the interpreter selects. A parenthesized literal keeps a filter
+    /// off the other two, so it is the interpreter's answer.
+    #[test]
+    fn every_filter_evaluator_matches_the_interpreter() {
+        use crate::json_path::{compile_with_pest, QueryRoot};
+        use crate::{calc_once, calc_once_with_paths, compile};
+
+        let doc = json!({"rows": [
+            {"id": 0, "n": 1, "v": [1, 2], "d": {"x": 1}, "s": "ab"},
+            {"id": 1, "n": -1, "v": [3], "d": {"x": "ab"}, "s": ""},
+            {"id": 2, "n": 2.5, "v": [], "d": {}, "s": true},
+            {"id": 3, "n": "ab", "v": [null], "d": {"x": null}},
+            {"id": 4, "n": true, "v": [[1]], "d": {"x": [1]}},
+            {"id": 5, "n": null, "v": [{"x": 1}], "d": {"x": {"y": 1}}},
+            {"id": 6, "n": i64::MAX, "v": [i64::MIN]},
+            {"id": 7, "n": i64::MIN, "v": [1.0, -1]},
+            {"id": 8, "n": [1], "v": 1},
+            {"id": 9, "n": {"a": 1}},
+            {"id": 10}
+        ]});
+        let operands = ["@.n", "@['n']", "@.v[0]", "@.v[-1]", "@.d.x"];
+        let literals = [
+            "1",
+            "-1",
+            "+1",
+            "0",
+            "-0",
+            "2.5",
+            "-2.5",
+            "\"ab\"",
+            "''",
+            "true",
+            "false",
+            "null",
+            "9223372036854775807",
+            "-9223372036854775808",
+            "9223372036854775808",
+        ];
+        let mut filters = Vec::new();
+        for lhs in operands {
+            for op in ["==", "!=", "<", "<=", ">", ">="] {
+                for lit in literals {
+                    filters.push((format!("{lhs} {op} {lit}"), format!("{lhs} {op} ({lit})")));
+                    filters.push((format!("{lit} {op} {lhs}"), format!("({lit}) {op} {lhs}")));
+                }
+                filters.push((format!("{lhs} {op} @.n"), format!("{lhs} {op} (@.n)")));
+            }
+            filters.push((lhs.to_string(), format!("({lhs})")));
+            filters.push((format!("!{lhs}"), format!("!({lhs})")));
+        }
+        for (lowered, interpreted) in [
+            ("@.n > 0 && @.s", "@.n > (0) && @.s"),
+            ("@.n < 0 || @.s == 'ab'", "@.n < (0) || @.s == ('ab')"),
+            ("!(@.n >= 1) && @.v", "!(@.n >= (1)) && @.v"),
+            (
+                "(@.n == 1 || @.n == -1) && !@.missing",
+                "(@.n == (1) || @.n == (-1)) && !@.missing",
+            ),
+            (
+                "@.d.x == 1 || @.v[0] == 3 || @.n",
+                "@.d.x == (1) || @.v[0] == (3) || @.n",
+            ),
+        ] {
+            filters.push((lowered.to_string(), interpreted.to_string()));
+        }
+        for (lowered, interpreted) in &filters {
+            let path = format!("$.rows[?{lowered}].id");
+            let general = format!("$.rows[?{interpreted}].id");
+            // Two by-value evaluations admit the path; the third compile is the cached form.
+            for _ in 0..2 {
+                let _ = calc_once(compile(&path).unwrap(), &doc);
+            }
+            let cached = compile(&path).unwrap();
+            assert!(
+                matches!(cached.root, QueryRoot::Ir(_)),
+                "{path} not lowered"
+            );
+            let interpreter =
+                calc_once_with_paths(compile_with_pest(&general, false).unwrap(), &doc);
+            assert_eq!(calc_once_with_paths(cached, &doc), interpreter, "{path}");
+            assert_eq!(
+                calc_once_with_paths(compile_with_pest(&path, false).unwrap(), &doc),
+                interpreter,
+                "{path}"
+            );
+        }
+    }
+
     /// Shortening a compiled query must prevent its prefix from being cached as the full path.
     #[test]
     fn a_shortened_admitted_query_is_not_cached_as_the_full_path() {
