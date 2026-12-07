@@ -241,6 +241,14 @@ impl<'i> Query<'i> {
         }
     }
 
+    /// Leave this query out of the compiled-path cache's count of evaluations. For a
+    /// check whose command compiles and evaluates the same path again: the command
+    /// then counts as one sighting, not two. Clones made from it are left out too.
+    #[allow(dead_code)]
+    pub fn skip_admission(&mut self) {
+        self.admit = None;
+    }
+
     /// Pop the last element from the compiled json path.
     /// For example, if the json path is $.foo.bar then `pop_last`
     /// will return bar and leave the json path query with $.foo
