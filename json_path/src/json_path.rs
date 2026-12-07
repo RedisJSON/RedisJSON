@@ -187,7 +187,10 @@ pub enum QueryRoot<'i> {
 pub struct Query<'i> {
     pub root: QueryRoot<'i>,
     is_static: Option<bool>,
-    size: Option<usize>,
+    /// The segment count, as `u32` (a path cannot reach 2^32 segments: a Redis argument
+    /// is at most 512 MB). The narrower type keeps `Query` at 128 bytes with `admit`, so
+    /// compiling and moving a query, static paths included, copies no more than before.
+    size: Option<u32>,
     /// For a projection query (e.g. `$.a + 1`, `$arr.length()`) this holds the top-level
     /// `arith_expr` to evaluate; `None` for a plain path. A projection is read-only (it has
     /// no document path) and is evaluated via `PathCalculator::eval_projection` — `root` is
@@ -202,6 +205,11 @@ pub struct Query<'i> {
     /// others skip admission. Like the parse tree's own `Rc`s, it is only ever touched
     /// by the thread holding the query (`Query` is not `Send`).
     admit: Option<Rc<Cell<bool>>>,
+}
+
+/// A segment count for `Query::size`, saturating (see that field).
+fn segment_count(n: usize) -> u32 {
+    u32::try_from(n).unwrap_or(u32::MAX)
 }
 
 #[derive(Debug)]
@@ -363,7 +371,7 @@ impl<'i> Query<'i> {
         if self.size.is_none() {
             self.is_static();
         }
-        self.size.unwrap_or(0)
+        self.size.map_or(0, |size| size as usize)
     }
 
     /// Returns whether the compiled json path is static
@@ -379,7 +387,7 @@ impl<'i> Query<'i> {
         let root_copy = match &self.root {
             QueryRoot::Pest(root) => root.clone(),
             QueryRoot::Static(steps) => {
-                self.size = Some(steps.len());
+                self.size = Some(segment_count(steps.len()));
                 self.is_static = Some(true);
                 return true;
             }
@@ -391,7 +399,7 @@ impl<'i> Query<'i> {
                     IrSeg::Indexes { values, .. } => values.len() <= 1,
                     _ => false,
                 });
-                self.size = Some(segs.len());
+                self.size = Some(segment_count(segs.len()));
                 self.is_static = Some(is_static);
                 return is_static;
             }
@@ -411,7 +419,7 @@ impl<'i> Query<'i> {
                 _ => is_static = false,
             }
         }
-        self.size = Some(size);
+        self.size = Some(segment_count(size));
         self.is_static = Some(is_static);
         is_static
     }
@@ -4098,5 +4106,16 @@ mod json_path_compiler_tests {
 
         let query = compile("$.[\"foo\"].bar[1]");
         assert_eq!(query.unwrap().size(), 3);
+    }
+}
+
+#[cfg(test)]
+mod query_layout_tests {
+    /// Every compile moves a `Query` and its `Result`; a larger one costs every path,
+    /// static ones included (see `Query::size`).
+    #[test]
+    fn a_query_stays_within_128_bytes() {
+        assert!(std::mem::size_of::<super::Query>() <= 128);
+        assert!(std::mem::size_of::<Result<super::Query, super::QueryCompilationError>>() <= 128);
     }
 }
