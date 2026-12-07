@@ -659,6 +659,31 @@ impl Num {
             Num::Float(f) => f,
         }
     }
+
+    /// The value of a `decimal` literal: an integer when it fits in i64, else a float.
+    fn parse_decimal(s: &str) -> Option<Self> {
+        if let Ok(i) = s.parse::<i64>() {
+            Some(Num::Int(i))
+        } else {
+            s.parse::<f64>().ok().map(Num::Float)
+        }
+    }
+
+    /// Unary `+`/`-`. Negating `i64::MIN` yields a float.
+    fn unary(self, operator: Rule) -> Self {
+        match (self, operator) {
+            (Num::Int(n), Rule::neg) => n.checked_neg().map_or(Num::Float(-(n as f64)), Num::Int),
+            (Num::Float(f), Rule::neg) => Num::Float(-f),
+            (n, _) => n,
+        }
+    }
+
+    fn term<'i, 'j, S: SelectValue>(self) -> TermEvaluationResult<'i, 'j, S> {
+        match self {
+            Num::Int(i) => TermEvaluationResult::Integer(i),
+            Num::Float(f) => TermEvaluationResult::Float(f),
+        }
+    }
 }
 
 /// Apply a binary arithmetic operator to two numbers. Integer operands stay integer
@@ -733,20 +758,8 @@ fn arith_unary<'i, 'j, S: SelectValue>(
     operator: Rule,
     v: TermEvaluationResult<'i, 'j, S>,
 ) -> TermEvaluationResult<'i, 'j, S> {
-    match v.as_number() {
-        Some(Num::Int(n)) => match operator {
-            Rule::neg => n.checked_neg().map_or_else(
-                || TermEvaluationResult::Float(-(n as f64)),
-                TermEvaluationResult::Integer,
-            ),
-            _ => TermEvaluationResult::Integer(n),
-        },
-        Some(Num::Float(f)) => match operator {
-            Rule::neg => TermEvaluationResult::Float(-f),
-            _ => TermEvaluationResult::Float(f),
-        },
-        None => TermEvaluationResult::Invalid,
-    }
+    v.as_number()
+        .map_or(TermEvaluationResult::Invalid, |n| n.unary(operator).term())
 }
 
 /// RFC 9535 `length()` on a value: chars for strings, element/member count for
@@ -2144,17 +2157,6 @@ enum CmpResult {
 }
 
 impl<'i, 'j, S: SelectValue> TermEvaluationResult<'i, 'j, S> {
-    /// The value of a `decimal` literal: an integer when it fits in i64, else a float.
-    fn parse_decimal(s: &str) -> Self {
-        if let Ok(i) = s.parse::<i64>() {
-            TermEvaluationResult::Integer(i)
-        } else if let Ok(f) = s.parse::<f64>() {
-            TermEvaluationResult::Float(f)
-        } else {
-            TermEvaluationResult::Invalid
-        }
-    }
-
     fn cmp(&self, s: &Self) -> CmpResult {
         match (self, s) {
             (TermEvaluationResult::Integer(n1), TermEvaluationResult::Integer(n2)) => {
@@ -2646,15 +2648,11 @@ impl FastConst {
     /// The parser supplies a decimal and an optional unary sign separately.
     /// Share the interpreter's conversion, including integer overflow to float.
     fn decimal(text: &str, sign: Option<Rule>) -> Self {
-        let value = TermEvaluationResult::<Value>::parse_decimal(text);
-        let value = match sign {
-            Some(sign) => arith_unary(sign, value),
-            None => value,
-        };
+        let value = Num::parse_decimal(text).map(|n| sign.map_or(n, |sign| n.unary(sign)));
         match value {
-            TermEvaluationResult::Integer(i) => Self::Integer(i),
-            TermEvaluationResult::Float(f) => Self::Float(f),
-            _ => Self::Invalid,
+            Some(Num::Int(i)) => Self::Integer(i),
+            Some(Num::Float(f)) => Self::Float(f),
+            None => Self::Invalid,
         }
     }
 
@@ -3410,7 +3408,9 @@ impl<'i, UPTG: UserPathTrackerGenerator> PathCalculator<'i, UPTG> {
         calc_data: &mut PathCalculatorData<'_, 'j, S, UPTG::PT>,
     ) -> TermEvaluationResult<'i, 'j, S> {
         match term.as_rule() {
-            Rule::decimal => TermEvaluationResult::parse_decimal(term.as_str()),
+            Rule::decimal => {
+                Num::parse_decimal(term.as_str()).map_or(TermEvaluationResult::Invalid, Num::term)
+            }
             Rule::boolean_true => TermEvaluationResult::Bool(true),
             Rule::boolean_false => TermEvaluationResult::Bool(false),
             Rule::null => TermEvaluationResult::Null,
