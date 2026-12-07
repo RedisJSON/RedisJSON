@@ -17,7 +17,7 @@ use redis_module::rediserror::RedisError;
 use regex::Regex;
 use serde_json::Value;
 use std::borrow::Cow;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::fmt::Debug;
@@ -238,9 +238,14 @@ pub struct Query<'i> {
     /// left empty and unused.
     #[allow(dead_code)]
     projection: Option<Pair<'i, Rule>>,
-    /// Whether by-value evaluation can record this path and admit it when repeated.
+    /// Set when by-value evaluation can record this path and admit it when repeated.
     /// The parse tree already retains its original input string.
-    admit: bool,
+    ///
+    /// Clones share the token, so one compile counts as one sighting however many of
+    /// its clones are evaluated: the first by-value evaluation clears it and the
+    /// others skip admission. Like the parse tree's own `Rc`s, it is only ever touched
+    /// by the thread holding the query (`Query` is not `Send`).
+    admit: Option<Rc<Cell<bool>>>,
 }
 
 #[derive(Debug)]
@@ -260,16 +265,19 @@ impl<'i> Query<'i> {
     #[inline]
     #[allow(dead_code)] // The standalone binary evaluates through `PathCalculator` only.
     pub(crate) fn take_admission(&mut self) {
-        if self.admit {
-            self.admit_now();
+        if let Some(token) = self.admit.take() {
+            self.admit_now(&token);
         }
     }
 
     #[cold]
     #[inline(never)]
     #[allow(dead_code)]
-    fn admit_now(&mut self) {
-        self.admit = false;
+    fn admit_now(&mut self, token: &Cell<bool>) {
+        // A clone of this compile was evaluated already: it was this compile's sighting.
+        if !token.replace(false) {
+            return;
+        }
         if let QueryRoot::Pest(root) = &self.root {
             if let Some(ir) = path_cache_admit(root.get_input(), root) {
                 self.root = QueryRoot::Ir(ir);
@@ -277,13 +285,21 @@ impl<'i> Query<'i> {
         }
     }
 
+    /// Leave this query out of the compiled-path cache's count of evaluations. For a
+    /// check whose command compiles and evaluates the same path again: the command
+    /// then counts as one sighting, not two. Clones made from it are left out too.
+    #[allow(dead_code)]
+    pub fn skip_admission(&mut self) {
+        self.admit = None;
+    }
+
     /// Pop the last element from the compiled json path.
     /// For example, if the json path is $.foo.bar then `pop_last`
     /// will return bar and leave the json path query with $.foo
     #[allow(dead_code)]
     pub fn pop_last(&mut self) -> Option<(String, JsonPathToken)> {
-        // The shortened query no longer means the admitted path.
-        self.admit = false;
+        // The shortened query no longer means the admitted path. Its clones still do.
+        self.admit = None;
         let root = match &mut self.root {
             QueryRoot::Pest(root) => root,
             QueryRoot::Static(steps) => {
@@ -377,7 +393,7 @@ impl<'i> Query<'i> {
             }
             _ => return None,
         };
-        self.admit = false;
+        self.admit = None;
         *root = remaining;
         self.is_static = None;
         self.size = None;
@@ -1595,7 +1611,7 @@ pub(crate) fn compile(path: &str) -> Result<Query<'_>, QueryCompilationError> {
             is_static: None,
             size: None,
             projection: None,
-            admit: false,
+            admit: None,
         });
     }
     compile_dynamic_path(path)
@@ -1616,7 +1632,7 @@ fn compile_dynamic_path(path: &str) -> Result<Query<'_>, QueryCompilationError> 
             is_static: None,
             size: None,
             projection: None,
-            admit: false,
+            admit: None,
         });
     }
     compile_with_pest(path, true)
@@ -1660,14 +1676,14 @@ pub(crate) fn compile_with_pest(
                     is_static: None,
                     size: None,
                     projection: None,
-                    admit,
+                    admit: admit.then(|| Rc::new(Cell::new(true))),
                 }),
                 QueryClass::Projection => Ok(Query {
                     root: QueryRoot::Pest(empty),
                     is_static: None,
                     size: None,
                     projection: Some(expr),
-                    admit: false,
+                    admit: None,
                 }),
             }
         }
