@@ -1552,12 +1552,16 @@ const PATH_CACHE_MAX_ENTRY_BYTES: usize = 1024;
 struct PathCacheEntry {
     /// `PathCache::tick` at the last hit or at the insert: the smallest is evicted.
     used: u64,
+    /// Heap bytes of `path` and `ir`, for [`PathCacheStats::bytes`].
+    #[cfg(test)]
     bytes: usize,
     path: Box<str>,
     ir: Rc<PathIr>,
 }
 
 /// Counters of the calling thread's compiled-path cache (see [`path_cache_stats`]).
+/// Kept only in test builds.
+#[cfg(test)]
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct PathCacheStats {
     /// Compiles answered from the cache.
@@ -1576,6 +1580,16 @@ pub struct PathCacheStats {
     pub bytes: usize,
 }
 
+/// Count an event of the compiled-path cache. The counters exist only in test builds.
+macro_rules! count {
+    ($cache:expr, $counter:ident) => {
+        #[cfg(test)]
+        {
+            $cache.stats.$counter += 1;
+        }
+    };
+}
+
 /// The calling thread's cache of owned dynamic paths, matched by exact path bytes.
 /// A miss becomes eligible for admission on its second by-value evaluation while
 /// its first evaluation remains in the 64-slot ring. Compiling a query to inspect
@@ -1586,6 +1600,9 @@ pub struct PathCacheStats {
 /// their bytes; at worst the second is admitted sooner.
 struct PathCache {
     tick: u64,
+    /// Paths held now.
+    entries: usize,
+    #[cfg(test)]
     stats: PathCacheStats,
     /// Hashes of the last paths that missed without being admitted, oldest overwritten.
     seen: [u64; PATH_CACHE_ENTRIES],
@@ -1607,6 +1624,8 @@ thread_local! {
     static PATH_CACHE: RefCell<PathCache> = const {
         RefCell::new(PathCache {
             tick: 0,
+            entries: 0,
+            #[cfg(test)]
             stats: PathCacheStats {
                 hits: 0,
                 misses: 0,
@@ -1653,7 +1672,7 @@ fn with_path_cache<R>(f: impl FnOnce(&mut PathCache) -> R) -> Option<R> {
 fn path_cache_lookup(path: &str) -> Option<Rc<PathIr>> {
     with_path_cache(|cache| {
         cache.tick += 1;
-        if cache.stats.entries > 0 {
+        if cache.entries > 0 {
             let hash = path_cache_hash(path);
             let tick = cache.tick;
             let hit = PATH_CACHE_SLOTS
@@ -1671,11 +1690,11 @@ fn path_cache_lookup(path: &str) -> Option<Rc<PathIr>> {
                 .ok()
                 .flatten();
             if let Some(ir) = hit {
-                cache.stats.hits += 1;
+                count!(cache, hits);
                 return Some(ir);
             }
         }
-        cache.stats.misses += 1;
+        count!(cache, misses);
         None
     })
     .flatten()
@@ -1707,7 +1726,7 @@ impl PathCache {
 fn path_cache_reject(path: &str) {
     let hash = path_cache_hash(path);
     with_path_cache(|cache| {
-        cache.stats.rejected += 1;
+        count!(cache, rejected);
         cache.reject(hash);
     });
 }
@@ -1720,18 +1739,19 @@ fn path_cache_insert(path: &str, ir: &Rc<PathIr>) -> bool {
     let hash = path_cache_hash(path);
     with_path_cache(|cache| {
         if bytes > PATH_CACHE_MAX_ENTRY_BYTES {
-            cache.stats.oversize += 1;
+            count!(cache, oversize);
             cache.reject(hash);
             return false;
         }
         cache.tick += 1;
         let entry = PathCacheEntry {
             used: cache.tick,
+            #[cfg(test)]
             bytes,
             path: path.into(),
             ir: Rc::clone(ir),
         };
-        // `Some(bytes of the evicted entry)` once inserted; `None` during thread teardown.
+        // `Some(evicted entry)` once inserted in a full table; `Err` during thread teardown.
         let inserted = PATH_CACHE_SLOTS.try_with(|table| {
             let table = &mut *table.borrow_mut();
             if table.slots.len() < PATH_CACHE_ENTRIES {
@@ -1756,23 +1776,27 @@ fn path_cache_insert(path: &str, ir: &Rc<PathIr>) -> bool {
                         lru = i;
                     }
                 }
-                let evicted = table.slots[lru].bytes;
                 table.hashes[lru] = hash;
-                table.slots[lru] = entry;
-                Some(evicted)
+                Some(std::mem::replace(&mut table.slots[lru], entry))
             }
         });
         let Ok(evicted) = inserted else {
             return false;
         };
-        if let Some(evicted) = evicted {
-            cache.stats.evictions += 1;
-            cache.stats.entries -= 1;
-            cache.stats.bytes -= evicted;
+        if let Some(_evicted) = evicted {
+            cache.entries -= 1;
+            #[cfg(test)]
+            {
+                cache.stats.evictions += 1;
+                cache.stats.bytes -= _evicted.bytes;
+            }
         }
-        cache.stats.inserts += 1;
-        cache.stats.entries += 1;
-        cache.stats.bytes += bytes;
+        cache.entries += 1;
+        #[cfg(test)]
+        {
+            cache.stats.inserts += 1;
+            cache.stats.bytes += bytes;
+        }
         true
     })
     .unwrap_or(false)
@@ -1826,10 +1850,14 @@ fn path_cache_admit(path: &str, root: &Pairs<'_, Rule>) -> Option<IrPath> {
 }
 
 /// Counters and current size of the calling thread's compiled-path cache.
+#[cfg(test)]
 #[must_use]
-#[allow(dead_code)] // The standalone binary does not report them.
 pub fn path_cache_stats() -> PathCacheStats {
-    with_path_cache(|cache| cache.stats).unwrap_or_default()
+    with_path_cache(|cache| PathCacheStats {
+        entries: cache.entries,
+        ..cache.stats
+    })
+    .unwrap_or_default()
 }
 
 /// Heap bytes of the steps of a singular `@` query.

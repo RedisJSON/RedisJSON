@@ -21,6 +21,7 @@ use crate::select_value::{SelectValue, ValueRef};
 // `json_path` module so the standalone `jsonpath` binary (which includes that
 // module directly) shares the same gate, and re-exported here for the module.
 pub use crate::json_path::{hide_user_data_from_log, set_hide_user_data_from_log};
+#[cfg(test)]
 pub use crate::json_path::{path_cache_stats, PathCacheStats};
 
 /// Create a `PathCalculator` object. The path calculator can be re-used
