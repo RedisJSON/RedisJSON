@@ -30,8 +30,9 @@ pub struct KeyValue<'a, V: SelectValue> {
 }
 
 thread_local! {
-    /// Length of the last compact reply serialized on this thread. Only a size hint:
-    /// the buffer itself is never kept between commands.
+    /// Length of the last compact reply serialized on this thread, by either
+    /// `serialize_object` or the native root writer in `to_json_single`. Only a
+    /// size hint: the buffer itself is never kept between commands.
     static LAST_REPLY_LEN: Cell<usize> = const { Cell::new(0) };
 }
 
@@ -305,7 +306,7 @@ impl<'a, V: SelectValue + 'a> KeyValue<'a, V> {
     ) -> RedisResult {
         if !PATHS && path == "$" && format.no_formatting() {
             // JSONPath returns a one-element nodelist. Legacy GET returns the document.
-            let mut out = Vec::with_capacity(128);
+            let mut out = Vec::with_capacity(reply_capacity_hint());
             if !is_legacy {
                 out.push(b'[');
             }
@@ -313,6 +314,7 @@ impl<'a, V: SelectValue + 'a> KeyValue<'a, V> {
             if !is_legacy {
                 out.push(b']');
             }
+            LAST_REPLY_LEN.with(|c| c.set(out.len()));
             return Ok(RedisValue::StringBuffer(out));
         }
         let results = self
