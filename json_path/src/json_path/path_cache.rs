@@ -66,7 +66,8 @@ macro_rules! count {
 
 /// The calling thread's cache of owned dynamic paths, matched by exact path bytes.
 /// A miss becomes eligible for admission on its second by-value evaluation while
-/// its first evaluation remains in the 64-slot ring. Compiling a query to inspect
+/// its first evaluation remains in the 64-slot ring. Each compile counts once, however
+/// many of its clones are evaluated (see `Query::admit`). Compiling a query to inspect
 /// its projection or its shape leaves the ring untouched. Rejected paths stay
 /// ineligible while their hash remains in the ring.
 ///
@@ -284,8 +285,8 @@ pub(super) fn path_cache_admit(path: &str, root: &Pairs<'_, Rule>) -> Option<IrP
     if !with_path_cache(|cache| cache.should_admit(hash))? {
         return None;
     }
-    // A clone of this query may already have admitted it. Reusing that entry is a use, as
-    // a hit is: it must not be the next one evicted.
+    // Another compile of this path, made before it was cached, may already have admitted
+    // it. Reusing that entry is a use, as a hit is: it must not be the next one evicted.
     let held = PATH_CACHE_SLOTS
         .try_with(|table| {
             let table = &mut *table.borrow_mut();
@@ -379,7 +380,7 @@ mod path_cache_tests {
         // A second compile without evaluation leaves the admission ring unchanged.
         let q = compile(path).unwrap();
         assert!(matches!(q.root, QueryRoot::Pest(_)));
-        assert!(q.admit);
+        assert!(q.admit.is_some());
         drop(q);
         let second = path_cache_stats();
         assert_eq!((second.hits, second.misses, second.inserts), (0, 2, 0));
@@ -655,16 +656,17 @@ mod path_cache_tests {
         assert_eq!((stats.entries, stats.oversize), (0, 1));
     }
 
-    /// A clone of an admitted query that reuses the held entry refreshes it, so the cache
-    /// evicts a path that is not in use instead.
+    /// A compile made before its path was cached, admitted later, reuses the held entry
+    /// and refreshes it, so the cache evicts a path that is not in use instead.
     #[test]
     fn reusing_a_held_entry_keeps_it_from_eviction() {
         let doc = doc();
         let held = "$.items[?(@.qty>5)].name";
-        let q = compile(held).unwrap();
-        // The second clone admits and inserts the path.
+        let mut compiles: Vec<_> = (0..3).map(|_| compile(held).unwrap()).collect();
+        let mut evaluate_next = || calc_owned(compiles.remove(0), &doc).len();
+        // The second compile admits and inserts the path.
         for _ in 0..2 {
-            assert_eq!(calc_owned(q.clone(), &doc).len(), 2);
+            assert_eq!(evaluate_next(), 2);
         }
         let filler = |i: usize| format!("$.items[*].k{i}");
         for i in 0..PATH_CACHE_ENTRIES - 1 {
@@ -673,8 +675,8 @@ mod path_cache_tests {
             }
         }
         assert_eq!(path_cache_stats().entries, PATH_CACHE_ENTRIES);
-        // A third clone reuses the held entry: it is now the most recently used.
-        assert_eq!(calc_owned(q.clone(), &doc).len(), 2);
+        // The third compile reuses the held entry: it is now the most recently used.
+        assert_eq!(evaluate_next(), 2);
         assert_eq!(path_cache_stats().inserts, PATH_CACHE_ENTRIES as u64);
         // One more path evicts the least recently used entry, the first filler.
         for _ in 0..2 {
@@ -801,21 +803,72 @@ mod path_cache_tests {
         assert_eq!((stats.entries, stats.inserts, stats.rejected), (0, 0, 1));
     }
 
+    /// One compile is one sighting, however many of its clones are evaluated: a command
+    /// that validates with one clone and applies with another has not repeated the path.
     #[test]
-    fn clones_of_an_admitted_query_insert_the_path_once() {
+    fn clones_of_one_compile_are_one_sighting() {
         let doc = doc();
         let path = "$.items[?(@.qty>5)].name";
         let _ = compile(path).unwrap();
         let q = compile(path).unwrap();
-        assert!(q.admit);
+        assert!(q.admit.is_some());
         // `PathCalculator::create` borrows the query and does not admit.
         assert_eq!(calc(&q, &doc).len(), 2);
+        for _ in 0..4 {
+            assert_eq!(calc_owned(q.clone(), &doc).len(), 2);
+        }
+        // So is the original, evaluated after its clones.
+        assert_eq!(calc_owned(q, &doc).len(), 2);
+        let stats = path_cache_stats();
+        assert_eq!((stats.inserts, stats.entries, stats.rejected), (0, 0, 0));
+        assert!(matches!(compile(path).unwrap().root, QueryRoot::Pest(_)));
+    }
+
+    /// Separate compiles are separate sightings, even when every one was made before the
+    /// first was evaluated: the second evaluated compile admits the path.
+    #[test]
+    fn two_evaluated_compiles_admit_the_path() {
+        let doc = doc();
+        let path = "$.items[?(@.qty>5)].name";
+        let (first, second) = (compile(path).unwrap(), compile(path).unwrap());
+        assert_eq!(calc_owned(first, &doc).len(), 2);
         assert_eq!(path_cache_stats().entries, 0);
+        assert_eq!(calc_owned(second, &doc).len(), 2);
+        let stats = path_cache_stats();
+        assert_eq!((stats.inserts, stats.entries), (1, 1));
+        assert!(matches!(compile(path).unwrap().root, QueryRoot::Ir(_)));
+    }
+
+    /// After an earlier sighting, the first evaluated clone of the next compile admits the
+    /// path; its other clones neither count again nor insert it twice.
+    #[test]
+    fn clones_of_an_admitted_query_insert_the_path_once() {
+        let doc = doc();
+        let path = "$.items[?(@.qty>5)].name";
+        assert_eq!(get(path, &doc).len(), 2);
+        let q = compile(path).unwrap();
         for _ in 0..4 {
             assert_eq!(calc_owned(q.clone(), &doc).len(), 2);
         }
         let stats = path_cache_stats();
         assert_eq!((stats.inserts, stats.entries, stats.rejected), (1, 1, 0));
+        assert!(matches!(compile(path).unwrap().root, QueryRoot::Ir(_)));
+    }
+
+    /// A clone shortened by a pop does not evaluate the path, so it leaves the shared token
+    /// to the clone that does.
+    #[test]
+    fn a_popped_clone_leaves_the_sighting_to_the_full_query() {
+        let doc = doc();
+        let path = "$.items[?(@.qty>5)].name";
+        assert_eq!(get(path, &doc).len(), 2);
+        let q = compile(path).unwrap();
+        let mut parent = q.clone();
+        assert_eq!(parent.pop_last_object_key(), Some("name".to_string()));
+        assert_eq!(calc_owned(parent, &doc).len(), 2);
+        assert_eq!(path_cache_stats().entries, 0);
+        assert_eq!(calc_owned(q, &doc), vec![json!("b"), json!("c")]);
+        assert_eq!(path_cache_stats().inserts, 1);
         assert!(matches!(compile(path).unwrap().root, QueryRoot::Ir(_)));
     }
 
@@ -841,7 +894,7 @@ mod path_cache_tests {
                 is_static: None,
                 size: None,
                 projection: None,
-                admit: false,
+                admit: None,
             };
             assert_eq!(calc(&q, &doc).len(), 3);
             for _ in 0..3 {
