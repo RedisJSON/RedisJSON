@@ -193,8 +193,8 @@ enum IrSeg {
     Filter(FastFilter),
 }
 
-/// A slice, as `calc_range` reads it: `None` bounds are the start / the end of the array.
-#[derive(Debug)]
+/// A slice: `None` bounds are the start / the end of the array.
+#[derive(Debug, Clone, Copy)]
 struct IrRange {
     start: Option<i64>,
     end: Option<i64>,
@@ -1511,8 +1511,9 @@ fn scan_static_steps<'p>(path: &'p str, mut emit: impl FnMut(StaticStep<'p>)) ->
     Some(())
 }
 
-/// Parse an index as i64, saturating to i64::MAX or i64::MIN on overflow (see
-/// `PathCalculator::parse_index`).
+/// Parse an index as i64, saturating to i64::MAX or i64::MIN on overflow instead of
+/// panicking. The PEG grammar (`number` rule) already guarantees the input is well-formed
+/// (optional '-' followed by ASCII digits), so overflow is the only reason parsing can fail.
 fn parse_index(s: &str) -> i64 {
     s.parse::<i64>().unwrap_or_else(|_| {
         if s.starts_with('-') {
@@ -1523,14 +1524,15 @@ fn parse_index(s: &str) -> i64 {
     })
 }
 
-/// Parse a slice step as usize, saturating to usize::MAX on overflow (see
-/// `PathCalculator::parse_step`).
+/// Parse a slice step as usize, saturating to usize::MAX on overflow. The PEG grammar
+/// (`pos_number` rule) guarantees only ASCII digits reach here, so overflow is the only
+/// reason parsing can fail.
 fn parse_step(s: &str) -> usize {
     s.parse::<usize>().unwrap_or(usize::MAX)
 }
 
 /// An index counted from the start (`i >= 0`) or the end (`i < 0`) of an array of `n`
-/// elements, clamped to `0..=n` (see `PathCalculator::calc_abs_index`).
+/// elements, clamped to `0..=n`.
 fn calc_abs_index(i: i64, n: usize) -> usize {
     if i >= 0 {
         (i as usize).min(n)
@@ -2932,7 +2934,7 @@ fn lower_filter_at(filter: &Pair<'_, Rule>, depth: usize) -> Option<FastFilter> 
     Some(FastFilter { groups })
 }
 
-/// Lower a slice to the bounds `calc_range` computes from it.
+/// Lower a slice to its bounds and step, as `PathCalculator::walk` applies them.
 fn lower_range(range: Pair<'_, Rule>) -> Option<IrRange> {
     let spec = range.into_inner().next()?;
     let rule = spec.as_rule();
@@ -2982,7 +2984,8 @@ fn lower_path(root: &Pairs<'_, Rule>) -> Option<PathIr> {
 }
 
 /// Resolve a singular `@` query against a candidate with direct key / index lookups.
-/// Mirrors `calc_literal`, `calc_strings` and `calc_indexes` for a single name/index.
+/// Mirrors the `Key`, `Keys` and `Indexes` steps of `PathCalculator::walk` for a single
+/// name / index.
 fn fast_resolve<'j, S: SelectValue>(
     steps: &[FastStep],
     json: &ValueRef<'j, S>,
@@ -3198,6 +3201,186 @@ impl<'a, S: SelectValue> Iterator for UnifiedIter<'a, S> {
     }
 }
 
+/// One segment of a path, as [`PathCalculator::walk`] applies it.
+enum Step<'s, K, I, F> {
+    /// `..`: the next segment applies to this node and to every descendant.
+    FullScan,
+    /// `*`: every member or element.
+    All,
+    /// `.key`: one member.
+    Key(&'s str),
+    /// `['a','b']`: these members, unescaped, in order.
+    Keys(K),
+    /// `[n,m]`: these elements, as written (negative from the end).
+    Indexes(I),
+    /// A slice.
+    Range(IrRange),
+    /// `[?...]`: the members or elements the filter accepts.
+    Filter(F),
+    /// No segment left (or `EOI`): `json` is a result.
+    End,
+    /// A segment the walk does not handle: it selects nothing.
+    Unhandled,
+}
+
+/// A source of path segments for [`PathCalculator::walk`], which holds the selector logic
+/// for both: the pest tree of a compiled path (the interpreter, [`PestWalk`]) and the
+/// owned form of a cached path ([`IrWalk`]). A source decodes its segments, evaluates its
+/// filters and receives the results.
+trait Walk<'s, 'j, S: SelectValue, PT: UserPathTracker> {
+    /// The segments not yet applied. Cloned once per selected node.
+    type Segs: Clone;
+    type Keys: Iterator<Item = Cow<'s, str>>;
+    type Indexes: Iterator<Item = i64>;
+    type Filter;
+
+    /// Take the next segment off `segs`.
+    fn next_step(segs: &mut Self::Segs) -> Step<'s, Self::Keys, Self::Indexes, Self::Filter>;
+
+    /// Before the candidates of one filtered container are tested.
+    fn begin_filter(&mut self, _container: &ValueRef<'j, S>) {}
+
+    /// Whether `filter` accepts `candidate`.
+    fn test(&mut self, filter: &Self::Filter, candidate: &ValueRef<'j, S>) -> bool;
+
+    /// One selected node. `Break` stops the walk.
+    fn emit(&mut self, result: CalculationResult<'j, S, PT>) -> ControlFlow<()>;
+}
+
+/// The names of a pest `string_list`, unescaped.
+struct PestKeys<'i>(Pairs<'i, Rule>);
+
+impl<'i> Iterator for PestKeys<'i> {
+    type Item = Cow<'i, str>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        self.0.next().map(unescape_string_value)
+    }
+}
+
+/// The indexes of a pest `numbers_list`, parsed.
+struct PestIndexes<'i>(Pairs<'i, Rule>);
+
+impl Iterator for PestIndexes<'_> {
+    type Item = i64;
+
+    fn next(&mut self) -> Option<i64> {
+        self.0.next().map(|index| parse_index(index.as_str()))
+    }
+}
+
+/// The interpreter: segments are pest pairs, filters are evaluated by `evaluate_filter`
+/// with the query's caches, results go to `data`.
+struct PestWalk<'c, 'd, 'v, 'i, 'j, S: SelectValue, UPTG: UserPathTrackerGenerator> {
+    calc: &'c PathCalculator<'i, UPTG>,
+    data: &'d mut PathCalculatorData<'v, 'j, S, UPTG::PT>,
+}
+
+impl<'i, 'j: 'i, S: SelectValue, UPTG: UserPathTrackerGenerator> Walk<'i, 'j, S, UPTG::PT>
+    for PestWalk<'_, '_, '_, 'i, 'j, S, UPTG>
+{
+    type Segs = Pairs<'i, Rule>;
+    type Keys = PestKeys<'i>;
+    type Indexes = PestIndexes<'i>;
+    type Filter = Pair<'i, Rule>;
+
+    fn next_step(segs: &mut Self::Segs) -> Step<'i, Self::Keys, Self::Indexes, Self::Filter> {
+        let Some(curr) = segs.next() else {
+            return Step::End;
+        };
+        trace!("calc_internal curr {:?}", &curr.as_rule());
+        match curr.as_rule() {
+            Rule::full_scan => Step::FullScan,
+            Rule::all => Step::All,
+            Rule::literal => Step::Key(curr.as_str()),
+            Rule::string_list => Step::Keys(PestKeys(curr.into_inner())),
+            Rule::numbers_list => Step::Indexes(PestIndexes(curr.into_inner())),
+            Rule::numbers_range => lower_range(curr).map_or_else(
+                || {
+                    trace!("calc_internal: malformed range");
+                    Step::Unhandled
+                },
+                Step::Range,
+            ),
+            Rule::filter => Step::Filter(curr),
+            Rule::EOI => Step::End,
+            other => {
+                trace!("calc_internal: unhandled rule {:?}", other);
+                Step::Unhandled
+            }
+        }
+    }
+
+    fn begin_filter(&mut self, container: &ValueRef<'j, S>) {
+        trace!("calc_internal type {:?}", container.get_type());
+        if container.len().is_some_and(|len| len > 1) {
+            self.data.root_cache.get_or_insert_with(Default::default);
+        }
+    }
+
+    fn test(&mut self, filter: &Self::Filter, candidate: &ValueRef<'j, S>) -> bool {
+        trace_user_data!("calc_internal v {:?}", candidate);
+        self.calc
+            .evaluate_filter(filter.clone().into_inner(), candidate.clone(), self.data)
+    }
+
+    fn emit(&mut self, result: CalculationResult<'j, S, UPTG::PT>) -> ControlFlow<()> {
+        self.data.emit(result)
+    }
+}
+
+/// The names of an owned `Strings` segment.
+struct IrKeys<'s>(std::slice::Iter<'s, Box<str>>);
+
+impl<'s> Iterator for IrKeys<'s> {
+    type Item = Cow<'s, str>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        self.0.next().map(|key| Cow::Borrowed(&**key))
+    }
+}
+
+/// A cached path: segments are owned ([`IrSeg`]), filters are lowered ([`FastFilter`])
+/// and need no calculation context, results go to `emit`.
+struct IrWalk<'e, F> {
+    emit: &'e mut F,
+}
+
+impl<'s, 'j, S: SelectValue, PT: UserPathTracker, F> Walk<'s, 'j, S, PT> for IrWalk<'_, F>
+where
+    S: 'j,
+    F: FnMut(CalculationResult<'j, S, PT>) -> ControlFlow<()>,
+{
+    type Segs = &'s [IrSeg];
+    type Keys = IrKeys<'s>;
+    type Indexes = std::iter::Copied<std::slice::Iter<'s, i64>>;
+    type Filter = &'s FastFilter;
+
+    fn next_step(segs: &mut Self::Segs) -> Step<'s, Self::Keys, Self::Indexes, Self::Filter> {
+        let Some((curr, rest)) = segs.split_first() else {
+            return Step::End;
+        };
+        *segs = rest;
+        match curr {
+            IrSeg::FullScan => Step::FullScan,
+            IrSeg::All => Step::All,
+            IrSeg::Key(key) => Step::Key(key),
+            IrSeg::Strings(keys) => Step::Keys(IrKeys(keys.iter())),
+            IrSeg::Indexes { values, .. } => Step::Indexes(values.iter().copied()),
+            IrSeg::Range(range) => Step::Range(*range),
+            IrSeg::Filter(filter) => Step::Filter(filter),
+        }
+    }
+
+    fn test(&mut self, filter: &Self::Filter, candidate: &ValueRef<'j, S>) -> bool {
+        fast_filter(filter, candidate)
+    }
+
+    fn emit(&mut self, result: CalculationResult<'j, S, PT>) -> ControlFlow<()> {
+        (self.emit)(result)
+    }
+}
+
 impl<'i, UPTG: UserPathTrackerGenerator> PathCalculator<'i, UPTG> {
     #[must_use]
     pub const fn create(query: &'i Query<'i>) -> PathCalculator<'i, UPTG> {
@@ -3229,235 +3412,6 @@ impl<'i, UPTG: UserPathTrackerGenerator> PathCalculator<'i, UPTG> {
                 .unwrap_or(TermEvaluationResult::Invalid),
             _ => TermEvaluationResult::NodeList(results.into_iter().map(|r| r.res).collect()),
         }
-    }
-
-    fn calc_full_scan<'j, 'k, 'l, S: SelectValue>(
-        &self,
-        pairs: Pairs<'i, Rule>,
-        json: ValueRef<'j, S>,
-        path_tracker: Option<PathTracker<'l, 'k>>,
-        calc_data: &mut PathCalculatorData<'_, 'j, S, UPTG::PT>,
-    ) -> ControlFlow<()> {
-        // The selectors after `..` match nothing on a scalar, so skip scalar descendants.
-        match json.get_type() {
-            SelectValueType::Object => {
-                for (key, val) in value_ref_items!(json) {
-                    let is_container = matches!(
-                        val.get_type(),
-                        SelectValueType::Object | SelectValueType::Array
-                    );
-                    if !is_container {
-                        continue;
-                    }
-                    let path_tracker = path_tracker.as_ref().map(|pt| create_str_tracker(key, pt));
-                    self.calc_internal(
-                        pairs.clone(),
-                        val.clone(),
-                        path_tracker.clone(),
-                        calc_data,
-                    )?;
-                    self.calc_full_scan(pairs.clone(), val, path_tracker, calc_data)?;
-                }
-            }
-            SelectValueType::Array => {
-                for (i, v) in value_ref_values!(json).enumerate() {
-                    let is_container = matches!(
-                        v.get_type(),
-                        SelectValueType::Object | SelectValueType::Array
-                    );
-                    if !is_container {
-                        continue;
-                    }
-                    let path_tracker = path_tracker.as_ref().map(|pt| create_index_tracker(i, pt));
-                    self.calc_internal(pairs.clone(), v.clone(), path_tracker.clone(), calc_data)?;
-                    self.calc_full_scan(pairs.clone(), v, path_tracker, calc_data)?;
-                }
-            }
-            _ => {}
-        }
-        ControlFlow::Continue(())
-    }
-
-    fn calc_all<'j: 'i, 'k, 'l, S: SelectValue>(
-        &self,
-        pairs: Pairs<'i, Rule>,
-        json: ValueRef<'j, S>,
-        path_tracker: Option<PathTracker<'l, 'k>>,
-        calc_data: &mut PathCalculatorData<'_, 'j, S, UPTG::PT>,
-    ) -> ControlFlow<()> {
-        match json.get_type() {
-            SelectValueType::Object => {
-                for (key, val) in value_ref_items!(json) {
-                    let new_tracker = path_tracker.as_ref().map(|pt| create_str_tracker(key, pt));
-                    self.calc_internal(pairs.clone(), val, new_tracker, calc_data)?;
-                }
-            }
-            SelectValueType::Array => {
-                for (i, v) in value_ref_values!(json).enumerate() {
-                    let new_tracker = path_tracker.as_ref().map(|pt| create_index_tracker(i, pt));
-                    self.calc_internal(pairs.clone(), v, new_tracker, calc_data)?;
-                }
-            }
-            _ => {}
-        }
-        ControlFlow::Continue(())
-    }
-
-    fn calc_literal<'j: 'i, 'k, 'l, S: SelectValue>(
-        &self,
-        pairs: Pairs<'i, Rule>,
-        curr: Pair<'i, Rule>,
-        json: ValueRef<'j, S>,
-        path_tracker: Option<PathTracker<'l, 'k>>,
-        calc_data: &mut PathCalculatorData<'_, 'j, S, UPTG::PT>,
-    ) -> ControlFlow<()> {
-        let key = curr.as_str();
-        if let Some(val) = value_ref_get_key!(json, key) {
-            let new_tracker = path_tracker
-                .as_ref()
-                .map(|pt| create_str_tracker(Cow::Borrowed(key), pt));
-            self.calc_internal(pairs, val, new_tracker, calc_data)?;
-        }
-        ControlFlow::Continue(())
-    }
-
-    fn calc_strings<'j: 'i, 'k, 'l, S: SelectValue>(
-        &self,
-        pairs: Pairs<'i, Rule>,
-        curr: Pair<'i, Rule>,
-        json: ValueRef<'j, S>,
-        path_tracker: Option<PathTracker<'l, 'k>>,
-        calc_data: &mut PathCalculatorData<'_, 'j, S, UPTG::PT>,
-    ) -> ControlFlow<()> {
-        for c in curr.into_inner() {
-            let unescaped = unescape_string_value(c);
-            if let Some(val) = value_ref_get_key!(json, &unescaped) {
-                let new_tracker = path_tracker
-                    .as_ref()
-                    .map(|pt| create_str_tracker(unescaped, pt));
-                self.calc_internal(pairs.clone(), val, new_tracker, calc_data)?;
-            }
-        }
-        ControlFlow::Continue(())
-    }
-
-    fn calc_abs_index(i: i64, n: usize) -> usize {
-        calc_abs_index(i, n)
-    }
-
-    /// Parse a string as i64, saturating to i64::MAX or i64::MIN on overflow
-    /// instead of panicking. The PEG grammar (`number` rule) already guarantees
-    /// the input is well-formed (optional '-' followed by ASCII digits), so
-    /// overflow is the only reason parsing can fail.
-    fn parse_index(s: &str) -> i64 {
-        parse_index(s)
-    }
-
-    /// Parse a string as usize, saturating to usize::MAX on overflow. The PEG
-    /// grammar (`pos_number` rule) guarantees only ASCII digits reach here, so
-    /// overflow is the only reason parsing can fail.
-    fn parse_step(s: &str) -> usize {
-        parse_step(s)
-    }
-
-    fn calc_indexes<'j: 'i, 'k, 'l, S: SelectValue>(
-        &self,
-        pairs: Pairs<'i, Rule>,
-        curr: Pair<'i, Rule>,
-        json: ValueRef<'j, S>,
-        path_tracker: Option<PathTracker<'l, 'k>>,
-        calc_data: &mut PathCalculatorData<'_, 'j, S, UPTG::PT>,
-    ) -> ControlFlow<()> {
-        if json.get_type() != SelectValueType::Array {
-            return ControlFlow::Continue(());
-        }
-        let Some(n) = json.len() else {
-            return ControlFlow::Continue(());
-        };
-        for c in curr.into_inner() {
-            let i = Self::calc_abs_index(Self::parse_index(c.as_str()), n);
-            if let Some(e) = value_ref_get_index!(json, i) {
-                let new_tracker = path_tracker.as_ref().map(|pt| create_index_tracker(i, pt));
-                self.calc_internal(pairs.clone(), e, new_tracker, calc_data)?;
-            }
-        }
-        ControlFlow::Continue(())
-    }
-
-    fn calc_range<'j: 'i, 'k, 'l, S: SelectValue>(
-        &self,
-        pairs: Pairs<'i, Rule>,
-        curr: Pair<'i, Rule>,
-        json: ValueRef<'j, S>,
-        path_tracker: Option<PathTracker<'l, 'k>>,
-        calc_data: &mut PathCalculatorData<'_, 'j, S, UPTG::PT>,
-    ) -> ControlFlow<()> {
-        if json.get_type() != SelectValueType::Array {
-            return ControlFlow::Continue(());
-        }
-        let Some(n) = json.len() else {
-            return ControlFlow::Continue(());
-        };
-        let Some(range_spec) = curr.into_inner().next() else {
-            trace!("calc_range: missing range specification");
-            return ControlFlow::Continue(());
-        };
-        let (start, end, step) = match range_spec.as_rule() {
-            Rule::right_range => {
-                let mut it = range_spec.into_inner();
-                let start = 0;
-                let Some(p) = it.next() else {
-                    trace!("calc_range right_range: missing end index");
-                    return ControlFlow::Continue(());
-                };
-                let end = Self::calc_abs_index(Self::parse_index(p.as_str()), n);
-                let step = it.next().map_or(1, |s| Self::parse_step(s.as_str()));
-                (start, end, step)
-            }
-            Rule::all_range => {
-                let mut it = range_spec.into_inner();
-                let step = it.next().map_or(1, |s| Self::parse_step(s.as_str()));
-                (0, n, step)
-            }
-            Rule::left_range => {
-                let mut it = range_spec.into_inner();
-                let Some(p) = it.next() else {
-                    trace!("calc_range left_range: missing start index");
-                    return ControlFlow::Continue(());
-                };
-                let start = Self::calc_abs_index(Self::parse_index(p.as_str()), n);
-                let end = n;
-                let step = it.next().map_or(1, |s| Self::parse_step(s.as_str()));
-                (start, end, step)
-            }
-            Rule::full_range => {
-                let mut it = range_spec.into_inner();
-                let Some(p1) = it.next() else {
-                    trace!("calc_range full_range: missing start");
-                    return ControlFlow::Continue(());
-                };
-                let Some(p2) = it.next() else {
-                    trace!("calc_range full_range: missing end");
-                    return ControlFlow::Continue(());
-                };
-                let start = Self::calc_abs_index(Self::parse_index(p1.as_str()), n);
-                let end = Self::calc_abs_index(Self::parse_index(p2.as_str()), n);
-                let step = it.next().map_or(1, |s| Self::parse_step(s.as_str()));
-                (start, end, step)
-            }
-            other => {
-                trace!("calc_range: unexpected inner rule {:?}", other);
-                return ControlFlow::Continue(());
-            }
-        };
-
-        for i in (start..end).step_by(step) {
-            if let Some(e) = value_ref_get_index!(json, i) {
-                let new_tracker = path_tracker.as_ref().map(|pt| create_index_tracker(i, pt));
-                self.calc_internal(pairs.clone(), e, new_tracker, calc_data)?;
-            }
-        }
-        ControlFlow::Continue(())
     }
 
     fn evaluate_single_term<'j: 'i, S: SelectValue>(
@@ -3977,115 +3931,183 @@ impl<'i, UPTG: UserPathTrackerGenerator> PathCalculator<'i, UPTG> {
         upt
     }
 
+    /// Select with the pest segments `pairs` (see [`PathCalculator::walk`]).
     fn calc_internal<'j: 'i, 'k, 'l, S: SelectValue>(
         &self,
-        mut pairs: Pairs<'i, Rule>,
+        pairs: Pairs<'i, Rule>,
         json: ValueRef<'j, S>,
         path_tracker: Option<PathTracker<'l, 'k>>,
         calc_data: &mut PathCalculatorData<'_, 'j, S, UPTG::PT>,
     ) -> ControlFlow<()> {
-        let curr = pairs.next();
-        match curr {
-            Some(curr) => {
-                trace!("calc_internal curr {:?}", &curr.as_rule());
-                match curr.as_rule() {
-                    Rule::full_scan => {
-                        self.calc_internal(
-                            pairs.clone(),
-                            json.clone(),
-                            path_tracker.clone(),
-                            calc_data,
-                        )?;
-                        self.calc_full_scan(pairs, json, path_tracker, calc_data)?;
-                    }
-                    Rule::all => self.calc_all(pairs, json, path_tracker, calc_data)?,
-                    Rule::literal => {
-                        self.calc_literal(pairs, curr, json, path_tracker, calc_data)?
-                    }
-                    Rule::string_list => {
-                        self.calc_strings(pairs, curr, json, path_tracker, calc_data)?;
-                    }
-                    Rule::numbers_list => {
-                        self.calc_indexes(pairs, curr, json, path_tracker, calc_data)?;
-                    }
-                    Rule::numbers_range => {
-                        self.calc_range(pairs, curr, json, path_tracker, calc_data)?;
-                    }
-                    Rule::filter => {
-                        let json_type = json.get_type();
-                        if json_type == SelectValueType::Array
-                            || json_type == SelectValueType::Object
-                        {
-                            if json.len().is_some_and(|len| len > 1) {
-                                calc_data.root_cache.get_or_insert_with(Default::default);
-                            }
-                            /* lets expend the array, this is how most json path engines work.
-                             * Personally, I think this if should not exists. */
-                            let unified_iter = if json_type == SelectValueType::Object {
-                                UnifiedIter::Object(value_ref_items!(json))
-                            } else {
-                                UnifiedIter::Array(value_ref_values!(json).enumerate())
-                            };
+        let mut walk = PestWalk {
+            calc: self,
+            data: calc_data,
+        };
+        self.walk(&mut walk, pairs, json, path_tracker)
+    }
 
-                            if let Some(pt) = path_tracker {
-                                trace_user_data!(
-                                    "calc_internal type {:?} path_tracker {:?}",
-                                    json_type,
-                                    &pt
-                                );
-                                for item in unified_iter {
-                                    let v = item.value();
-                                    trace_user_data!("calc_internal v {:?}", &v);
-                                    if self.evaluate_filter(
-                                        curr.clone().into_inner(),
-                                        v.clone(),
-                                        calc_data,
-                                    ) {
-                                        let new_tracker = Some(item.create_tracker(&pt));
-                                        self.calc_internal(
-                                            pairs.clone(),
-                                            v,
-                                            new_tracker,
-                                            calc_data,
-                                        )?;
-                                    }
-                                }
-                            } else {
-                                trace!("calc_internal type {:?} path_tracker None", json_type);
-                                for item in unified_iter {
-                                    let v = item.value();
-                                    trace_user_data!("calc_internal v {:?}", &v);
-                                    if self.evaluate_filter(
-                                        curr.clone().into_inner(),
-                                        v.clone(),
-                                        calc_data,
-                                    ) {
-                                        self.calc_internal(pairs.clone(), v, None, calc_data)?;
-                                    }
-                                }
-                            }
-                        }
-                        // Per RFC 9535 s2.3.5.2: "The filter selector works
-                        // with arrays and objects exclusively. [...] Applied
-                        // to a primitive value, it selects nothing."
+    /// Apply the segments `segs` to `json`, from either segment source (see [`Walk`]):
+    /// the selectors of RFC 9535 that a compiled path can hold, in document order.
+    /// `path_tracker` is the path to `json` when the caller tracks paths.
+    fn walk<'s, 'j, 'k, 'l, S: SelectValue, W: Walk<'s, 'j, S, UPTG::PT>>(
+        &self,
+        w: &mut W,
+        mut segs: W::Segs,
+        json: ValueRef<'j, S>,
+        path_tracker: Option<PathTracker<'l, 'k>>,
+    ) -> ControlFlow<()> {
+        match W::next_step(&mut segs) {
+            Step::End => {
+                return w.emit(CalculationResult {
+                    res: json,
+                    path_tracker: path_tracker.map(|pt| self.generate_path(pt)),
+                });
+            }
+            Step::Unhandled => {}
+            Step::FullScan => {
+                self.walk(w, segs.clone(), json.clone(), path_tracker.clone())?;
+                self.walk_descendants(w, segs, json, path_tracker)?;
+            }
+            Step::All => match json.get_type() {
+                SelectValueType::Object => {
+                    for (key, val) in value_ref_items!(json) {
+                        let new_tracker =
+                            path_tracker.as_ref().map(|pt| create_str_tracker(key, pt));
+                        self.walk(w, segs.clone(), val, new_tracker)?;
                     }
-                    Rule::EOI => {
-                        calc_data.emit(CalculationResult {
-                            res: json,
-                            path_tracker: path_tracker.map(|pt| self.generate_path(pt)),
-                        })?;
+                }
+                SelectValueType::Array => {
+                    for (i, v) in value_ref_values!(json).enumerate() {
+                        let new_tracker =
+                            path_tracker.as_ref().map(|pt| create_index_tracker(i, pt));
+                        self.walk(w, segs.clone(), v, new_tracker)?;
                     }
-                    _ => {
-                        trace!("calc_internal: unhandled rule {:?}", curr.as_rule());
+                }
+                _ => {}
+            },
+            Step::Key(key) => {
+                if let Some(val) = value_ref_get_key!(json, key) {
+                    let new_tracker = path_tracker
+                        .as_ref()
+                        .map(|pt| create_str_tracker(Cow::Borrowed(key), pt));
+                    self.walk(w, segs, val, new_tracker)?;
+                }
+            }
+            Step::Keys(keys) => {
+                for key in keys {
+                    if let Some(val) = value_ref_get_key!(json, &key) {
+                        let new_tracker =
+                            path_tracker.as_ref().map(|pt| create_str_tracker(key, pt));
+                        self.walk(w, segs.clone(), val, new_tracker)?;
                     }
                 }
             }
-            None => {
-                calc_data.emit(CalculationResult {
-                    res: json,
-                    path_tracker: path_tracker.map(|pt| self.generate_path(pt)),
-                })?;
+            Step::Indexes(indexes) => {
+                if json.get_type() != SelectValueType::Array {
+                    return ControlFlow::Continue(());
+                }
+                let Some(n) = json.len() else {
+                    return ControlFlow::Continue(());
+                };
+                for index in indexes {
+                    let i = calc_abs_index(index, n);
+                    if let Some(e) = value_ref_get_index!(json, i) {
+                        let new_tracker =
+                            path_tracker.as_ref().map(|pt| create_index_tracker(i, pt));
+                        self.walk(w, segs.clone(), e, new_tracker)?;
+                    }
+                }
             }
+            Step::Range(range) => {
+                if json.get_type() != SelectValueType::Array {
+                    return ControlFlow::Continue(());
+                }
+                let Some(n) = json.len() else {
+                    return ControlFlow::Continue(());
+                };
+                let start = range.start.map_or(0, |i| calc_abs_index(i, n));
+                let end = range.end.map_or(n, |i| calc_abs_index(i, n));
+                for i in (start..end).step_by(range.step) {
+                    if let Some(e) = value_ref_get_index!(json, i) {
+                        let new_tracker =
+                            path_tracker.as_ref().map(|pt| create_index_tracker(i, pt));
+                        self.walk(w, segs.clone(), e, new_tracker)?;
+                    }
+                }
+            }
+            Step::Filter(filter) => {
+                let json_type = json.get_type();
+                // Per RFC 9535 s2.3.5.2: "The filter selector works with arrays and
+                // objects exclusively. [...] Applied to a primitive value, it selects
+                // nothing."
+                if json_type == SelectValueType::Array || json_type == SelectValueType::Object {
+                    w.begin_filter(&json);
+                    /* lets expend the array, this is how most json path engines work.
+                     * Personally, I think this if should not exists. */
+                    let unified_iter = if json_type == SelectValueType::Object {
+                        UnifiedIter::Object(value_ref_items!(json))
+                    } else {
+                        UnifiedIter::Array(value_ref_values!(json).enumerate())
+                    };
+                    if let Some(pt) = path_tracker {
+                        for item in unified_iter {
+                            let v = item.value();
+                            if w.test(&filter, &v) {
+                                let new_tracker = Some(item.create_tracker(&pt));
+                                self.walk(w, segs.clone(), v, new_tracker)?;
+                            }
+                        }
+                    } else {
+                        for item in unified_iter {
+                            let v = item.value();
+                            if w.test(&filter, &v) {
+                                self.walk(w, segs.clone(), v, None)?;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        ControlFlow::Continue(())
+    }
+
+    /// Apply `segs` to every descendant of `json` (the rest of `..`), parents first.
+    fn walk_descendants<'s, 'j, 'k, 'l, S: SelectValue, W: Walk<'s, 'j, S, UPTG::PT>>(
+        &self,
+        w: &mut W,
+        segs: W::Segs,
+        json: ValueRef<'j, S>,
+        path_tracker: Option<PathTracker<'l, 'k>>,
+    ) -> ControlFlow<()> {
+        // The selectors after `..` match nothing on a scalar, so skip scalar descendants.
+        match json.get_type() {
+            SelectValueType::Object => {
+                for (key, val) in value_ref_items!(json) {
+                    if !matches!(
+                        val.get_type(),
+                        SelectValueType::Object | SelectValueType::Array
+                    ) {
+                        continue;
+                    }
+                    let path_tracker = path_tracker.as_ref().map(|pt| create_str_tracker(key, pt));
+                    self.walk(w, segs.clone(), val.clone(), path_tracker.clone())?;
+                    self.walk_descendants(w, segs.clone(), val, path_tracker)?;
+                }
+            }
+            SelectValueType::Array => {
+                for (i, v) in value_ref_values!(json).enumerate() {
+                    if !matches!(
+                        v.get_type(),
+                        SelectValueType::Object | SelectValueType::Array
+                    ) {
+                        continue;
+                    }
+                    let path_tracker = path_tracker.as_ref().map(|pt| create_index_tracker(i, pt));
+                    self.walk(w, segs.clone(), v.clone(), path_tracker.clone())?;
+                    self.walk_descendants(w, segs.clone(), v, path_tracker)?;
+                }
+            }
+            _ => {}
         }
         ControlFlow::Continue(())
     }
@@ -4176,10 +4198,11 @@ impl<'i, UPTG: UserPathTrackerGenerator> PathCalculator<'i, UPTG> {
             .tracker_generator
             .as_ref()
             .map(|_| create_empty_tracker());
-        let _ = self.calc_ir(path.segs(), json, tracker, &mut |matched| {
+        let mut emit = |matched| {
             results.push(matched);
             ControlFlow::Continue(())
-        });
+        };
+        let _ = self.walk(&mut IrWalk { emit: &mut emit }, path.segs(), json, tracker);
         results
     }
 
@@ -4196,196 +4219,19 @@ impl<'i, UPTG: UserPathTrackerGenerator> PathCalculator<'i, UPTG> {
             .tracker_generator
             .as_ref()
             .map(|_| create_empty_tracker());
-        let _ = self.calc_ir(
-            path.segs(),
-            json,
-            tracker,
-            &mut |matched| match visit(matched) {
-                ControlFlow::Continue(()) => ControlFlow::Continue(()),
-                ControlFlow::Break(value) => {
-                    outcome = ControlFlow::Break(value);
-                    ControlFlow::Break(())
-                }
-            },
-        );
+        let mut emit = |matched| match visit(matched) {
+            ControlFlow::Continue(()) => ControlFlow::Continue(()),
+            ControlFlow::Break(value) => {
+                outcome = ControlFlow::Break(value);
+                ControlFlow::Break(())
+            }
+        };
+        let _ = self.walk(&mut IrWalk { emit: &mut emit }, path.segs(), json, tracker);
         outcome
     }
 
-    /// `calc_full_scan` for a path in owned form.
-    fn calc_ir_full_scan<'j, 'k, 'l, S: SelectValue, F>(
-        &self,
-        segs: &[IrSeg],
-        json: ValueRef<'j, S>,
-        path_tracker: Option<PathTracker<'l, 'k>>,
-        emit: &mut F,
-    ) -> ControlFlow<()>
-    where
-        F: FnMut(CalculationResult<'j, S, UPTG::PT>) -> ControlFlow<()>,
-    {
-        // As in `calc_full_scan`: the selectors after `..` match nothing on a scalar, so
-        // skip scalar descendants.
-        match json.get_type() {
-            SelectValueType::Object => {
-                for (key, val) in value_ref_items!(json) {
-                    if !matches!(
-                        val.get_type(),
-                        SelectValueType::Object | SelectValueType::Array
-                    ) {
-                        continue;
-                    }
-                    let path_tracker = path_tracker.as_ref().map(|pt| create_str_tracker(key, pt));
-                    self.calc_ir(segs, val.clone(), path_tracker.clone(), emit)?;
-                    self.calc_ir_full_scan(segs, val, path_tracker, emit)?;
-                }
-            }
-            SelectValueType::Array => {
-                for (i, v) in value_ref_values!(json).enumerate() {
-                    if !matches!(
-                        v.get_type(),
-                        SelectValueType::Object | SelectValueType::Array
-                    ) {
-                        continue;
-                    }
-                    let path_tracker = path_tracker.as_ref().map(|pt| create_index_tracker(i, pt));
-                    self.calc_ir(segs, v.clone(), path_tracker.clone(), emit)?;
-                    self.calc_ir_full_scan(segs, v, path_tracker, emit)?;
-                }
-            }
-            _ => {}
-        }
-        ControlFlow::Continue(())
-    }
-
-    /// `calc_internal` for a path in owned form: the same nodes, in the same order, with
-    /// the same path trackers, as the interpreter selects on the pest tree the segments
-    /// were lowered from. Each arm mirrors the interpreter function named beside it.
-    fn calc_ir<'j, 'k, 'l, S: SelectValue, F>(
-        &self,
-        segs: &[IrSeg],
-        json: ValueRef<'j, S>,
-        path_tracker: Option<PathTracker<'l, 'k>>,
-        emit: &mut F,
-    ) -> ControlFlow<()>
-    where
-        F: FnMut(CalculationResult<'j, S, UPTG::PT>) -> ControlFlow<()>,
-    {
-        let Some((curr, segs)) = segs.split_first() else {
-            return emit(CalculationResult {
-                res: json,
-                path_tracker: path_tracker.map(|pt| self.generate_path(pt)),
-            });
-        };
-        match curr {
-            IrSeg::FullScan => {
-                self.calc_ir(segs, json.clone(), path_tracker.clone(), emit)?;
-                self.calc_ir_full_scan(segs, json, path_tracker, emit)?;
-            }
-            // calc_all
-            IrSeg::All => match json.get_type() {
-                SelectValueType::Object => {
-                    for (key, val) in value_ref_items!(json) {
-                        let new_tracker =
-                            path_tracker.as_ref().map(|pt| create_str_tracker(key, pt));
-                        self.calc_ir(segs, val, new_tracker, emit)?;
-                    }
-                }
-                SelectValueType::Array => {
-                    for (i, v) in value_ref_values!(json).enumerate() {
-                        let new_tracker =
-                            path_tracker.as_ref().map(|pt| create_index_tracker(i, pt));
-                        self.calc_ir(segs, v, new_tracker, emit)?;
-                    }
-                }
-                _ => {}
-            },
-            // calc_literal
-            IrSeg::Key(key) => {
-                if let Some(val) = value_ref_get_key!(json, key) {
-                    let new_tracker = path_tracker
-                        .as_ref()
-                        .map(|pt| create_str_tracker(Cow::Borrowed(&**key), pt));
-                    self.calc_ir(segs, val, new_tracker, emit)?;
-                }
-            }
-            // calc_strings
-            IrSeg::Strings(keys) => {
-                for key in keys {
-                    if let Some(val) = value_ref_get_key!(json, key) {
-                        let new_tracker = path_tracker
-                            .as_ref()
-                            .map(|pt| create_str_tracker(Cow::Borrowed(&**key), pt));
-                        self.calc_ir(segs, val, new_tracker, emit)?;
-                    }
-                }
-            }
-            // calc_indexes
-            IrSeg::Indexes { values, .. } => {
-                if json.get_type() != SelectValueType::Array {
-                    return ControlFlow::Continue(());
-                }
-                let Some(n) = json.len() else {
-                    return ControlFlow::Continue(());
-                };
-                for value in values {
-                    let i = calc_abs_index(*value, n);
-                    if let Some(e) = value_ref_get_index!(json, i) {
-                        let new_tracker =
-                            path_tracker.as_ref().map(|pt| create_index_tracker(i, pt));
-                        self.calc_ir(segs, e, new_tracker, emit)?;
-                    }
-                }
-            }
-            // calc_range
-            IrSeg::Range(range) => {
-                if json.get_type() != SelectValueType::Array {
-                    return ControlFlow::Continue(());
-                }
-                let Some(n) = json.len() else {
-                    return ControlFlow::Continue(());
-                };
-                let start = range.start.map_or(0, |i| calc_abs_index(i, n));
-                let end = range.end.map_or(n, |i| calc_abs_index(i, n));
-                for i in (start..end).step_by(range.step) {
-                    if let Some(e) = value_ref_get_index!(json, i) {
-                        let new_tracker =
-                            path_tracker.as_ref().map(|pt| create_index_tracker(i, pt));
-                        self.calc_ir(segs, e, new_tracker, emit)?;
-                    }
-                }
-            }
-            // The `Rule::filter` arm of calc_internal, for a lowered filter.
-            IrSeg::Filter(filter) => {
-                let json_type = json.get_type();
-                if json_type == SelectValueType::Array || json_type == SelectValueType::Object {
-                    let unified_iter = if json_type == SelectValueType::Object {
-                        UnifiedIter::Object(value_ref_items!(json))
-                    } else {
-                        UnifiedIter::Array(value_ref_values!(json).enumerate())
-                    };
-                    if let Some(pt) = path_tracker {
-                        for item in unified_iter {
-                            let v = item.value();
-                            if fast_filter(filter, &v) {
-                                let new_tracker = Some(item.create_tracker(&pt));
-                                self.calc_ir(segs, v, new_tracker, emit)?;
-                            }
-                        }
-                    } else {
-                        for item in unified_iter {
-                            let v = item.value();
-                            if fast_filter(filter, &v) {
-                                self.calc_ir(segs, v, None, emit)?;
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        ControlFlow::Continue(())
-    }
-
     /// Walk a static path with direct key / index lookups: the same nodes, in the same
-    /// order, as `calc_literal` / `calc_strings` / `calc_indexes` on its pest form, with no
+    /// order, as `PathCalculator::walk` on its pest form, with no
     /// calculation context. The user path tracker is filled root first, like
     /// `populate_path_tracker`.
     pub fn calc_static<'j: 'i, S: SelectValue>(
@@ -4407,7 +4253,7 @@ impl<'i, UPTG: UserPathTrackerGenerator> PathCalculator<'i, UPTG> {
                     if cur.get_type() != SelectValueType::Array {
                         return None;
                     }
-                    let i = Self::calc_abs_index(value, cur.len()?);
+                    let i = calc_abs_index(value, cur.len()?);
                     cur = value_ref_get_index!(cur, i)?;
                     if let Some(t) = tracker.as_mut() {
                         t.add_index(i);
