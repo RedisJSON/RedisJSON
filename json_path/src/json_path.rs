@@ -2199,6 +2199,49 @@ enum CmpResult {
     NotComparable,
 }
 
+/// An ordering or equality operator of a filter (`> >= < <= == !=`). Every filter
+/// evaluator applies it through [`CmpOp::apply`]: the interpreter, its cached integer
+/// comparison, and a lowered filter.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CmpOp {
+    Gt,
+    Ge,
+    Lt,
+    Le,
+    Eq,
+    Ne,
+}
+
+impl CmpOp {
+    /// `None` for every other filter operator (`=~`, `in`, ...).
+    fn from_rule(rule: Rule) -> Option<Self> {
+        Some(match rule {
+            Rule::gt => CmpOp::Gt,
+            Rule::ge => CmpOp::Ge,
+            Rule::lt => CmpOp::Lt,
+            Rule::le => CmpOp::Le,
+            Rule::eq => CmpOp::Eq,
+            Rule::ne => CmpOp::Ne,
+            _ => return None,
+        })
+    }
+
+    fn apply<S: SelectValue>(
+        self,
+        lhs: &TermEvaluationResult<'_, '_, S>,
+        rhs: &TermEvaluationResult<'_, '_, S>,
+    ) -> bool {
+        match self {
+            CmpOp::Gt => lhs.gt(rhs),
+            CmpOp::Ge => lhs.ge(rhs),
+            CmpOp::Lt => lhs.lt(rhs),
+            CmpOp::Le => lhs.le(rhs),
+            CmpOp::Eq => lhs.eq(rhs),
+            CmpOp::Ne => lhs.ne(rhs),
+        }
+    }
+}
+
 impl<'i, 'j, S: SelectValue> TermEvaluationResult<'i, 'j, S> {
     fn cmp(&self, s: &Self) -> CmpResult {
         match (self, s) {
@@ -2658,17 +2701,6 @@ thread_local! { static CACHED_FILTER_LOWERING_CALLS: std::cell::Cell<usize> = co
 /// Deepest `!` / parenthesis nesting admitted into a cached filter (see `lower_filter_at`).
 const MAX_LOWERED_DEPTH: usize = 16;
 
-/// Comparison operators evaluated by the filter fast path (see [`FastFilter`]).
-#[derive(Clone, Copy, Debug)]
-enum FastCmp {
-    Gt,
-    Ge,
-    Lt,
-    Le,
-    Eq,
-    Ne,
-}
-
 /// One step of a singular `@` query: an object key (`.k`, `['k']`) or an array index (`[n]`).
 #[derive(Debug)]
 enum FastStep {
@@ -2730,7 +2762,7 @@ enum FastTest {
     /// `lhs op rhs`.
     Compare {
         lhs: FastOperand,
-        op: FastCmp,
+        op: CmpOp,
         rhs: FastOperand,
     },
 }
@@ -2840,15 +2872,7 @@ fn lower_single_filter(single: Pair<'_, Rule>) -> Option<FastTest> {
             FastOperand::Const(_) => None,
         };
     };
-    let op = match op.as_rule() {
-        Rule::gt => FastCmp::Gt,
-        Rule::ge => FastCmp::Ge,
-        Rule::lt => FastCmp::Lt,
-        Rule::le => FastCmp::Le,
-        Rule::eq => FastCmp::Eq,
-        Rule::ne => FastCmp::Ne,
-        _ => return None,
-    };
+    let op = CmpOp::from_rule(op.as_rule())?;
     let lhs = lower_filter_operand(left)?;
     let rhs = lower_filter_operand(inner.next()?)?;
     Some(FastTest::Compare { lhs, op, rhs })
@@ -2997,16 +3021,7 @@ fn fast_test<S: SelectValue>(test: &FastTest, json: &ValueRef<'_, S>) -> bool {
         // Existence: any selected node counts (`path_exists`).
         FastTest::Exists(steps) => fast_resolve(steps, json).is_some(),
         FastTest::Compare { lhs, op, rhs } => {
-            let lhs = fast_operand(lhs, json);
-            let rhs = fast_operand(rhs, json);
-            match op {
-                FastCmp::Gt => lhs.gt(&rhs),
-                FastCmp::Ge => lhs.ge(&rhs),
-                FastCmp::Lt => lhs.lt(&rhs),
-                FastCmp::Le => lhs.le(&rhs),
-                FastCmp::Eq => lhs.eq(&rhs),
-                FastCmp::Ne => lhs.ne(&rhs),
-            }
+            op.apply(&fast_operand(lhs, json), &fast_operand(rhs, json))
         }
     }
 }
@@ -3059,7 +3074,7 @@ enum CachedComparison {
     Ready {
         span: u32,
         key_len: u16,
-        operator: Rule,
+        operator: CmpOp,
         rhs: i64,
     },
 }
@@ -3708,7 +3723,7 @@ impl<'i, UPTG: UserPathTrackerGenerator> PathCalculator<'i, UPTG> {
     #[inline(never)]
     fn cached_comparison<'j: 'i, S: SelectValue>(
         left: &Pair<'i, Rule>,
-        operator: Rule,
+        operator: CmpOp,
         right: &Pair<'i, Rule>,
         json: &ValueRef<'j, S>,
         data: &mut PathCalculatorData<'_, 'j, S, UPTG::PT>,
@@ -3736,7 +3751,7 @@ impl<'i, UPTG: UserPathTrackerGenerator> PathCalculator<'i, UPTG> {
         fn classify(
             left: &Pair<'_, Rule>,
             span: u32,
-            operator: Rule,
+            operator: CmpOp,
             right: &Pair<'_, Rule>,
         ) -> CachedComparison {
             #[cfg(test)]
@@ -3755,12 +3770,6 @@ impl<'i, UPTG: UserPathTrackerGenerator> PathCalculator<'i, UPTG> {
                 })
             };
             ready().unwrap_or(CachedComparison::Unsupported { span })
-        }
-        if !matches!(
-            operator,
-            Rule::eq | Rule::ne | Rule::le | Rule::lt | Rule::ge | Rule::gt
-        ) {
-            return None;
         }
         let span = u32::try_from(left.as_span().start()).ok()?;
         let cached = {
@@ -3786,16 +3795,7 @@ impl<'i, UPTG: UserPathTrackerGenerator> PathCalculator<'i, UPTG> {
         let key = left.as_str().get(2..2 + usize::from(key_len))?;
         let lhs = value_ref_get_key!(json, key)
             .map_or(TermEvaluationResult::Invalid, TermEvaluationResult::Value);
-        let rhs = TermEvaluationResult::Integer(rhs);
-        Some(match operator {
-            Rule::eq => lhs.eq(&rhs),
-            Rule::ne => lhs.ne(&rhs),
-            Rule::le => lhs.le(&rhs),
-            Rule::lt => lhs.lt(&rhs),
-            Rule::ge => lhs.ge(&rhs),
-            Rule::gt => lhs.gt(&rhs),
-            _ => return None,
-        })
+        Some(operator.apply(&lhs, &TermEvaluationResult::Integer(rhs)))
     }
 
     fn evaluate_single_filter<'j: 'i, S: SelectValue>(
@@ -3824,22 +3824,21 @@ impl<'i, UPTG: UserPathTrackerGenerator> PathCalculator<'i, UPTG> {
                 return false;
             };
             trace_user_data!("evaluate_single_filter term2 {:?}", &term2);
-            if let Some(result) =
-                Self::cached_comparison(&term1, op.as_rule(), &term2, &json, calc_data)
-            {
-                return result;
+            let cmp = CmpOp::from_rule(op.as_rule());
+            if let Some(cmp) = cmp {
+                if let Some(result) = Self::cached_comparison(&term1, cmp, &term2, &json, calc_data)
+                {
+                    return result;
+                }
             }
             let term1_val = self.evaluate_arith_expr(term1, json.clone(), calc_data);
             trace_user_data!("evaluate_single_filter term1_val {:?}", &term1_val);
             let term2_val = self.evaluate_arith_expr(term2, json, calc_data);
             trace_user_data!("evaluate_single_filter term2_val {:?}", &term2_val);
+            if let Some(cmp) = cmp {
+                return cmp.apply(&term1_val, &term2_val);
+            }
             match op.as_rule() {
-                Rule::gt => term1_val.gt(&term2_val),
-                Rule::ge => term1_val.ge(&term2_val),
-                Rule::lt => term1_val.lt(&term2_val),
-                Rule::le => term1_val.le(&term2_val),
-                Rule::eq => term1_val.eq(&term2_val),
-                Rule::ne => term1_val.ne(&term2_val),
                 Rule::re => term1_val.re(&term2_val, &mut calc_data.caches.borrow_mut().regex),
                 Rule::in_op => term1_val.member_of(&term2_val),
                 // `nin` is the strict negation of `in`: a non-array / absent RHS makes
@@ -4567,7 +4566,7 @@ mod json_path_compiler_tests {
             caches.comparisons[1],
             CachedComparison::Ready {
                 rhs: 1,
-                operator: super::Rule::gt,
+                operator: super::CmpOp::Gt,
                 ..
             }
         ));
