@@ -2782,10 +2782,9 @@ enum FastNode {
 /// A filter whose tests compare singular `@` queries and scalar literals, joined by
 /// `&&`, `||`, `!` and parentheses, in owned form ("lowered"): evaluating a candidate
 /// walks no parse pairs, builds no sub-query context and re-parses no literal. It is
-/// built once per path when the whole path has an owned form ([`PathIr`]), otherwise once
-/// per filtered container. Anything else (`$`, functions, arithmetic, methods, regex, set
-/// operators, array/object literals, non-singular `@` queries) is not lowered and the
-/// whole filter runs through the interpreter unchanged.
+/// built once per path, as part of the path's owned form ([`PathIr`]). Anything else
+/// (`$`, functions, arithmetic, methods, regex, set operators, array/object literals,
+/// non-singular `@` queries) is not lowered, and the path keeps its pest tree.
 /// `groups` is the filter in disjunctive form: OR over groups, AND within a group,
 /// which is exactly the AND-before-OR precedence of `evaluate_filter`.
 #[derive(Debug)]
