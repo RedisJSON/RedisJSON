@@ -47,8 +47,8 @@ pub(super) struct IrRange {
 /// A whole path in owned form. Every valid path whose segments are keys, indexes, unions,
 /// slices, `*`, `..` and filters the fast path can lower has one; a path with any other
 /// filter, and every projection, keeps its pest tree. It holds no reference to the path
-/// string, so it can be kept in the compiled-path cache. The cache is per thread, and a
-/// [`Query`] is not `Send` (its pest tree holds an `Rc`), so it is shared through an `Rc`.
+/// string and no `Rc`, so it can be shared between threads and kept in the compiled-path
+/// cache.
 #[derive(Debug)]
 pub struct PathIr {
     pub(super) segs: Vec<IrSeg>,
@@ -58,7 +58,7 @@ pub struct PathIr {
 /// (`pop_last` / `pop_last_object_key` shorten the query without copying the path).
 #[derive(Debug, Clone)]
 pub struct IrPath {
-    pub(super) ir: Rc<PathIr>,
+    pub(super) ir: Arc<PathIr>,
     pub(super) len: usize,
 }
 
@@ -118,7 +118,7 @@ impl FastFilter {
 }
 
 impl PathIr {
-    /// Heap bytes this path holds (requested sizes), the `Rc` block included.
+    /// Heap bytes this path holds (requested sizes), the `Arc` block included.
     pub(super) fn heap_bytes(&self) -> usize {
         2 * std::mem::size_of::<usize>()
             + std::mem::size_of::<PathIr>()

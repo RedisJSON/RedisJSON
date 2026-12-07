@@ -24,6 +24,7 @@ use std::fmt::Debug;
 use std::ops::ControlFlow;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
+use std::sync::Arc;
 
 /// Cached mirror of Redis' `hide-user-data-from-log` server config.
 ///

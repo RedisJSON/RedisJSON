@@ -30,7 +30,7 @@ struct PathCacheEntry {
     #[cfg(test)]
     bytes: usize,
     path: Box<str>,
-    ir: Rc<PathIr>,
+    ir: Arc<PathIr>,
 }
 
 /// Counters of the calling thread's compiled-path cache (see [`path_cache_stats`]).
@@ -143,7 +143,7 @@ fn with_path_cache<R>(f: impl FnOnce(&mut PathCache) -> R) -> Option<R> {
 }
 
 /// Find an already compiled path. Merely inspecting a query must not admit it.
-pub(super) fn path_cache_lookup(path: &str) -> Option<Rc<PathIr>> {
+pub(super) fn path_cache_lookup(path: &str) -> Option<Arc<PathIr>> {
     with_path_cache(|cache| {
         cache.tick += 1;
         if cache.entries > 0 {
@@ -156,7 +156,7 @@ pub(super) fn path_cache_lookup(path: &str) -> Option<Rc<PathIr>> {
                         let entry = &mut table.slots[i];
                         if *entry.path == *path {
                             entry.used = tick;
-                            return Some(Rc::clone(&entry.ir));
+                            return Some(Arc::clone(&entry.ir));
                         }
                     }
                     None
@@ -208,7 +208,7 @@ fn path_cache_reject(path: &str) {
 /// Add a repeatedly evaluated path, evicting the least recently used
 /// one when the cache is full. False when the path was not added: it is too large (and
 /// is then not admitted again), or the thread is shutting down.
-fn path_cache_insert(path: &str, ir: &Rc<PathIr>) -> bool {
+fn path_cache_insert(path: &str, ir: &Arc<PathIr>) -> bool {
     let bytes = path.len() + ir.heap_bytes();
     let hash = path_cache_hash(path);
     with_path_cache(|cache| {
@@ -223,7 +223,7 @@ fn path_cache_insert(path: &str, ir: &Rc<PathIr>) -> bool {
             #[cfg(test)]
             bytes,
             path: path.into(),
-            ir: Rc::clone(ir),
+            ir: Arc::clone(ir),
         };
         // `Some(evicted entry)` once inserted in a full table; `Err` during thread teardown.
         let inserted = PATH_CACHE_SLOTS.try_with(|table| {
@@ -299,7 +299,7 @@ pub(super) fn path_cache_admit(path: &str, root: &Pairs<'_, Rule>) -> Option<IrP
                 cache.tick += 1;
                 cache.tick
             })?;
-            Some(Rc::clone(&entry.ir))
+            Some(Arc::clone(&entry.ir))
         })
         .ok()
         .flatten();
@@ -310,7 +310,7 @@ pub(super) fn path_cache_admit(path: &str, root: &Pairs<'_, Rule>) -> Option<IrP
                 path_cache_reject(path);
                 return None;
             };
-            let ir = Rc::new(ir);
+            let ir = Arc::new(ir);
             if !path_cache_insert(path, &ir) {
                 return None;
             }
@@ -827,17 +827,28 @@ mod path_cache_tests {
             assert_eq!(get(path, &doc).len(), 3);
         }
         assert_eq!(path_cache_stats().hits, 2);
-        // Another thread starts with an empty cache and admits the path again. A query
-        // never moves between threads (it is not `Send`), so its owned form is held in an
-        // `Rc`.
+        // A query compiled here can be evaluated and dropped on another thread: the owned
+        // form is shared through an `Arc` and is immutable.
+        let ir = match compile(path).unwrap().root {
+            QueryRoot::Ir(ir) => ir,
+            _ => panic!("expected the owned form"),
+        };
         std::thread::spawn(move || {
             let doc = doc;
             assert_eq!(path_cache_stats().entries, 0);
-            for _ in 0..4 {
+            let q = super::Query {
+                root: QueryRoot::Ir(ir),
+                is_static: None,
+                size: None,
+                projection: None,
+                admit: false,
+            };
+            assert_eq!(calc(&q, &doc).len(), 3);
+            for _ in 0..3 {
                 assert_eq!(get(path, &doc).len(), 3);
             }
             let stats = path_cache_stats();
-            assert_eq!((stats.hits, stats.misses, stats.entries), (2, 2, 1));
+            assert_eq!((stats.hits, stats.misses, stats.entries), (1, 2, 1));
         })
         .join()
         .unwrap();
