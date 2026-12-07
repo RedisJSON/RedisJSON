@@ -24,7 +24,6 @@ use std::fmt::Debug;
 use std::ops::ControlFlow;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
-use std::sync::Arc;
 
 /// Cached mirror of Redis' `hide-user-data-from-log` server config.
 ///
@@ -205,8 +204,8 @@ struct IrRange {
 /// A whole path in owned form. Every valid path whose segments are keys, indexes, unions,
 /// slices, `*`, `..` and filters the fast path can lower has one; a path with any other
 /// filter, and every projection, keeps its pest tree. It holds no reference to the path
-/// string and no `Rc`, so it can be shared between threads and kept in the compiled-path
-/// cache.
+/// string, so it can be kept in the compiled-path cache. The cache is per thread, and a
+/// [`Query`] is not `Send` (its pest tree holds an `Rc`), so it is shared through an `Rc`.
 #[derive(Debug)]
 pub struct PathIr {
     segs: Vec<IrSeg>,
@@ -216,7 +215,7 @@ pub struct PathIr {
 /// (`pop_last` / `pop_last_object_key` shorten the query without copying the path).
 #[derive(Debug, Clone)]
 pub struct IrPath {
-    ir: Arc<PathIr>,
+    ir: Rc<PathIr>,
     len: usize,
 }
 
@@ -1555,7 +1554,7 @@ struct PathCacheEntry {
     used: u64,
     bytes: usize,
     path: Box<str>,
-    ir: Arc<PathIr>,
+    ir: Rc<PathIr>,
 }
 
 /// Counters of the calling thread's compiled-path cache (see [`path_cache_stats`]).
@@ -1651,7 +1650,7 @@ fn with_path_cache<R>(f: impl FnOnce(&mut PathCache) -> R) -> Option<R> {
 }
 
 /// Find an already compiled path. Merely inspecting a query must not admit it.
-fn path_cache_lookup(path: &str) -> Option<Arc<PathIr>> {
+fn path_cache_lookup(path: &str) -> Option<Rc<PathIr>> {
     with_path_cache(|cache| {
         cache.tick += 1;
         if cache.stats.entries > 0 {
@@ -1664,7 +1663,7 @@ fn path_cache_lookup(path: &str) -> Option<Arc<PathIr>> {
                         let entry = &mut table.slots[i];
                         if *entry.path == *path {
                             entry.used = tick;
-                            return Some(Arc::clone(&entry.ir));
+                            return Some(Rc::clone(&entry.ir));
                         }
                     }
                     None
@@ -1715,7 +1714,7 @@ fn path_cache_reject(path: &str) {
 
 /// Add a repeatedly evaluated path, evicting the least recently used
 /// one when the cache is full.
-fn path_cache_insert(path: &str, ir: &Arc<PathIr>) {
+fn path_cache_insert(path: &str, ir: &Rc<PathIr>) {
     let bytes = path.len() + ir.heap_bytes();
     let hash = path_cache_hash(path);
     with_path_cache(|cache| {
@@ -1729,7 +1728,7 @@ fn path_cache_insert(path: &str, ir: &Arc<PathIr>) {
             used: cache.tick,
             bytes,
             path: path.into(),
-            ir: Arc::clone(ir),
+            ir: Rc::clone(ir),
         };
         // `Some(bytes of the evicted entry)` once inserted; `None` during thread teardown.
         let inserted = PATH_CACHE_SLOTS.try_with(|table| {
@@ -1792,7 +1791,7 @@ fn path_cache_admit(path: &str, root: &Pairs<'_, Rule>) -> Option<IrPath> {
                 .iter()
                 .zip(&table.slots)
                 .find(|(h, entry)| **h == hash && *entry.path == *path)
-                .map(|(_, entry)| Arc::clone(&entry.ir))
+                .map(|(_, entry)| Rc::clone(&entry.ir))
         })
         .ok()
         .flatten();
@@ -1803,7 +1802,7 @@ fn path_cache_admit(path: &str, root: &Pairs<'_, Rule>) -> Option<IrPath> {
                 path_cache_reject(path);
                 return None;
             };
-            let ir = Arc::new(ir);
+            let ir = Rc::new(ir);
             path_cache_insert(path, &ir);
             ir
         }
@@ -1871,7 +1870,7 @@ impl FastFilter {
 }
 
 impl PathIr {
-    /// Heap bytes this path holds (requested sizes), the `Arc` block included.
+    /// Heap bytes this path holds (requested sizes), the `Rc` block included.
     fn heap_bytes(&self) -> usize {
         2 * std::mem::size_of::<usize>()
             + std::mem::size_of::<PathIr>()
@@ -5537,28 +5536,17 @@ mod path_cache_tests {
             assert_eq!(get(path, &doc).len(), 3);
         }
         assert_eq!(path_cache_stats().hits, 2);
-        // A query compiled here can be evaluated and dropped on another thread: the owned
-        // form is shared through an `Arc` and is immutable.
-        let ir = match compile(path).unwrap().root {
-            QueryRoot::Ir(ir) => ir,
-            _ => panic!("expected the owned form"),
-        };
+        // Another thread starts with an empty cache and admits the path again. A query
+        // never moves between threads (it is not `Send`), so its owned form is held in an
+        // `Rc`.
         std::thread::spawn(move || {
             let doc = doc;
             assert_eq!(path_cache_stats().entries, 0);
-            let q = super::Query {
-                root: QueryRoot::Ir(ir),
-                is_static: None,
-                size: None,
-                projection: None,
-                admit: false,
-            };
-            assert_eq!(calc(&q, &doc).len(), 3);
-            for _ in 0..3 {
+            for _ in 0..4 {
                 assert_eq!(get(path, &doc).len(), 3);
             }
             let stats = path_cache_stats();
-            assert_eq!((stats.hits, stats.misses, stats.entries), (1, 2, 1));
+            assert_eq!((stats.hits, stats.misses, stats.entries), (2, 2, 1));
         })
         .join()
         .unwrap();
