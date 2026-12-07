@@ -1786,16 +1786,22 @@ fn path_cache_admit(path: &str, root: &Pairs<'_, Rule>) -> Option<IrPath> {
     if !with_path_cache(|cache| cache.should_admit(hash))? {
         return None;
     }
-    // A clone of this query may already have admitted it.
+    // A clone of this query may already have admitted it. Reusing that entry is a use, as
+    // a hit is: it must not be the next one evicted.
     let held = PATH_CACHE_SLOTS
         .try_with(|table| {
-            let table = table.borrow();
-            table
+            let table = &mut *table.borrow_mut();
+            let i = table
                 .hashes
                 .iter()
                 .zip(&table.slots)
-                .find(|(h, entry)| **h == hash && *entry.path == *path)
-                .map(|(_, entry)| Rc::clone(&entry.ir))
+                .position(|(h, entry)| *h == hash && *entry.path == *path)?;
+            let entry = &mut table.slots[i];
+            entry.used = with_path_cache(|cache| {
+                cache.tick += 1;
+                cache.tick
+            })?;
+            Some(Rc::clone(&entry.ir))
         })
         .ok()
         .flatten();
@@ -5417,6 +5423,39 @@ mod path_cache_tests {
         }
         let stats = path_cache_stats();
         assert_eq!((stats.entries, stats.oversize), (0, 1));
+    }
+
+    /// A clone of an admitted query that reuses the held entry refreshes it, so the cache
+    /// evicts a path that is not in use instead.
+    #[test]
+    fn reusing_a_held_entry_keeps_it_from_eviction() {
+        let doc = doc();
+        let held = "$.items[?(@.qty>5)].name";
+        let q = compile(held).unwrap();
+        // The second clone admits and inserts the path.
+        for _ in 0..2 {
+            assert_eq!(calc_owned(q.clone(), &doc).len(), 2);
+        }
+        let filler = |i: usize| format!("$.items[*].k{i}");
+        for i in 0..PATH_CACHE_ENTRIES - 1 {
+            for _ in 0..2 {
+                assert!(get(&filler(i), &doc).is_empty());
+            }
+        }
+        assert_eq!(path_cache_stats().entries, PATH_CACHE_ENTRIES);
+        // A third clone reuses the held entry: it is now the most recently used.
+        assert_eq!(calc_owned(q.clone(), &doc).len(), 2);
+        assert_eq!(path_cache_stats().inserts, PATH_CACHE_ENTRIES as u64);
+        // One more path evicts the least recently used entry, the first filler.
+        for _ in 0..2 {
+            assert!(get(&filler(PATH_CACHE_ENTRIES), &doc).is_empty());
+        }
+        assert_eq!(path_cache_stats().evictions, 1);
+        assert!(matches!(compile(held).unwrap().root, QueryRoot::Ir(_)));
+        assert!(matches!(
+            compile(&filler(0)).unwrap().root,
+            QueryRoot::Pest(_)
+        ));
     }
 
     #[test]
