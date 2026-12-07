@@ -17,7 +17,7 @@ use redis_module::rediserror::RedisError;
 use regex::Regex;
 use serde_json::Value;
 use std::borrow::Cow;
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::fmt::Debug;
@@ -143,7 +143,9 @@ mod path_cache;
 
 use self::ir::{lower_range, IrRange, IrSeg, IrWalk};
 pub use self::ir::{IrPath, PathIr};
-use self::path_cache::{path_cache_admit, path_cache_lookup, PATH_CACHE_MAX_PATH_BYTES};
+use self::path_cache::{
+    path_cache_admit, path_cache_lookup, path_cache_new_compile, PATH_CACHE_MAX_PATH_BYTES,
+};
 #[cfg(test)]
 #[allow(unused_imports)] // The standalone binary's tests do not read the counters.
 pub use self::path_cache::{path_cache_stats, PathCacheStats};
@@ -238,14 +240,16 @@ pub struct Query<'i> {
     /// left empty and unused.
     #[allow(dead_code)]
     projection: Option<Pair<'i, Rule>>,
-    /// Set when by-value evaluation can record this path and admit it when repeated.
+    /// Nonzero when by-value evaluation can record this path and admit it when
+    /// repeated: the id of the compile that made this query (see `path_cache_lookup`).
     /// The parse tree already retains its original input string.
     ///
-    /// Clones share the token, so one compile counts as one sighting however many of
-    /// its clones are evaluated: the first by-value evaluation clears it and the
-    /// others skip admission. Like the parse tree's own `Rc`s, it is only ever touched
-    /// by the thread holding the query (`Query` is not `Send`).
-    admit: Option<Rc<Cell<bool>>>,
+    /// Clones copy the id, so one compile counts as one sighting however many of its
+    /// clones are evaluated: the admission ring remembers which compile made a path's
+    /// first sighting, and a clone of that compile is not a second one. A plain `u32`
+    /// sits in the padding a `bool` used, so `Query` stays 128 bytes and needs nothing
+    /// dropped or allocated for it: static paths pay nothing.
+    admit: u32,
 }
 
 #[derive(Debug)]
@@ -265,21 +269,18 @@ impl<'i> Query<'i> {
     #[inline]
     #[allow(dead_code)] // The standalone binary evaluates through `PathCalculator` only.
     pub(crate) fn take_admission(&mut self) {
-        if let Some(token) = self.admit.take() {
-            self.admit_now(&token);
+        let compile = std::mem::take(&mut self.admit);
+        if compile != 0 {
+            self.admit_now(compile);
         }
     }
 
     #[cold]
     #[inline(never)]
     #[allow(dead_code)]
-    fn admit_now(&mut self, token: &Cell<bool>) {
-        // A clone of this compile was evaluated already: it was this compile's sighting.
-        if !token.replace(false) {
-            return;
-        }
+    fn admit_now(&mut self, compile: u32) {
         if let QueryRoot::Pest(root) = &self.root {
-            if let Some(ir) = path_cache_admit(root.get_input(), root) {
+            if let Some(ir) = path_cache_admit(root.get_input(), root, compile) {
                 self.root = QueryRoot::Ir(ir);
             }
         }
@@ -290,7 +291,7 @@ impl<'i> Query<'i> {
     /// then counts as one sighting, not two. Clones made from it are left out too.
     #[allow(dead_code)]
     pub fn skip_admission(&mut self) {
-        self.admit = None;
+        self.admit = 0;
     }
 
     /// Pop the last element from the compiled json path.
@@ -299,7 +300,7 @@ impl<'i> Query<'i> {
     #[allow(dead_code)]
     pub fn pop_last(&mut self) -> Option<(String, JsonPathToken)> {
         // The shortened query no longer means the admitted path. Its clones still do.
-        self.admit = None;
+        self.admit = 0;
         let root = match &mut self.root {
             QueryRoot::Pest(root) => root,
             QueryRoot::Static(steps) => {
@@ -393,7 +394,7 @@ impl<'i> Query<'i> {
             }
             _ => return None,
         };
-        self.admit = None;
+        self.admit = 0;
         *root = remaining;
         self.is_static = None;
         self.size = None;
@@ -1611,7 +1612,7 @@ pub(crate) fn compile(path: &str) -> Result<Query<'_>, QueryCompilationError> {
             is_static: None,
             size: None,
             projection: None,
-            admit: None,
+            admit: 0,
         });
     }
     compile_dynamic_path(path)
@@ -1621,10 +1622,11 @@ pub(crate) fn compile(path: &str) -> Result<Query<'_>, QueryCompilationError> {
 #[inline(never)]
 fn compile_dynamic_path(path: &str) -> Result<Query<'_>, QueryCompilationError> {
     if path.len() > PATH_CACHE_MAX_PATH_BYTES {
-        return compile_with_pest(path, false);
+        return compile_pest(path, 0);
     }
-    if let Some(ir) = path_cache_lookup(path) {
-        return Ok(Query {
+    // A miss is a new compile: its id lets admission count it once (see `Query::admit`).
+    match path_cache_lookup(path) {
+        Ok(ir) => Ok(Query {
             root: QueryRoot::Ir(IrPath {
                 len: ir.segs.len(),
                 ir,
@@ -1632,17 +1634,24 @@ fn compile_dynamic_path(path: &str) -> Result<Query<'_>, QueryCompilationError> 
             is_static: None,
             size: None,
             projection: None,
-            admit: None,
-        });
+            admit: 0,
+        }),
+        Err(compile) => compile_pest(path, compile),
     }
-    compile_with_pest(path, true)
 }
 
 /// The pest route of [`compile`]. `admit` enables admission on a repeated evaluation.
+#[allow(dead_code)] // The standalone binary compiles through `compile` only.
 pub(crate) fn compile_with_pest(
     path: &str,
     admit: bool,
 ) -> Result<Query<'_>, QueryCompilationError> {
+    compile_pest(path, if admit { path_cache_new_compile() } else { 0 })
+}
+
+/// [`compile_with_pest`] for the compile with id `admit` (see `Query::admit`); zero
+/// disables admission.
+fn compile_pest(path: &str, admit: u32) -> Result<Query<'_>, QueryCompilationError> {
     const MAX_NESTING_DEPTH: usize = 128;
     if max_bracket_depth(path) > MAX_NESTING_DEPTH {
         return Err(QueryCompilationError {
@@ -1676,14 +1685,14 @@ pub(crate) fn compile_with_pest(
                     is_static: None,
                     size: None,
                     projection: None,
-                    admit: admit.then(|| Rc::new(Cell::new(true))),
+                    admit,
                 }),
                 QueryClass::Projection => Ok(Query {
                     root: QueryRoot::Pest(empty),
                     is_static: None,
                     size: None,
                     projection: Some(expr),
-                    admit: None,
+                    admit: 0,
                 }),
             }
         }
@@ -4189,5 +4198,16 @@ mod json_path_compiler_tests {
 
         let query = compile("$.[\"foo\"].bar[1]");
         assert_eq!(query.unwrap().size(), 3);
+    }
+}
+
+#[cfg(test)]
+mod query_layout_tests {
+    /// Every compile moves a `Query` and its `Result`; a larger one costs every path,
+    /// static ones included (see `Query::admit`).
+    #[test]
+    fn a_query_stays_within_128_bytes() {
+        assert!(std::mem::size_of::<super::Query>() <= 128);
+        assert!(std::mem::size_of::<Result<super::Query, super::QueryCompilationError>>() <= 128);
     }
 }

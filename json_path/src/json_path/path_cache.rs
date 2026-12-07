@@ -81,6 +81,9 @@ struct PathCache {
     stats: PathCacheStats,
     /// Hashes of the last paths that missed without being admitted, oldest overwritten.
     seen: [u64; PATH_CACHE_ENTRIES],
+    /// `seen_by[i]` is the compile (`Query::admit`) whose evaluation put `seen[i]` in the
+    /// ring: an evaluation of one of its clones is the same sighting.
+    seen_by: [u32; PATH_CACHE_ENTRIES],
     /// Bit `i` is set when the path of `seen[i]` was admitted and could not be cached.
     seen_rejected: u64,
     seen_next: usize,
@@ -112,6 +115,7 @@ thread_local! {
                 bytes: 0,
             },
             seen: [0; PATH_CACHE_ENTRIES],
+            seen_by: [0; PATH_CACHE_ENTRIES],
             seen_rejected: 0,
             seen_next: 0,
         })
@@ -143,8 +147,25 @@ fn with_path_cache<R>(f: impl FnOnce(&mut PathCache) -> R) -> Option<R> {
     PATH_CACHE.try_with(|cache| f(&mut cache.borrow_mut())).ok()
 }
 
-/// Find an already compiled path. Merely inspecting a query must not admit it.
-pub(super) fn path_cache_lookup(path: &str) -> Option<Arc<PathIr>> {
+/// The id of a compile, for `Query::admit`: the tick, never zero.
+fn compile_id(tick: u64) -> u32 {
+    (tick as u32).max(1)
+}
+
+/// A new compile id (see `Query::admit`), for a pest compile that did not look the
+/// cache up.
+#[allow(dead_code)]
+pub(super) fn path_cache_new_compile() -> u32 {
+    with_path_cache(|cache| {
+        cache.tick += 1;
+        compile_id(cache.tick)
+    })
+    .unwrap_or(0)
+}
+
+/// Find an already compiled path. Merely inspecting a query must not admit it. On a miss,
+/// the id of this compile (see `Query::admit`); zero while the thread is shutting down.
+pub(super) fn path_cache_lookup(path: &str) -> Result<Arc<PathIr>, u32> {
     with_path_cache(|cache| {
         cache.tick += 1;
         if cache.entries > 0 {
@@ -166,23 +187,25 @@ pub(super) fn path_cache_lookup(path: &str) -> Option<Arc<PathIr>> {
                 .flatten();
             if let Some(ir) = hit {
                 count!(cache, hits);
-                return Some(ir);
+                return Ok(ir);
             }
         }
         count!(cache, misses);
-        None
+        Err(compile_id(cache.tick))
     })
-    .flatten()
+    .unwrap_or(Err(0))
 }
 
 impl PathCache {
     /// Count evaluations, so a compile used only to inspect a path cannot warm the ring.
-    fn should_admit(&mut self, hash: u64) -> bool {
+    /// `compile` is the evaluated query's compile: its clones are one sighting.
+    fn should_admit(&mut self, hash: u64, compile: u32) -> bool {
         if let Some(i) = self.seen.iter().position(|h| *h == hash) {
-            return self.seen_rejected & (1u64 << i) == 0;
+            return self.seen_by[i] != compile && self.seen_rejected & (1u64 << i) == 0;
         }
         let i = self.seen_next;
         self.seen[i] = hash;
+        self.seen_by[i] = compile;
         self.seen_rejected &= !(1u64 << i);
         self.seen_next = (i + 1) % PATH_CACHE_ENTRIES;
         false
@@ -280,9 +303,9 @@ fn path_cache_insert(path: &str, ir: &Arc<PathIr>) -> bool {
 /// Build and insert the owned form of an admitted path (see [`Query::take_admission`]).
 /// `None` when the path has none or it is not cached (it is too large, or the thread is
 /// shutting down): this evaluation then uses the pest tree, as the later ones do.
-pub(super) fn path_cache_admit(path: &str, root: &Pairs<'_, Rule>) -> Option<IrPath> {
+pub(super) fn path_cache_admit(path: &str, root: &Pairs<'_, Rule>, compile: u32) -> Option<IrPath> {
     let hash = path_cache_hash(path);
-    if !with_path_cache(|cache| cache.should_admit(hash))? {
+    if !with_path_cache(|cache| cache.should_admit(hash, compile))? {
         return None;
     }
     // Another compile of this path, made before it was cached, may already have admitted
@@ -380,7 +403,7 @@ mod path_cache_tests {
         // A second compile without evaluation leaves the admission ring unchanged.
         let q = compile(path).unwrap();
         assert!(matches!(q.root, QueryRoot::Pest(_)));
-        assert!(q.admit.is_some());
+        assert!(q.admit != 0);
         drop(q);
         let second = path_cache_stats();
         assert_eq!((second.hits, second.misses, second.inserts), (0, 2, 0));
@@ -811,7 +834,7 @@ mod path_cache_tests {
         let path = "$.items[?(@.qty>5)].name";
         let _ = compile(path).unwrap();
         let q = compile(path).unwrap();
-        assert!(q.admit.is_some());
+        assert!(q.admit != 0);
         // `PathCalculator::create` borrows the query and does not admit.
         assert_eq!(calc(&q, &doc).len(), 2);
         for _ in 0..4 {
@@ -894,7 +917,7 @@ mod path_cache_tests {
                 is_static: None,
                 size: None,
                 projection: None,
-                admit: None,
+                admit: 0,
             };
             assert_eq!(calc(&q, &doc).len(), 3);
             for _ in 0..3 {
