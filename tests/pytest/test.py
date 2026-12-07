@@ -183,6 +183,22 @@ def testSetGetWholeBasicDocumentShouldBeEqual(env):
     r.assertExists('test')
     r.assertEqual(json.dumps(json.loads(r.execute_command('JSON.GET', 'test'))), data)
 
+def testCompactRootGetReplyBytes(env):
+    for doc in ('null', 'true', '[]', '{}', '[1,256,-2]', '[18446744073709551615]',
+                r'"0123456789abcdef\ntrailing"', r'{"s":"a\"b\n","n":1.5}'):
+        env.expect('JSON.SET', 'root', '$', doc).ok()
+        env.expect('JSON.GET', 'root').equal(doc)
+        env.expect('JSON.GET', 'root', '.').equal(doc)
+        env.expect('JSON.GET', 'root', '$').equal('[' + doc + ']')
+
+    env.expect('JSON.GET', 'root', 'SPACE', ' ', '$').equal(r'[{"s": "a\"b\n","n": 1.5}]')
+    env.expect('JSON.GET', 'root', '$.missing').equal('[]')
+    env.expect('JSON.GET', 'root', '$.n').equal('[1.5]')
+
+    env.expect('JSON.SET', 'root', '$', '[1.5,-2.25,3.0]', 'FPHA', 'FP16').ok()
+    env.expect('JSON.GET', 'root', '$').equal('[[1.5,-2.25,3.0]]')
+
+
 def testSetBehaviorModifyingSubcommands(env):
     """Test JSON.SET's NX and XX subcommands"""
     r = env
@@ -671,6 +687,19 @@ def testToggleCommand(env):
     r.assertOk(r.execute_command('JSON.SET', 'test', '.', '{"foo":"bar"}'))
     r.expect('JSON.TOGGLE','test','.foo').raiseError()
 
+def testMutateCommaNamedSiblings(env):
+    # A member whose name contains a comma is a sibling, not nested under the prefix member
+    env.expect('JSON.SET', 'k', '$', '{"a":1,"a,b":2}').ok()
+    env.expect('JSON.SET', 'k', '$..*', '0').ok()
+    env.expect('JSON.GET', 'k', '$').equal('[{"a":0,"a,b":0}]')
+    env.expect('JSON.DEL', 'k', '$..*').equal(2)
+    env.expect('EXISTS', 'k').equal(0)
+
+    # Real nesting is still collapsed to the top-most ancestor
+    env.expect('JSON.SET', 'k', '$', '{"a":{"b":1},"a,b":2}').ok()
+    env.expect('JSON.DEL', 'k', '$..*').equal(2)
+    env.expect('EXISTS', 'k').equal(0)
+
 def testDelCommand(env):
     """Test REJSON.DEL command"""
     r = env
@@ -842,7 +871,7 @@ def testClearScalar(env):
     r.assertEqual(r.execute_command('JSON.GET', 'test', '$.int'), '[0]')
 
     r.assertEqual(r.execute_command('JSON.CLEAR', 'test', '$.num'), 1)
-    r.assertEqual(r.execute_command('JSON.GET', 'test', '$.num'), '[0]')
+    r.assertEqual(r.execute_command('JSON.GET', 'test', '$.num'), '[0.0]')
 
     r.assertEqual(r.execute_command('JSON.CLEAR', 'test', '$..a'), 1)
     r.assertEqual(r.execute_command('JSON.GET', 'test', '$..a'), '[0]')
@@ -857,6 +886,17 @@ def testClearScalar(env):
 
     # Do not clear null scalar
     r.assertEqual(r.execute_command('JSON.CLEAR', 'test', '$.NoneType'), 0)
+
+
+def testClearPreservesNumericType(env):
+    for delta, expected in [('6', '0'), ('-6', '0'), ('6.2', '0.0')]:
+        for initial, path in [('4', '.'), ('{"field":4}', '.field')]:
+            env.expect('JSON.SET', 'test', '.', initial).ok()
+            env.cmd('JSON.NUMINCRBY', 'test', path, delta)
+            env.expect('JSON.CLEAR', 'test', path).equal(1)
+            env.expect('JSON.GET', 'test', path).equal(expected)
+            env.expect('JSON.CLEAR', 'test', path).equal(0)
+            env.expect('JSON.GET', 'test', path).equal(expected)
 
 
 def testArrayCRUD(env):
@@ -1916,6 +1956,66 @@ def testFilterNegation(env):
     r.expect('JSON.GET', 'doc', '$[?!@.a && @.b]').equal('[{"b":2}]')
     # !(@.a || @.b)
     r.expect('JSON.GET', 'doc', '$[?!(@.a || @.b)]').equal('[{"c":3}]')
+
+def testFilterSingularOperands(env):
+    # Reusing a direct field/integer comparison must preserve selection and
+    # compose with general predicates such as a root-relative operand.
+    r = env
+    doc = {
+        "t": 2, "on": True,
+        "rows": [
+            {"id": 0, "k": 1, "name": "ab", "f": 1.5, "n": None, "s": "a\"b", "v": [1, 2], "x": 1},
+            {"id": 1, "k": 2, "name": "cd", "f": 2.5, "v": {"0": 1}, "y": 1, "d": {"x": 2}},
+            {"id": 2, "k": 3, "name": "ab", "n": 0, "s": "ab", "v": [3]},
+        ],
+        "one": [{"id": 0, "k": 1}],
+    }
+    r.expect('JSON.SET', 'doc', '$', json.dumps(doc)).ok()
+    cases = [
+        ('@["name"] == "ab"', [0, 2]),
+        ("@['x','y']", [0, 1]),
+        ('@.v[0] == 1', [0]),
+        ('@.v[-1] == 3', [2]),
+        ('@.v[-1] == 2', [0]),
+        ('@.v[0,1]', [0, 2]),
+        ('@..x', [0, 1]),
+        ('@.f == 1.5', [0]),
+        ('@.n == null', [0]),
+        ('@.s == "a\\"b"', [0]),
+        ('@.k <= 2', [0, 1]),
+        ('@.k != 2', [0, 2]),
+        ('@.s =~ "^a"', [0, 2]),
+        ('!(@.k == $.t)', [0, 2]),
+        ('@.k >= 2 && !@.n || @.k < 2', [0, 1]),
+        ('@.k > 2', [2]),
+        ('@.k + 1 == 2', [0]),
+        ('@.k * 2 == 4', [1]),
+        ('-@.k == -3', [2]),
+        ('(@.k == 1 || @.k == 3) && @.name == "ab"', [0, 2]),
+        ('true', [0, 1, 2]),
+        ('false', []),
+    ]
+    for filt, ids in cases:
+        for path in ['$.rows[?{}].id'.format(filt),
+                     '$.rows[?({}) && $.on].id'.format(filt),
+                     '$.rows[?!$.missing && ({})].id'.format(filt)]:
+            r.assertEqual(json.loads(r.execute_command('JSON.GET', 'doc', path)), ids, message=path)
+    # A single candidate is evaluated directly.
+    r.expect('JSON.GET', 'doc', '$.one[?@.k == 1].id').equal('[0]')
+    r.expect('JSON.GET', 'doc', '$.one[?@.k == 2].id').equal('[]')
+    # Commands that track the matched paths.
+    r.expect('JSON.NUMINCRBY', 'doc', '$.rows[?@.k > 2].k', 1).equal('[4]')
+    r.expect('JSON.NUMINCRBY', 'doc', '$.rows[?@.k > $.t].k', -1).equal('[3]')
+
+def testStaticPathEdgeCases(env):
+    # Overflowing indexes saturate, as in the full path parser.
+    r = env
+    r.expect('JSON.SET', 'doc', '$', json.dumps({"arr": [1, 2], "a": 1, " a": 2})).ok()
+    r.expect('JSON.GET', 'doc', '$.arr[99999999999999999999]').equal('[]')
+    r.expect('JSON.GET', 'doc', '$.arr[-99999999999999999999]').equal('[1]')
+    # The parser skips whitespace after an opening quote: `[" a"]` names the key `a`.
+    r.expect('JSON.GET', 'doc', '$[" a"]').equal('[1]')
+    r.expect('JSON.GET', 'doc', "$[' a']").equal('[1]')
 
 def testFilterFunctions(env):
     # Test RFC 9535 filter functions: length, count, value, match, search

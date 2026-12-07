@@ -1,4 +1,5 @@
 use itertools::Itertools;
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::io::Write;
 use std::ops::ControlFlow;
@@ -18,14 +19,34 @@ use crate::{
     commands::{prepare_paths_for_updating, FoundIndex, ObjectLen, Values},
     formatter::{RedisJsonFormatter, ReplyFormatOptions},
     manager::{
-        err_invalid_path, err_json, err_projection_readonly, AddUpdateInfo, SetUpdateInfo,
-        UpdateInfo,
+        compile_readonly, err_invalid_path, err_json, err_projection_readonly, AddUpdateInfo,
+        SetUpdateInfo, UpdateInfo,
     },
     redisjson::{normalize_arr_indices, Path, ReplyFormat, SetOptions},
 };
 
 pub struct KeyValue<'a, V: SelectValue> {
     val: ValueRef<'a, V>,
+}
+
+thread_local! {
+    /// Length of the last compact reply serialized on this thread, by either
+    /// `serialize_object` or the native root writer in `to_json_single`. Only a
+    /// size hint: the buffer itself is never kept between commands.
+    static LAST_REPLY_LEN: Cell<usize> = const { Cell::new(0) };
+}
+
+/// Upper bound on the hinted capacity, so one large reply cannot make later small
+/// replies allocate a large transient buffer.
+const REPLY_HINT_CAP: usize = 1 << 20;
+
+/// Initial capacity for a compact reply: the last reply's length plus 1/8, at least
+/// 256 bytes and at most `REPLY_HINT_CAP`. A whole-document reply of similar size to
+/// the previous one is then written without the repeated grow-and-copy steps of a
+/// buffer that starts small.
+fn reply_capacity_hint() -> usize {
+    let last = LAST_REPLY_LEN.with(Cell::get);
+    last.saturating_add(last / 8).clamp(256, REPLY_HINT_CAP)
 }
 
 impl<'a, V: SelectValue + 'a> KeyValue<'a, V> {
@@ -119,11 +140,7 @@ impl<'a, V: SelectValue + 'a> KeyValue<'a, V> {
     }
 
     pub fn get_values<'b>(&'a self, path: &'b str) -> RedisResult<Vec<ValueRef<'a, V>>> {
-        let query = compile(path)?;
-
-        if query.is_projection() {
-            return Err(err_projection_readonly());
-        }
+        let query = compile_readonly(path)?;
         Ok(calc_once(query, self.val.as_ref()))
     }
 
@@ -162,7 +179,12 @@ impl<'a, V: SelectValue + 'a> KeyValue<'a, V> {
     ) -> RedisResult<String> {
         // When using the default formatting, we can use serde_json's default serializer
         if format.no_formatting() {
-            Ok(serde_json::to_string(o)?)
+            let mut out = Vec::with_capacity(reply_capacity_hint());
+            serde_json::to_writer(&mut out, o)?;
+            LAST_REPLY_LEN.with(|c| c.set(out.len()));
+            // SAFETY: serde_json writes valid UTF-8 (the same reasoning as in
+            // `serde_json::to_string`, which this replaces).
+            Ok(unsafe { String::from_utf8_unchecked(out) })
         } else {
             let formatter = RedisJsonFormatter::new(format);
             let mut out = serde_json::Serializer::with_formatter(Vec::new(), formatter);
@@ -282,6 +304,19 @@ impl<'a, V: SelectValue + 'a> KeyValue<'a, V> {
         format: &ReplyFormatOptions,
         is_legacy: bool,
     ) -> RedisResult {
+        if !PATHS && path == "$" && format.no_formatting() {
+            // JSONPath returns a one-element nodelist. Legacy GET returns the document.
+            let mut out = Vec::with_capacity(reply_capacity_hint());
+            if !is_legacy {
+                out.push(b'[');
+            }
+            self.val.as_ref().write_compact_json(&mut out)?;
+            if !is_legacy {
+                out.push(b']');
+            }
+            LAST_REPLY_LEN.with(|c| c.set(out.len()));
+            return Ok(RedisValue::StringBuffer(out));
+        }
         let results = self
             .read_results::<PATHS>(compile(path)?, is_legacy)?
             .ok_or_else(err_invalid_path)?;

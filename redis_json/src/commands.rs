@@ -16,8 +16,8 @@ use crate::defrag::defrag_info;
 use crate::formatter::ReplyFormatOptions;
 use crate::key_value::KeyValue;
 use crate::manager::{
-    err_invalid_path, err_invalid_path_or, err_projection_readonly, Manager, ReadHolder,
-    UpdateInfo, WriteHolder, ERR_RECURSION_LIMIT_EXCEEDED,
+    compile_readonly, err_invalid_path, err_invalid_path_or, err_projection_readonly, Manager,
+    ReadHolder, UpdateInfo, WriteHolder, ERR_RECURSION_LIMIT_EXCEEDED,
 };
 use crate::redisjson::{Format, Path, ReplyFormat, SetOptions, JSON_ROOT_PATH};
 use ijson::FloatType;
@@ -26,10 +26,13 @@ use redis_module::{Context, RedisValue};
 use redis_module::{NextArg, RedisError, RedisResult, RedisString, REDIS_OK};
 use std::borrow::Borrow;
 use std::cmp::Ordering;
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
+use std::mem;
 use std::str::FromStr;
 
-use json_path::{calc_once_with_paths, compile, json_path::Query, json_path::UserPathTracker};
+use json_path::{
+    calc_once, calc_once_with_paths, compile, json_path::Query, json_path::UserPathTracker,
+};
 
 use serde_json::{Number, Value};
 
@@ -254,10 +257,7 @@ pub fn json_exist_command_impl<M: Manager>(
     let key = args.next_arg()?;
     let path = Path::new(args.next_str()?);
     args.done()?;
-    let query = compile(path.get_path())?;
-    if query.is_projection() {
-        return Err(err_projection_readonly());
-    }
+    let query = compile_readonly(path.get_path())?;
     let key = manager.open_key_read(ctx, &key)?;
     let exists = match key.get_value()? {
         Some(value) => json_path::exists(query, value),
@@ -990,9 +990,7 @@ pub fn json_mset_command_impl<M: Manager>(
             // Earlier triplets may create this key or change what the path
             // matches. Validate syntax and projections now; resolve targets
             // in pass two, where an unapplied triplet contributes a nil reply.
-            if compile(path.get_path())?.is_projection() {
-                return Err(err_projection_readonly());
-            }
+            compile_readonly(path.get_path())?;
             Vec::new()
         } else if let Some(existing) = key_value {
             if create_intermediates {
@@ -1198,13 +1196,7 @@ fn find_paths<T: SelectValue, F: Fn(&ValueRef<'_, T>) -> bool>(
     doc: &T,
     f: F,
 ) -> RedisResult<Vec<Vec<String>>> {
-    let query = match compile(path) {
-        Ok(q) => q,
-        Err(e) => return Err(RedisError::String(e.to_string())),
-    };
-    if query.is_projection() {
-        return Err(err_projection_readonly());
-    }
+    let query = compile_readonly(path)?;
     let res = calc_once_with_paths(query, doc);
     Ok(res
         .into_iter()
@@ -1218,13 +1210,7 @@ fn get_all_values_and_paths<'a, T: SelectValue>(
     path: &str,
     doc: &'a T,
 ) -> RedisResult<Vec<(ValueRef<'a, T>, Vec<String>)>> {
-    let query = match compile(path) {
-        Ok(q) => q,
-        Err(e) => return Err(RedisError::String(e.to_string())),
-    };
-    if query.is_projection() {
-        return Err(err_projection_readonly());
-    }
+    let query = compile_readonly(path)?;
     let res = calc_once_with_paths(query, doc);
     Ok(res
         .into_iter()
@@ -1244,20 +1230,6 @@ where
     values_and_paths
         .into_iter()
         .map(|(v, p)| f(v).then_some(p))
-        .collect()
-}
-
-/// Returns a Vec of Values with `None` for Values that do not match the filter
-fn filter_values<T: SelectValue, F>(
-    values_and_paths: Vec<(ValueRef<'_, T>, Vec<String>)>,
-    f: F,
-) -> Vec<Option<ValueRef<'_, T>>>
-where
-    F: Fn(ValueRef<'_, T>) -> bool,
-{
-    values_and_paths
-        .into_iter()
-        .map(|(v, _)| f(v.clone()).then_some(v))
         .collect()
 }
 
@@ -1284,11 +1256,13 @@ fn find_all_values<'a, T: SelectValue, F>(
 where
     F: Fn(ValueRef<'_, T>) -> bool,
 {
-    let res = get_all_values_and_paths(path, doc)?;
-    match res.is_empty() {
-        false => Ok(filter_values(res, f)),
-        _ => Ok(vec![]),
-    }
+    // The callers reply with the values only, so evaluate without path tracking:
+    // no concrete path is built (and dropped) per match.
+    let query = compile_readonly(path)?;
+    Ok(calc_once(query, doc)
+        .into_iter()
+        .map(|v| f(v.clone()).then_some(v))
+        .collect())
 }
 
 fn to_json_value<T>(values: Vec<Option<T>>, none_value: Value) -> Vec<Value>
@@ -1386,30 +1360,25 @@ pub fn prepare_paths_for_updating(paths: &mut Vec<Vec<String>>) {
     paths.sort_by(|v1, v2| compare_paths_for_mutation(v1, v2));
     // Remove paths which are nested by others (on each sub-tree only top most ancestor should be deleted)
     // (TODO: Add a mode in which the jsonpath selector will already skip nested paths)
-    let mut string_paths = paths.iter().map(|v| v.join(",")).collect_vec();
-    string_paths.sort_by(|a, b| {
-        let i_a = a.parse::<usize>();
-        let i_b = b.parse::<usize>();
-        match (i_a, i_b) {
-            (Ok(i1), Ok(i2)) => i1.cmp(&i2),
-            _ => a.cmp(b),
-        }
-    });
-
-    #[allow(clippy::skip_while_next)]
-    paths.retain(|v| {
-        let path = v.join(",");
-        string_paths
-            .iter()
-            .skip_while(|p| {
-                // Check if path is a proper nested path of p
-                // A path is nested if it starts with p followed by a comma, or if it equals p
-                !path.starts_with(*p) || (path.len() > p.len() && !path[p.len()..].starts_with(","))
-            })
-            .next()
-            .map(|found| path == *found)
-            .unwrap_or(false)
-    });
+    let all_paths: HashSet<&[String]> = paths.iter().map(Vec::as_slice).collect();
+    let depths: BTreeSet<usize> = paths.iter().map(Vec::len).collect();
+    let is_nested: Vec<bool> = paths
+        .iter()
+        .map(|path| {
+            // Check if path is a proper nested path of p
+            // A path is nested if its segments start with all of p's segments (compared per
+            // segment, so a member name containing a comma is not mistaken for nesting)
+            depths
+                .range(..path.len())
+                .any(|&prefix_len| all_paths.contains(&path[..prefix_len]))
+        })
+        .collect();
+    let kept: Vec<Vec<String>> = mem::take(paths)
+        .into_iter()
+        .zip(is_nested)
+        .filter_map(|(path, is_nested)| (!is_nested).then_some(path))
+        .collect();
+    *paths = kept;
 }
 
 ///
@@ -3635,5 +3604,15 @@ mod tests {
         let pathes_expected = pathes.clone().into_iter().rev().collect::<Vec<_>>();
         prepare_paths_for_updating(&mut pathes);
         assert_eq!(pathes, pathes_expected);
+    }
+
+    #[test]
+    fn test_prepare_paths_for_updating_keeps_comma_named_siblings() {
+        let path = |segments: &[&str]| segments.iter().map(|s| s.to_string()).collect_vec();
+        let mut paths = vec![path(&["a"]), path(&["a,b"]), path(&["a", "b"])];
+        prepare_paths_for_updating(&mut paths);
+        // `a,b` is a sibling of `a`, not nested under it; `a`/`b` is nested and dropped
+        paths.sort();
+        assert_eq!(paths, vec![path(&["a"]), path(&["a,b"])]);
     }
 }
