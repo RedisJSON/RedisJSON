@@ -1713,15 +1713,16 @@ fn path_cache_reject(path: &str) {
 }
 
 /// Add a repeatedly evaluated path, evicting the least recently used
-/// one when the cache is full.
-fn path_cache_insert(path: &str, ir: &Rc<PathIr>) {
+/// one when the cache is full. False when the path was not added: it is too large (and
+/// is then not admitted again), or the thread is shutting down.
+fn path_cache_insert(path: &str, ir: &Rc<PathIr>) -> bool {
     let bytes = path.len() + ir.heap_bytes();
     let hash = path_cache_hash(path);
     with_path_cache(|cache| {
         if bytes > PATH_CACHE_MAX_ENTRY_BYTES {
             cache.stats.oversize += 1;
             cache.reject(hash);
-            return;
+            return false;
         }
         cache.tick += 1;
         let entry = PathCacheEntry {
@@ -1762,7 +1763,7 @@ fn path_cache_insert(path: &str, ir: &Rc<PathIr>) {
             }
         });
         let Ok(evicted) = inserted else {
-            return;
+            return false;
         };
         if let Some(evicted) = evicted {
             cache.stats.evictions += 1;
@@ -1772,11 +1773,14 @@ fn path_cache_insert(path: &str, ir: &Rc<PathIr>) {
         cache.stats.inserts += 1;
         cache.stats.entries += 1;
         cache.stats.bytes += bytes;
-    });
+        true
+    })
+    .unwrap_or(false)
 }
 
 /// Build and insert the owned form of an admitted path (see [`Query::take_admission`]).
-/// `None` when the path has none or it is too large; the path is then not admitted again.
+/// `None` when the path has none or it is not cached (it is too large, or the thread is
+/// shutting down): this evaluation then uses the pest tree, as the later ones do.
 fn path_cache_admit(path: &str, root: &Pairs<'_, Rule>) -> Option<IrPath> {
     let hash = path_cache_hash(path);
     if !with_path_cache(|cache| cache.should_admit(hash))? {
@@ -1803,7 +1807,9 @@ fn path_cache_admit(path: &str, root: &Pairs<'_, Rule>) -> Option<IrPath> {
                 return None;
             };
             let ir = Rc::new(ir);
-            path_cache_insert(path, &ir);
+            if !path_cache_insert(path, &ir) {
+                return None;
+            }
             ir
         }
     };
@@ -5395,6 +5401,22 @@ mod path_cache_tests {
         }
         let stats = path_cache_stats();
         assert_eq!((stats.entries, stats.hits, stats.oversize), (0, 0, 1));
+    }
+
+    /// A path refused for its size is evaluated by the interpreter on the evaluation that
+    /// admitted it too, not only on the later ones.
+    #[test]
+    fn an_oversize_path_never_uses_its_owned_form() {
+        let doc = doc();
+        let wide = format!("$.items{}", "[*]".repeat(80));
+        for _ in 0..4 {
+            let mut q = compile(&wide).unwrap();
+            q.take_admission();
+            assert!(matches!(q.root, QueryRoot::Pest(_)));
+            assert!(calc(&q, &doc).is_empty());
+        }
+        let stats = path_cache_stats();
+        assert_eq!((stats.entries, stats.oversize), (0, 1));
     }
 
     #[test]
