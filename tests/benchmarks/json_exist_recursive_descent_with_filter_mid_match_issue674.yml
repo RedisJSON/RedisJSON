@@ -1,0 +1,12 @@
+version: 0.2
+name: "json_exist_recursive_descent_with_filter_mid_match_issue674"
+description: "JSON.EXIST test '$..[?(@.uid==575)]' || {issue674.json size: 618 KB} https://oss.redislabs.com/redisjson/performance/"
+
+# uid 575 is the 174th of 347 objects in document order, so JSON.EXIST can stop about halfway
+# through the document. If it stops exiting early, this falls to json_exist_recursive_descent_miss_issue674.
+dbconfig:
+  - dataset: "https://s3.amazonaws.com/benchmarks.redislabs/redisjson/performance.docs/performance.doc_674.rdb"
+clientconfig:
+  benchmark_type: "read-only"
+  tool: memtier_benchmark
+  arguments: "--test-time 60 -c 1 -t 1 --hide-histogram --command 'JSON.EXIST test \"$..[?(@.uid==575)]\"'"

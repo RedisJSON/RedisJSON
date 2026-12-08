@@ -268,3 +268,46 @@ def test_json_exist_on_replica():
         env.assertEqual(replica.execute_command('JSON.EXIST', 'expired', '$'), 0)
     finally:
         master.execute_command('DEBUG', 'SET-ACTIVE-EXPIRE', 1)
+
+
+def _assert_exist(env, key, path, expected):
+    matches = json.loads(env.cmd('JSON.GET', key, path))
+    env.assertEqual(int(len(matches) > 0), expected, message='JSON.GET ' + path[:60])
+    env.assertEqual(env.cmd('JSON.EXIST', key, path), expected, message='JSON.EXIST ' + path[:60])
+
+
+def test_json_exist_deep_documents():
+    env = Env(decodeResponses=True)
+    # 127 nesting levels: the deepest document JSON.SET accepts.
+    depth = 127
+    env.expect('JSON.SET', 'deep_arr', '$', '[' * depth + '1' + ']' * depth).ok()
+    env.expect('JSON.SET', 'deep_obj', '$', '{"a":' * (depth - 1) + '{"leaf":1}' + '}' * (depth - 1)).ok()
+    leaf_arr, leaf_obj = '$' + '[0]' * depth, '$' + '.a' * (depth - 1) + '.leaf'
+    for key, path, expected in [
+        ('deep_arr', leaf_arr, 1), ('deep_arr', leaf_arr + '[0]', 0), ('deep_arr', '$' + '[-1]' * depth, 1),
+        ('deep_arr', '$' + '[*]' * depth, 1), ('deep_arr', '$' + '[*]' * (depth + 1), 0),
+        ('deep_arr', '$..[?(@ == 1)]', 1), ('deep_arr', '$..[?(@ == 2)]', 0),
+        ('deep_obj', leaf_obj, 1), ('deep_obj', leaf_obj + '.x', 0),
+        ('deep_obj', '$' + '.*' * depth, 1), ('deep_obj', '$' + '.*' * (depth + 1), 0),
+        ('deep_obj', '$..leaf', 1), ('deep_obj', '$..nothing', 0),
+        ('deep_obj', '$..[?(@.leaf == 1)]', 1), ('deep_obj', '$..[?(@.leaf == 2)]', 0),
+    ]:
+        _assert_exist(env, key, path, expected)
+
+
+def test_json_exist_wide_documents():
+    env = Env(decodeResponses=True)
+    n = 20000
+    doc = {'arr': list(range(n)), 'obj': {'k%d' % i: i for i in range(n)}}
+    env.expect('JSON.SET', 'wide', '$', json.dumps(doc)).ok()
+    last = n - 1
+    for path, expected in [
+        ('$.arr[%d]' % last, 1), ('$.arr[%d]' % n, 0), ('$.arr[-%d]' % n, 1), ('$.arr[*]', 1),
+        ('$.arr[%d:]' % last, 1), ('$.arr[%d:]' % n, 0), ('$.arr[0:%d:%d]' % (n, last), 1),
+        # Filters with one match (at either end of the array) and with none.
+        ('$.arr[?(@ == 0)]', 1), ('$.arr[?(@ == %d)]' % last, 1), ('$.arr[?(@ < 0)]', 0),
+        ('$.obj.k%d' % last, 1), ('$.obj.k%d' % n, 0), ('$.obj.*', 1),
+        ('$.obj[?(@ == 0)]', 1), ('$.obj[?(@ == %d)]' % last, 1), ('$.obj[?(@ < 0)]', 0),
+        ('$..k%d' % last, 1), ('$..nothing', 0),
+    ]:
+        _assert_exist(env, 'wide', path, expected)
