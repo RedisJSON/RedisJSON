@@ -950,7 +950,9 @@ struct MsetTriplet {
 /// against the document as the previous triplets left it. Only the errors
 /// matter here, and they are the ones `JSON.SET` gives for the same path.
 /// Depth failures on existing keys are deferred to MSET's nil handling in pass two.
-fn validate_mset_path<V: SelectValue>(doc: &V, query: Query) -> RedisResult<()> {
+/// Pass two compiles the path again; only its evaluation counts toward caching it.
+fn validate_mset_path<V: SelectValue>(doc: &V, mut query: Query) -> RedisResult<()> {
+    query.skip_admission();
     if query.is_projection() {
         return Err(err_projection_readonly());
     }
@@ -3579,6 +3581,81 @@ pub fn json_resp_command_impl<M: Manager>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    mod path_cache_admission {
+        use super::*;
+        use crate::ivalue_manager::RedisIValueJsonKeyManager;
+        use ijson::IValue;
+        use json_path::json_path::QueryRoot;
+
+        // Each test runs on its own thread, so each starts with an empty path cache.
+
+        fn manager() -> RedisIValueJsonKeyManager<'static> {
+            RedisIValueJsonKeyManager {
+                phantom: std::marker::PhantomData,
+            }
+        }
+
+        fn doc() -> IValue {
+            serde_json::from_str(r#"{"items":[{"qty":7},{"qty":1}]}"#).unwrap()
+        }
+
+        fn is_cached(path: &str) -> bool {
+            matches!(compile(path).unwrap().root, QueryRoot::Ir(_))
+        }
+
+        /// MSET with auto-create validates a path in pass one, then compiles and
+        /// applies it in pass two: one command, one sighting.
+        fn mset_validate_and_prepare(path: &str, doc: &IValue) {
+            validate_mset_path(doc, compile(path).unwrap()).unwrap();
+            let value = IValue::from(1);
+            let prepared = prepare_set(
+                &manager(),
+                doc,
+                compile(path).unwrap(),
+                &value,
+                SetOptions::None,
+            )
+            .unwrap();
+            assert_eq!(prepared.updates.len(), 1);
+        }
+
+        #[test]
+        fn one_mset_does_not_cache_its_path() {
+            let (doc, path) = (doc(), "$.items[?(@.qty>5)]");
+            mset_validate_and_prepare(path, &doc);
+            assert!(!is_cached(path));
+            // The same path in a second MSET is a reuse.
+            mset_validate_and_prepare(path, &doc);
+            assert!(is_cached(path));
+        }
+
+        /// A SET that matches nothing evaluates clones of one compile to look for
+        /// targets and to check an index it cannot create.
+        #[test]
+        fn one_set_without_a_match_does_not_cache_its_path() {
+            let doc = doc();
+            // A quote in the key leaves the path to pest. It names no node.
+            let path = r#"$["it's"][5]"#;
+            let set = || {
+                let query = compile(path).unwrap();
+                assert!(matches!(query.root, QueryRoot::Pest(_)));
+                let value = IValue::from(1);
+                let err = prepare_set(&manager(), &doc, query.clone(), &value, SetOptions::None)
+                    .err()
+                    .unwrap();
+                assert_eq!(err.to_string(), "ERR array index out of range");
+                assert_eq!(
+                    nothing_to_write(query, &doc).unwrap_err().to_string(),
+                    "ERR array index out of range"
+                );
+            };
+            set();
+            assert!(!is_cached(path));
+            set();
+            assert!(is_cached(path));
+        }
+    }
 
     #[test]
     fn test_prepare_paths_for_updating_with_numeric_pathes() {
