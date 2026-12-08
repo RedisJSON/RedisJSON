@@ -8,6 +8,8 @@ from pathlib import Path
 import shlex
 import shutil
 import subprocess
+import sys
+import time
 
 from redis.client import parse_info
 import yaml
@@ -19,9 +21,26 @@ class RemoteResetError(RuntimeError):
     """Stop the suite if its dedicated remote environment cannot be reset."""
 
 
+# AWS errors that clear up on their own: no instance capacity, or the benchmark subnet (shared with
+# other repos' nightly shards) has no free addresses.
+RETRYABLE_AWS_ERRORS = ('InsufficientInstanceCapacity', 'InsufficientFreeAddressesInSubnet')
+
+
 def provision(state, source, shard=0):
-    from python_terraform import Terraform
+    from python_terraform import Terraform, TerraformCommandError
     from redisbench_admin.utils.remote import fetch_remote_setup_from_config, setup_remote_environment
+
+    # Leave 10 minutes for Terraform to stop, then 5 before GitHub's hard cutoff.
+    deadline = time.monotonic() + 90 * 60
+    supervisor = str(Path(__file__).with_name('terraform_timeout.py').resolve())
+
+    class ProvisioningTerraform(Terraform):
+        def generate_cmd_string(self, cmd, *args, **kwargs):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError('AWS provisioning exceeded its 90-minute retry window')
+            return [sys.executable, supervisor, str(remaining),
+                    *super().generate_cmd_string(cmd, *args, **kwargs)]
 
     config = yaml.safe_load((source / 'defaults.yml').read_text())
     directory, _, _ = fetch_remote_setup_from_config(config['remote'])
@@ -29,12 +48,32 @@ def provision(state, source, shard=0):
     data = {'terraform_dir': directory}
     state.write_text(json.dumps(data))
     organization, repository = os.environ['GITHUB_REPOSITORY'].split('/')
-    result = setup_remote_environment(
-        Terraform(working_dir=directory), os.environ['GITHUB_SHA'],
-        os.environ['GITHUB_ACTOR'],
-        f"redisjson-nightly-{os.environ['GITHUB_RUN_ID']}-{os.environ['GITHUB_RUN_ATTEMPT']}-{shard}",
-        organization, repository, 'github-actions.nightly-comparison', 21600,
-    )
+    terraform = ProvisioningTerraform(working_dir=directory)
+    while True:
+        try:
+            result = setup_remote_environment(
+                terraform, os.environ['GITHUB_SHA'],
+                os.environ['GITHUB_ACTOR'],
+                f"redisjson-nightly-{os.environ['GITHUB_RUN_ID']}-{os.environ['GITHUB_RUN_ATTEMPT']}-{shard}",
+                organization, repository, 'github-actions.nightly-comparison', 21600,
+            )
+            break
+        except TerraformCommandError as error:
+            if error.returncode in (124, 137):
+                raise TimeoutError(f'Terraform exceeded the provisioning deadline (exit {error.returncode}): '
+                                   f'{error.err}') from error
+            # python_terraform stores captured stderr in .err, not .stderr.
+            reason = next((reason for reason in RETRYABLE_AWS_ERRORS if reason in (error.err or '')), None)
+            if reason is None:
+                raise
+            destroy(state, terraform=terraform)
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError(f'AWS {reason} did not clear within the 90-minute retry window') from error
+            delay = min(60, remaining)
+            print(f'{reason}: retrying AWS provisioning in {delay:.0f}s; '
+                  f'{remaining / 60:.1f} minutes remaining', flush=True)
+            time.sleep(delay)
     code, user, server_private, server_public, port, _, client_public = result
     if code:
         raise RuntimeError(f'Terraform apply failed: {code}')
@@ -43,13 +82,14 @@ def provision(state, source, shard=0):
     state.write_text(json.dumps(data))
 
 
-def destroy(state):
+def destroy(state, terraform=None):
     if not state.exists():
         return
     from python_terraform import Terraform, IsNotFlagged
 
     data = json.loads(state.read_text())
-    code, stdout, stderr = Terraform(working_dir=data['terraform_dir']).destroy(
+    terraform = terraform if terraform is not None else Terraform(working_dir=data['terraform_dir'])
+    code, stdout, stderr = terraform.destroy(
         capture_output=True, no_color=IsNotFlagged, force=IsNotFlagged, auto_approve=True,
     )
     if code:
