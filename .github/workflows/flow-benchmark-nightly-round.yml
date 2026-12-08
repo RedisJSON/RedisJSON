@@ -55,13 +55,16 @@ jobs:
             --query SecretString --output text > "$RUNNER_TEMP/benchmark.pem"
 
       - name: Provision a dedicated AWS topology for this shard
+        # Terraform gets 90 minutes plus 10 minutes to stop before this hard cutoff.
+        timeout-minutes: 105
         run: |
           python tests/benchmarks/compare_aws.py provision \
             --state "$RUNNER_TEMP/benchmark-aws.json" \
             --benchmarks-dir nightly-bundle/master/tests/benchmarks --shard ${{ matrix.shard }}
 
       - name: Compare assigned full workloads on AWS
-        timeout-minutes: 300
+        # Leave 15 minutes for setup and cleanup after the 105-minute provisioning step.
+        timeout-minutes: 240
         run: |
           python tests/benchmarks/compare_aws.py run \
             --state "$RUNNER_TEMP/benchmark-aws.json" \
