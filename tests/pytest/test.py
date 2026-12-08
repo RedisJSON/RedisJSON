@@ -2150,6 +2150,9 @@ def testMultiTargetWritesInOneWalk(env):
     run('JSON.ARRINSERT', '$.floats.*', 1, '65536.0')
     run('JSON.ARRINSERT', '$.floats.*', 1, '1.5')
     run('JSON.ARRINSERT', '$.objs[*].x', 1, '[' * 200 + ']' * 200)
+    # A union that selects one array twice inserts into it twice, as two-phase does.
+    env.assertEqual(run('JSON.ARRINSERT', '$.nested[0,0]', 0, '9'), [3, 4])
+    run('JSON.ARRINSERT', '$.nested[0,-3]', 1, '"v"')
 
     # JSON.ARRPOP: empty arrays, matches that are not arrays, indexes in and past range.
     run('JSON.ARRPOP', '$.nested[*]')
@@ -2160,6 +2163,9 @@ def testMultiTargetWritesInOneWalk(env):
     run('JSON.ARRPOP', "$['nested','objs','c']")
     run('JSON.ARRPOP', '$.typed.*', 1)
     run('JSON.ARRPOP', '$.objs[0].x')
+    # A union that selects one array twice pops from it twice.
+    env.assertEqual(run('JSON.ARRPOP', '$.nested[0,0]'), ['2', '1'])
+    run('JSON.ARRPOP', '$.nested[0,-3]', 0)
 
     # JSON.ARRTRIM on every typed-array element type.
     run('JSON.ARRTRIM', '$.nested[*]', 0, 0)
@@ -2168,6 +2174,9 @@ def testMultiTargetWritesInOneWalk(env):
     run('JSON.ARRTRIM', '$.ints[*]', 0, 1)
     run('JSON.ARRTRIM', '$.*', 0, -1)
     run('JSON.ARRTRIM', '$.objs[*].x', 5, 9)
+    # A union that selects one array twice trims it twice.
+    env.assertEqual(run('JSON.ARRTRIM', "$['nested','nested']", 1, 2), [2, 1])
+    run('JSON.ARRTRIM', '$.nested[1,1]', 1, 2)
 
     # JSON.STRAPPEND, JSON.ARRAPPEND and JSON.NUMINCRBY, including a bad operand.
     env.assertEqual(run('JSON.STRAPPEND', '$.*.s', '"z"'), [2, 2])
