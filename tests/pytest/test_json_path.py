@@ -440,6 +440,149 @@ def test_json_path_pairs_with_other_commands_in_multi():
     env.assertContains('projection', str(res[2]))
 
 
+# Examples from the JSON new-API PRD, which proposed J-commands (JARRINDEX, JARRLEN, ...) replying with a map from
+# each match's absolute path to its result. That API is not planned; JSON.PATH next to the existing $-path command,
+# in one transaction, gives the same map. (command, document, path, arguments, expected (path, result) pairs)
+_A = [[1, 2, 3], [2, 3, 4], [3, 4, 5], [4, 5, 6], 7]
+_B = [[1, 2, 3], [2, 3, 4], 5]
+_MAP = {'a': 1, 'b': 2, 'c': {'d': 3, 'e': 4}}
+_NUM = {'a': 'b', 'b': [{'a': 2}, {'a': 5}, {'a': 'c'}]}
+_STR = [['a', 'bb', 'ccc', 0], ['d', 'ee', 'fff', 0], 5, 'gggg']
+_STR_ALL = ['$[0]', '$[1]', '$[2]', '$[3]', '$[0][0]', '$[0][1]', '$[0][2]', '$[0][3]', '$[1][0]', '$[1][1]', '$[1][2]', '$[1][3]']
+_PEOPLE = [{'first': 'f1', 'last': 'l1', 'age': 1}, {'first': 'f2', 'age': 2}, {'last': 'l3', 'age': 3}, {'first': 'f4', 'last': 'l4'}]
+NEW_API_EXAMPLES = [
+    ('JSON.ARRINDEX', _A, '$.*', ['3'], [('$[0]', 2), ('$[1]', 1), ('$[2]', 0), ('$[3]', -1), ('$[4]', None)]),
+    ('JSON.ARRINDEX', _A, '$[1][2]', ['3'], [('$[1][2]', None)]),
+    ('JSON.ARRINDEX', _A, '$[1]', ['300'], [('$[1]', -1)]),
+    ('JSON.ARRINDEX', _A, '$.no_such_path', ['3'], []),
+    ('JSON.ARRINDEX', [1, 2, 3, 4, 5, 8, 7, 6, 5, 4, 3], '$', ['4', '0', '-1'], [('$', 3)]),
+    ('JSON.ARRINSERT', _B, '$.*', ['0', '5'], [('$[0]', 4), ('$[1]', 4), ('$[2]', None)]),
+    ('JSON.ARRINSERT', _B, '$[1][2]', ['0', '5'], [('$[1][2]', None)]),
+    ('JSON.ARRLEN', _B, '$.*', [], [('$[0]', 3), ('$[1]', 3), ('$[2]', None)]),
+    ('JSON.ARRLEN', _B, '$.no_such_path', [], []),
+    ('JSON.ARRPOP', [[1, 2, 3], [2, 3, 4], [], 5], '$.*', [], [('$[0]', 3), ('$[1]', 4), ('$[2]', None), ('$[3]', None)]),
+    ('JSON.ARRPOP', [[1, 2, 3], [2, 3, 4], [], 5], '$[0,1]', [], [('$[0]', 3), ('$[1]', 4)]),
+    ('JSON.ARRTRIM', [[], [1], [2, 3], [4, 5, 6], 7], '$.*', ['0', '1'], [('$[0]', 0), ('$[1]', 1), ('$[2]', 2), ('$[3]', 2), ('$[4]', None)]),
+    # The PRD's motivating case: without paths, nothing says which member each new length belongs to.
+    ('JSON.ARRTRIM', {'c': [1, 2, 3], 'b': [1, 2, 3, 4], 'a': [1, 2, 3, 4, 5]}, '$.*', ['0', '-2'],
+     [("$['c']", 2), ("$['b']", 3), ("$['a']", 4)]),
+    ('JSON.GET', [[1, 2, 3], {'a': 1, 'b': 2, 'c': 3}, 6, 'abc'], '$.*', [],
+     [('$[0]', [1, 2, 3]), ('$[1]', {'a': 1, 'b': 2, 'c': 3}), ('$[2]', 6), ('$[3]', 'abc')]),
+    ('JSON.GET', [{'a': 1, 'b': 2}, {'a': 4}, {'b': 6}], '$[0:10]["a","b"]', [],
+     [("$[0]['a']", 1), ("$[0]['b']", 2), ("$[1]['a']", 4), ("$[2]['b']", 6)]),
+    ('JSON.GET', {'a': 1, 'b': 2}, '$["a", "c", "b", "d"]', [], [("$['a']", 1), ("$['b']", 2)]),
+    ('JSON.GET', _PEOPLE, '$.*["first","last","age"]', [],
+     [("$[0]['first']", 'f1'), ("$[0]['last']", 'l1'), ("$[0]['age']", 1), ("$[1]['first']", 'f2'), ("$[1]['age']", 2),
+      ("$[2]['last']", 'l3'), ("$[2]['age']", 3), ("$[3]['first']", 'f4'), ("$[3]['last']", 'l4')]),
+    ('JSON.NUMINCRBY', _NUM, '$.*', ['1'], [("$['a']", None), ("$['b']", None)]),
+    ('JSON.NUMINCRBY', _NUM, '$..a', ['1'],
+     [("$['a']", None), ("$['b'][0]['a']", 3), ("$['b'][1]['a']", 6), ("$['b'][2]['a']", None)]),
+    ('JSON.OBJKEYS', _MAP, '$', [], [('$', ['a', 'b', 'c'])]),
+    ('JSON.OBJKEYS', _MAP, '$.*', [], [("$['a']", None), ("$['b']", None), ("$['c']", ['d', 'e'])]),
+    ('JSON.OBJLEN', _MAP, '$.*', [], [("$['a']", None), ("$['b']", None), ("$['c']", 2)]),
+    ('JSON.STRAPPEND', ['a', 'bb', 'ccc', 5], '$.*', ['"d"'], [('$[0]', 2), ('$[1]', 3), ('$[2]', 4), ('$[3]', None)]),
+    ('JSON.STRLEN', _STR, '$..*', [], list(zip(_STR_ALL, [None, None, None, 4, 1, 2, 3, None, 1, 2, 3, None]))),
+    ('JSON.TYPE', _STR, '$..*', [], list(zip(_STR_ALL, ['array', 'array', 'integer', 'string'] + ['string'] * 3 + ['integer'] + ['string'] * 3 + ['integer']))),
+    ('JSON.TOGGLE', [True, False, True, False, 0], '$.*', [], [('$[0]', False), ('$[1]', True), ('$[2]', False), ('$[3]', True), ('$[4]', None)]),
+]
+
+
+def _slots(command, reply, protocol=2):
+    # JSON.GET, and JSON.NUMINCRBY on RESP2, reply with one JSON array; JSON.TYPE on RESP3 wraps its array in another;
+    # JSON.ARRPOP JSON-encodes each popped value; JSON.TOGGLE replies 1/0 for each Boolean.
+    if isinstance(reply, str):
+        reply = json.loads(reply)
+    if command == 'JSON.TYPE' and protocol == 3:
+        reply = reply[0]
+    if command == 'JSON.ARRPOP':
+        reply = [None if v is None else json.loads(v) for v in reply]
+    if command == 'JSON.TOGGLE':
+        reply = [None if v is None else bool(v) for v in reply]
+    return reply
+
+
+def check_new_api_examples(protocol):
+    env = Env(protocol=protocol, decodeResponses=True)
+    con = env.getConnection()
+    # On RESP3, FORMAT EXPAND gives the paths as a native array, like the other commands' replies.
+    options = ('FORMAT', 'EXPAND') if protocol == 3 else ()
+    for command, doc, path, args, expected in NEW_API_EXAMPLES:
+        message = '%s %s %s' % (command, path, args)
+        con.execute_command('JSON.SET', 'doc', '$', json.dumps(doc))
+        with con.pipeline(transaction=True) as pipe:
+            pipe.execute_command('JSON.PATH', 'doc', *options, path)
+            pipe.execute_command(command, 'doc', path, *args)
+            locations, reply = pipe.execute()
+        locations = locations[0] if protocol == 3 else json.loads(locations)
+        results = _slots(command, reply, protocol)
+        env.assertEqual(len(locations), len(results), message=message)
+        env.assertEqual(list(zip(locations, results)), expected, message=message)
+    # A Lua script pairs them the same way.
+    con.execute_command('JSON.SET', 'doc', '$', json.dumps(_A))
+    script = "return {redis.call('JSON.PATH', KEYS[1], ARGV[1]), redis.call('JSON.ARRINDEX', KEYS[1], ARGV[1], ARGV[2])}"
+    locations, indexes = env.cmd('EVAL', script, 1, 'doc', '$.*', '3')
+    env.assertEqual(list(zip(json.loads(locations), indexes)), [('$[0]', 2), ('$[1]', 1), ('$[2]', 0), ('$[3]', -1), ('$[4]', None)])
+
+
+def test_json_path_new_api_examples_resp2():
+    check_new_api_examples(2)
+
+
+def test_json_path_new_api_examples_resp3():
+    check_new_api_examples(3)
+
+
+def test_json_path_pairs_with_writes_on_nested_matches():
+    env = Env(decodeResponses=True)
+    con = env.getConnection()
+    # A write works on the nodes JSON.PATH returned before it, even when a parent is changed before its descendants:
+    # the reply has one slot per path, in order, and a slot is nil exactly when that node has the wrong type.
+    numeric = ('integer', 'number')
+    for command, types, doc, args, after in [
+        ('JSON.ARRAPPEND', ('array',), [[1, [2]], 'x'], ['9'], [[1, [2, 9], 9], 'x']),
+        ('JSON.ARRINSERT', ('array',), [[1, [2]]], ['0', '0'], [[0, 1, [0, 2]]]),
+        ('JSON.ARRPOP', ('array',), [[1, [2, 3]], [4]], ['0'], [[[3]], []]),
+        ('JSON.ARRTRIM', ('array',), [[1, [2, 3]], [4]], ['0', '0'], [[1], [4]]),
+        ('JSON.STRAPPEND', ('string',), {'a': 'x', 'b': {'a': 'y'}, 'c': 1}, ['"!"'], {'a': 'x!', 'b': {'a': 'y!'}, 'c': 1}),
+        ('JSON.TOGGLE', ('boolean',), [True, [False], 0], [], [False, [True], 0]),
+        ('JSON.NUMINCRBY', numeric, [1, [2.5], 'x'], ['1'], [2, [3.5], 'x']),
+        ('JSON.NUMMULTBY', numeric, {'a': 2, 'b': [3, 'x']}, ['2'], {'a': 4, 'b': [6, 'x']}),
+    ]:
+        con.execute_command('JSON.SET', 'doc', '$', json.dumps(doc))
+        with con.pipeline(transaction=True) as pipe:
+            pipe.execute_command('JSON.PATH', 'doc', '$..*')
+            pipe.execute_command('JSON.TYPE', 'doc', '$..*')
+            pipe.execute_command(command, 'doc', '$..*', *args)
+            locations, before, reply = pipe.execute()
+        locations, results = json.loads(locations), _slots(command, reply)
+        env.assertEqual(len(locations), len(before), message=command)
+        env.assertEqual(len(locations), len(results), message=command)
+        for location, kind, result in zip(locations, before, results):
+            env.assertEqual(result is None, kind not in types, message='%s %s %s' % (command, location, result))
+        env.assertEqual(json.loads(con.execute_command('JSON.GET', 'doc', '$')), [after], message=command)
+
+    # Member order that differs from insertion order is the same for JSON.PATH and the write that follows it.
+    con.execute_command('JSON.SET', 'doc', '$', '{"c":[1,2,3],"b":[1,2,3,4],"a":[1,2,3,4,5]}')
+    con.execute_command('JSON.DEL', 'doc', '$.c')
+    con.execute_command('JSON.SET', 'doc', '$.c', '[1,2,3]')
+    with con.pipeline(transaction=True) as pipe:
+        pipe.execute_command('JSON.PATH', 'doc', '$.*')
+        pipe.execute_command('JSON.ARRTRIM', 'doc', '$.*', 0, -2)
+        locations, lengths = pipe.execute()
+    locations = json.loads(locations)
+    env.assertEqual(locations, ["$['%s']" % name for name in con.execute_command('JSON.OBJKEYS', 'doc', '$')[0]])
+    for location, length in zip(locations, lengths):
+        env.assertEqual(con.execute_command('JSON.ARRLEN', 'doc', location), [length], message=location)
+
+    # JSON.DEBUG MEMORY reports one size per path.
+    con.execute_command('JSON.SET', 'doc', '$', json.dumps(DOCS['items']))
+    locations = json.loads(con.execute_command('JSON.PATH', 'doc', '$..*'))
+    sizes = con.execute_command('JSON.DEBUG', 'MEMORY', 'doc', '$..*')
+    env.assertEqual(len(locations), len(sizes))
+    for location, size in zip(locations, sizes):
+        env.assertEqual(con.execute_command('JSON.DEBUG', 'MEMORY', 'doc', location), [size], message=location)
+
+
 PATH_LIB = """#!lua name=json_path_test
 redis.register_function{function_name='path_ro', flags={'no-writes'},
     callback=function(keys, args) return redis.call('JSON.PATH', keys[1], unpack(args)) end}
