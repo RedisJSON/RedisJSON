@@ -515,3 +515,56 @@ def test_json_path_order_survives_reload():
     for reload in reloads:
         con.execute_command(*reload)
         env.assertEqual(con.execute_command('JSON.PATH', 'doc', '$..*'), expected, message=' '.join(reload))
+
+
+def _assert_paths(env, key, path, expected):
+    message = '%s %s' % (key, path[:60])
+    env.assertEqual(json.loads(env.cmd('JSON.PATH', key, path)), expected, message=message)
+    values = json.loads(env.cmd('JSON.GET', key, path))
+    env.assertEqual(len(values), len(expected), message=message)
+    for location, value in zip(expected, values):
+        env.assertEqual(json.loads(env.cmd('JSON.GET', key, location)), [value], message=message + ' ' + location[-40:])
+
+
+def test_json_path_deep_documents():
+    env = Env(decodeResponses=True)
+    # 127 nesting levels: the deepest document JSON.SET accepts.
+    depth = 127
+    env.expect('JSON.SET', 'deep_arr', '$', '[' * depth + '1' + ']' * depth).ok()
+    env.expect('JSON.SET', 'deep_obj', '$', '{"a":' * (depth - 1) + '{"leaf":1}' + '}' * (depth - 1)).ok()
+    arr_levels = ['$' + '[0]' * i for i in range(1, depth + 1)]
+    obj_levels = ['$' + "['a']" * i for i in range(1, depth)] + ['$' + "['a']" * (depth - 1) + "['leaf']"]
+    leaf_arr, leaf_obj = arr_levels[-1], obj_levels[-1]
+    for key, path, expected in [
+        ('deep_arr', leaf_arr, [leaf_arr]), ('deep_arr', '$' + '[-1]' * depth, [leaf_arr]),
+        ('deep_arr', '$' + '[*]' * depth, [leaf_arr]), ('deep_arr', '$' + '[*]' * (depth + 1), []),
+        ('deep_arr', '$..[?(@ == 1)]', [leaf_arr]), ('deep_arr', '$..*', arr_levels),
+        ('deep_obj', '$' + '.a' * (depth - 1) + '.leaf', [leaf_obj]), ('deep_obj', leaf_obj, [leaf_obj]),
+        ('deep_obj', '$' + '.*' * depth, [leaf_obj]), ('deep_obj', '$' + '.*' * (depth + 1), []),
+        ('deep_obj', '$..leaf', [leaf_obj]), ('deep_obj', '$..a', obj_levels[:-1]),
+        ('deep_obj', '$..[?(@.leaf == 1)]', [obj_levels[-2]]), ('deep_obj', '$..*', obj_levels),
+    ]:
+        _assert_paths(env, key, path, expected)
+
+
+def test_json_path_wide_documents():
+    env = Env(decodeResponses=True)
+    n = 20000
+    env.expect('JSON.SET', 'wide', '$', json.dumps({'arr': list(range(n)), 'obj': {'k%d' % i: i for i in range(n)}})).ok()
+    arr = ["$['arr'][%d]" % i for i in range(n)]
+    obj = ["$['obj']['k%d']" % i for i in range(n)]
+    last = n - 1
+    # Every match in document order: 20k elements, 20k members, then all 40k (a 750 KB reply).
+    for path, expected in [('$.arr[*]', arr), ('$.obj.*', obj), ('$..*', ["$['arr']", "$['obj']"] + arr + obj)]:
+        env.assertEqual(json.loads(env.cmd('JSON.PATH', 'wide', path)), expected, message=path)
+        env.assertEqual(len(json.loads(env.cmd('JSON.GET', 'wide', path))), len(expected), message=path)
+    # Boundary indexes, slices, and filters matching the first or last element or none.
+    for path, expected in [
+        ('$.arr[%d]' % last, arr[-1:]), ('$.arr[%d]' % n, []), ('$.arr[-%d]' % n, arr[:1]),
+        ('$.arr[%d:]' % last, arr[-1:]), ('$.arr[%d:]' % n, []), ('$.arr[0:%d:%d]' % (n, last), [arr[0], arr[-1]]),
+        ('$.arr[?(@ == 0)]', arr[:1]), ('$.arr[?(@ == %d)]' % last, arr[-1:]), ('$.arr[?(@ < 0)]', []),
+        ('$.obj.k%d' % last, obj[-1:]), ('$.obj.k%d' % n, []),
+        ('$.obj[?(@ == 0)]', obj[:1]), ('$.obj[?(@ == %d)]' % last, obj[-1:]), ('$.obj[?(@ < 0)]', []),
+        ('$..k%d' % last, obj[-1:]), ('$..nothing', []),
+    ]:
+        _assert_paths(env, 'wide', path, expected)

@@ -1,0 +1,11 @@
+version: 0.2
+name: "json_get_recursive_descent_uid_issue674"
+description: "JSON.GET test '$..uid' || {issue674.json size: 618 KB} https://oss.redislabs.com/redisjson/performance/"
+
+# The JSON.GET baseline for json_path_recursive_descent_uid_issue674: the same 347 matches, returned as values.
+dbconfig:
+  - dataset: "https://s3.amazonaws.com/benchmarks.redislabs/redisjson/performance.docs/performance.doc_674.rdb"
+clientconfig:
+  benchmark_type: "read-only"
+  tool: memtier_benchmark
+  arguments: "--test-time 60 -c 1 -t 1 --hide-histogram --command 'JSON.GET test \"$..uid\"'"
