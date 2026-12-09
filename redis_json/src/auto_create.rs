@@ -671,12 +671,8 @@ fn group_creations<'a, V: SelectValue>(
     let replacements: HashSet<ConcretePath> = if replace && !pending.is_empty() {
         targets
             .iter()
-            .filter_map(|target| {
-                target
-                    .value_type
-                    .is_some()
-                    .then(|| target.path.clone().to_string_path())
-            })
+            .filter(|target| target.value_type.is_some())
+            .map(|target| target.path.clone().to_string_path())
             .collect()
     } else {
         HashSet::new()
@@ -1299,14 +1295,6 @@ mod tests {
                 .map(|key| PTrackerElement::Key((*key).into()))
                 .collect(),
         }
-    }
-
-    fn target_paths(targets: &[PTracker]) -> Vec<ConcretePath> {
-        targets
-            .iter()
-            .cloned()
-            .map(UserPathTracker::to_string_path)
-            .collect()
     }
 
     fn indexed_paths(trackers: &[PTracker], indices: &[usize]) -> Vec<ConcretePath> {
