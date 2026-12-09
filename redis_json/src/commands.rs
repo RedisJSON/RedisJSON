@@ -556,8 +556,7 @@ pub fn json_copy_command_impl<M: Manager>(
                 .into_iter()
                 .next()
                 .ok_or_else(err_invalid_path)?;
-            let path = selected.path_tracker.unwrap().to_string_path();
-            let reply_path = KeyValue::format_concrete_path(doc.borrow(), &path)?;
+            let reply_path = KeyValue::<M::V>::format_path(selected.path_tracker.unwrap());
             let serialized = serde_json::to_string(selected.res.as_ref())?;
             let written = destination.set_value(Vec::new(), doc)?;
             (vec![copy_reply(reply_path, serialized, written)], true)
@@ -1493,18 +1492,34 @@ fn sort_paths_for_mutation(indexed_paths: &mut [(usize, Vec<String>)]) {
 /// And longer paths precede shorter paths
 /// And if a path is a sub-path of the other, then only paths with shallower hierarchy (closer to the top-level) remain
 pub fn prepare_paths_for_updating(paths: &mut Vec<Vec<String>>) {
+    prune_update_paths(paths, Vec::as_slice);
+}
+
+/// Keep the typed payload attached while applying the existing string-path rules.
+/// In particular, numeric object keys retain SET's historical mutation order.
+pub(crate) fn prepare_typed_paths_for_updating(paths: &mut Vec<json_path::json_path::PTracker>) {
+    let mut keyed: Vec<_> = mem::take(paths)
+        .into_iter()
+        .map(|tracker| (tracker.clone().to_string_path(), tracker))
+        .collect();
+    prune_update_paths(&mut keyed, |(path, _)| path.as_slice());
+    *paths = keyed.into_iter().map(|(_, tracker)| tracker).collect();
+}
+
+fn prune_update_paths<T>(paths: &mut Vec<T>, path_of: impl Fn(&T) -> &[String]) {
     if paths.len() < 2 {
         // No need to reorder when there are less than 2 paths
         return;
     }
-    paths.sort_by(|v1, v2| compare_paths_for_mutation(v1, v2));
+    paths.sort_by(|v1, v2| compare_paths_for_mutation(path_of(v1), path_of(v2)));
     // Remove paths which are nested by others (on each sub-tree only top most ancestor should be deleted)
     // (TODO: Add a mode in which the jsonpath selector will already skip nested paths)
-    let all_paths: HashSet<&[String]> = paths.iter().map(Vec::as_slice).collect();
-    let depths: BTreeSet<usize> = paths.iter().map(Vec::len).collect();
+    let all_paths: HashSet<&[String]> = paths.iter().map(&path_of).collect();
+    let depths: BTreeSet<usize> = paths.iter().map(|value| path_of(value).len()).collect();
     let is_nested: Vec<bool> = paths
         .iter()
-        .map(|path| {
+        .map(|value| {
+            let path = path_of(value);
             // Check if path is a proper nested path of p
             // A path is nested if its segments start with all of p's segments (compared per
             // segment, so a member name containing a comma is not mistaken for nesting)
@@ -1513,7 +1528,7 @@ pub fn prepare_paths_for_updating(paths: &mut Vec<Vec<String>>) {
                 .any(|&prefix_len| all_paths.contains(&path[..prefix_len]))
         })
         .collect();
-    let kept: Vec<Vec<String>> = mem::take(paths)
+    let kept: Vec<T> = mem::take(paths)
         .into_iter()
         .zip(is_nested)
         .filter_map(|(path, is_nested)| (!is_nested).then_some(path))
@@ -3819,6 +3834,95 @@ mod tests {
         let pathes_expected = pathes.clone().into_iter().rev().collect::<Vec<_>>();
         prepare_paths_for_updating(&mut pathes);
         assert_eq!(pathes, pathes_expected);
+    }
+
+    #[test]
+    fn typed_update_paths_preserve_order_duplicates_and_overlap_pruning() {
+        use json_path::json_path::{PTracker, PTrackerElement};
+        use PTrackerElement::{Index, Key};
+        let mut paths = vec![
+            PTracker {
+                elements: vec![Key("items".into()), Index(2)],
+            },
+            PTracker {
+                elements: vec![Key("items".into()), Index(10)],
+            },
+            PTracker {
+                elements: vec![Key("2".into())],
+            },
+            PTracker {
+                elements: vec![Key("10".into())],
+            },
+            PTracker {
+                elements: vec![Key("02".into())],
+            },
+            PTracker {
+                elements: vec![Key("a".into()), Key("b".into())],
+            },
+            PTracker {
+                elements: vec![Key("a,b".into())],
+            },
+            PTracker {
+                elements: vec![Key("a".into())],
+            },
+            PTracker {
+                elements: vec![Key("a".into())],
+            },
+            PTracker {
+                elements: vec![Key("".into())],
+            },
+        ];
+        let mut expected: Vec<_> = paths
+            .iter()
+            .cloned()
+            .map(UserPathTracker::to_string_path)
+            .collect();
+        prepare_paths_for_updating(&mut expected);
+        prepare_typed_paths_for_updating(&mut paths);
+        assert_eq!(
+            paths
+                .iter()
+                .cloned()
+                .map(UserPathTracker::to_string_path)
+                .collect::<Vec<_>>(),
+            expected
+        );
+        assert_eq!(
+            paths
+                .iter()
+                .filter(|path| path.elements == [Key("a".into())])
+                .count(),
+            2
+        );
+        assert!(paths
+            .iter()
+            .any(|path| path.elements == [Key("a,b".into())]));
+        let indices: Vec<_> = paths
+            .iter()
+            .filter_map(|path| match path.elements.last() {
+                Some(Index(index)) => Some(*index),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(indices, vec![10, 2]);
+        let numeric_keys: Vec<_> = paths
+            .iter()
+            .filter_map(|path| match path.elements.as_slice() {
+                [Key(key)] if key.parse::<usize>().is_ok() => Some(key.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(numeric_keys, vec!["10", "2", "02"]);
+        paths.push(PTracker {
+            elements: Vec::new(),
+        });
+        prepare_typed_paths_for_updating(&mut paths);
+        assert_eq!(
+            paths,
+            vec![PTracker {
+                elements: Vec::new()
+            }]
+        );
     }
 
     #[test]
