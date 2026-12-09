@@ -8,9 +8,10 @@
  */
 
 use crate::auto_create::{
-    attach_creations, auto_create_enabled, has_write_target, nest_in_objects, nothing_to_write,
-    prepare_new_document, prepare_set, root_key_chain, seed_missing_paths,
-    validate_legacy_creation_path, PreparedSet, Seed,
+    apply_copy, attach_creations, auto_create_enabled, copy_reply, has_write_target,
+    nest_in_objects, nothing_to_write, prepare_copy, prepare_new_document, prepare_set,
+    root_key_chain, seed_missing_paths, validate_legacy_creation_path, validate_set_parent,
+    PreparedSet, Seed,
 };
 use crate::defrag::defrag_info;
 use crate::formatter::ReplyFormatOptions;
@@ -467,9 +468,9 @@ macro_rules! json_copy_command {
             flags: [Write, DenyOOM],
             acl_categories: [Write, Single("json")],
             arity: -5,
-            complexity: "O(M+N) where M is the replaced value size and N is the copied value size, plus path traversal",
+            complexity: "O(M+K*N) where M is the total replaced value size, N is the copied value size and K is the number of destinations, plus path traversal",
             since: "99.99.99",
-            summary: "Copy one JSON value to one destination location",
+            summary: "Copy one JSON value to matching destination locations",
             key_spec: [
                 { flags: [ReadOnly, Access], begin_search: Index({ index: 1 }),
                   find_keys: Range({ last_key: 0, steps: 1, limit: 0 }) },
@@ -489,14 +490,6 @@ macro_rules! json_copy_command {
         })]
         $item
     };
-}
-
-fn compile_copy_path<'a>(path: &'a Path<'_>) -> RedisResult<Query<'a>> {
-    let mut query = compile(path.get_path())?;
-    if query.is_projection() || !query.is_static() {
-        return Err(crate::manager::err_copy_single_location());
-    }
-    Ok(query)
 }
 
 pub fn json_copy_command_impl<M: Manager>(
@@ -524,7 +517,10 @@ pub fn json_copy_command_impl<M: Manager>(
     if source_query.is_projection() {
         return Err(err_projection_readonly());
     }
-    let destination_query = compile_copy_path(&destination_path)?;
+    let mut destination_query = compile(destination_path.get_path())?;
+    if destination_query.is_projection() {
+        return Err(err_projection_readonly());
+    }
     let same_key = source_key == destination_key;
     // Detach the selected value and close the source handle before opening a
     // writable handle: the destination may replace the source or an ancestor.
@@ -551,70 +547,51 @@ pub fn json_copy_command_impl<M: Manager>(
         )
     };
     let mut destination = manager.open_key_write(ctx, destination_key)?;
-    let changed = match destination.get_value()? {
-        None if option == SetOptions::AlreadyExists => return Ok(RedisValue::Null),
+    let (replies, attempted) = match destination.get_value()? {
+        None if option == SetOptions::AlreadyExists => return Ok(RedisValue::Array(Vec::new())),
         None => {
             let doc = prepare_new_document(&manager, &destination_path, value)?;
-            destination.set_value(Vec::new(), doc)?
+            let selected = calc_once_with_paths(destination_query, doc.borrow())
+                .into_iter()
+                .next()
+                .ok_or_else(err_invalid_path)?;
+            let path = selected.path_tracker.unwrap().to_string_path();
+            let reply_path = KeyValue::format_concrete_path(doc.borrow(), &path)?;
+            let serialized = serde_json::to_string(selected.res.as_ref())?;
+            let written = destination.set_value(Vec::new(), doc).unwrap_or(false);
+            (vec![copy_reply(reply_path, serialized, written)], true)
+        }
+        Some(_) if destination_path == JSON_ROOT_PATH && option == SetOptions::NotExists => {
+            // SET handles root NX before its path preparation as well.
+            return Ok(RedisValue::Array(Vec::new()));
         }
         Some(doc) => {
-            let existing = calc_once_with_paths(destination_query.clone(), doc)
-                .into_iter()
-                .next();
-            if (existing.is_some() && option == SetOptions::NotExists)
-                || (existing.is_none() && option == SetOptions::AlreadyExists)
+            if destination_query.is_static()
+                && !destination_query.is_projection()
+                && option != SetOptions::AlreadyExists
             {
-                return Ok(RedisValue::Null);
+                validate_set_parent(destination_query.clone(), doc)?;
             }
-            if let Some(selected) = existing {
-                let location = selected.path_tracker.unwrap().to_string_path();
-                if same_key && source_location == location {
-                    return REDIS_OK;
-                }
-                // set_value historically converts some errors to false. Validate
-                // depth here so COPY reports this failure before any mutation.
-                if location
-                    .len()
-                    .saturating_add(value.borrow().calculate_value_depth())
-                    >= json_path::select_value::MAX_DEPTH
-                {
-                    return Err(crate::manager::err_recursion_limit_exceeded());
-                }
-                destination.set_value(location, value)?
-            } else {
-                let PreparedSet {
-                    mut updates,
-                    additions,
-                    ..
-                } = prepare_set(&manager, doc, destination_query.clone(), &value, option)?;
-                let additions = additions?;
-                if updates.is_empty() && additions.is_empty() {
-                    return nothing_to_write(destination_query, doc);
-                }
-                // A static path prepares either one replacement/addition or one
-                // complete missing branch; there are no multi-target partial writes.
-                if let Some(update) = updates.pop() {
-                    match update {
-                        UpdateInfo::SUI(update) => destination.set_value(update.path, value)?,
-                        UpdateInfo::AUI(update) => {
-                            destination.dict_add(update.path, &update.key, value)?
-                        }
-                    }
-                } else {
-                    let created = attach_creations::<M>(&mut destination, Ok(additions));
-                    created.result?;
-                    created.any_created
-                }
-            }
+            let plan = prepare_copy(
+                &manager,
+                doc,
+                destination_query,
+                &value,
+                option,
+                same_key.then_some(source_location.as_slice()),
+                auto_create_enabled(),
+            )?;
+            apply_copy::<M::O, M::V>(&mut destination, plan, &value)?
         }
     };
-    if !changed {
-        return Ok(RedisValue::Null);
+    if attempted {
+        // Assignment can mutate before returning failure; propagate attempted
+        // writes as well as successes so partial changes are not lost.
+        let notified = destination.notify_keyspace_event(ctx, "json.copy");
+        manager.apply_changes(ctx);
+        notified?;
     }
-    let notified = destination.notify_keyspace_event(ctx, "json.copy");
-    manager.apply_changes(ctx);
-    notified?;
-    REDIS_OK
+    Ok(RedisValue::Array(replies))
 }
 
 ///

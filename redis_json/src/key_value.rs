@@ -514,6 +514,34 @@ impl<'a, V: SelectValue + 'a> KeyValue<'a, V> {
         Ok(paths)
     }
 
+    /// Format a prepared write path exactly like JSON.PATH. Missing suffixes
+    /// consist of object keys; existing containers distinguish keys from indices.
+    pub(crate) fn format_concrete_path(root: &V, path: &[String]) -> RedisResult<String> {
+        fn track<V: SelectValue>(
+            node: Option<&V>,
+            path: &[String],
+            tracker: &mut PTracker,
+        ) -> RedisResult<()> {
+            let Some((step, rest)) = path.split_first() else {
+                return Ok(());
+            };
+            let child = if node.is_some_and(|node| node.get_type() == SelectValueType::Array) {
+                let index = step.parse::<usize>().map_err(|_| err_invalid_path())?;
+                tracker.elements.push(PTrackerElement::Index(index));
+                node.and_then(|node| node.get_index(index))
+            } else {
+                tracker.elements.push(PTrackerElement::Key(step.clone()));
+                node.and_then(|node| node.get_key(step))
+            };
+            track(child.as_ref().map(AsRef::as_ref), rest, tracker)
+        }
+        let mut tracker = PTracker {
+            elements: Vec::new(),
+        };
+        track(Some(root), path, &mut tracker)?;
+        Ok(Self::format_path(tracker))
+    }
+
     fn format_path(tracker: PTracker) -> String {
         let capacity = 1 + tracker
             .elements

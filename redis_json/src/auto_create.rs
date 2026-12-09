@@ -236,21 +236,17 @@ fn prepare_set_with<M: Manager>(
 
 /// Prepared COPY writes for an existing document. Construction only borrows the
 /// document; no write handle is available until the complete plan is accepted.
-// The multi-destination executor will consume this plan in the next commit.
-#[allow(dead_code)]
 pub(crate) struct CopyPlan<O> {
     pub replacements: Vec<ConcretePath>,
     pub creations: Vec<CopyCreation<O>>,
 }
 
-#[allow(dead_code)]
 pub(crate) struct CopyCreation<O> {
     pub addition: Addition<O>,
     /// Logical destinations, including leaves combined into one attachment.
     pub destinations: Vec<ConcretePath>,
 }
 
-#[allow(dead_code)]
 pub(crate) fn prepare_copy<M: Manager>(
     manager: &M,
     doc: &M::V,
@@ -342,6 +338,76 @@ pub(crate) fn prepare_copy<M: Manager>(
     })
 }
 
+/// Serialize every reply before writing. Assignment failures are per-target;
+/// an attempted write may mutate a packed array even when it reports failure.
+pub(crate) fn apply_copy<O: Clone + Borrow<V>, V: SelectValue>(
+    destination: &mut impl WriteHolder<O, V>,
+    plan: CopyPlan<O>,
+    value: &O,
+) -> RedisResult<(Vec<RedisValue>, bool)> {
+    let doc = destination
+        .get_value()?
+        .ok_or_else(crate::manager::err_bad_object)?;
+    let serialized = serde_json::to_string(value.borrow())?;
+    let replacement_paths = plan
+        .replacements
+        .iter()
+        .map(|path| KeyValue::format_concrete_path(doc, path))
+        .collect::<RedisResult<Vec<_>>>()?;
+    let creation_replies = plan
+        .creations
+        .iter()
+        .map(|creation| {
+            creation
+                .destinations
+                .iter()
+                .map(|path| {
+                    let reply_path = KeyValue::format_concrete_path(doc, path)?;
+                    let subtree = creation.addition.value.borrow();
+                    let relative = &path[creation.addition.parent.len() + 1..];
+                    let relative_path = KeyValue::format_concrete_path(subtree, relative)?;
+                    let value = KeyValue::new(subtree).to_string_single(
+                        &relative_path,
+                        &crate::formatter::ReplyFormatOptions::new(
+                            false,
+                            crate::redisjson::ReplyFormat::STRING,
+                        ),
+                    )?;
+                    Ok((reply_path, value))
+                })
+                .collect::<RedisResult<Vec<_>>>()
+        })
+        .collect::<RedisResult<Vec<_>>>()?;
+    let attempted = !plan.replacements.is_empty() || !plan.creations.is_empty();
+    let mut replies = Vec::new();
+    for (path, reply_path) in plan.replacements.into_iter().zip(replacement_paths) {
+        let written = destination.set_value(path, value.clone()).unwrap_or(false);
+        replies.push(copy_reply(reply_path, serialized.to_owned(), written));
+    }
+    for (creation, rows) in plan.creations.into_iter().zip(creation_replies) {
+        let addition = creation.addition;
+        let written = destination
+            .dict_add(addition.parent, &addition.key, addition.value)
+            .unwrap_or(false);
+        replies.extend(
+            rows.into_iter()
+                .map(|(path, value)| copy_reply(path, value, written)),
+        );
+    }
+    Ok((replies, attempted))
+}
+
+pub(crate) fn copy_reply(path: String, value: String, written: bool) -> RedisValue {
+    RedisValue::Array(vec![
+        RedisValue::BulkString(path),
+        if written {
+            RedisValue::BulkString(value)
+        } else {
+            RedisValue::Null
+        },
+    ])
+}
+
 /// Keep dynamic selectors in the prefix; only plain object fields can be invented.
 fn object_suffix(query: &mut Query) -> Vec<String> {
     let mut keys = Vec::new();
@@ -350,6 +416,38 @@ fn object_suffix(query: &mut Query) -> Vec<String> {
     }
     keys.reverse();
     keys
+}
+
+/// Validate static field parents and array indexes, as in SET PR #1721.
+pub(crate) fn validate_set_parent<V: SelectValue>(mut query: Query, root: &V) -> RedisResult<()> {
+    // Check intermediate indexes too, regardless of the final selector.
+    let mut prefix = query.clone();
+    let mut parent = prefix.clone();
+    while let Some((_, token)) = parent.pop_last() {
+        if token == JsonPathToken::Number
+            && calc_once_with_paths(parent.clone(), root)
+                .iter()
+                .any(|matched| matched.res.as_ref().get_type() == SelectValueType::Array)
+            && calc_once_paths(prefix, root).is_empty()
+        {
+            return Err(RedisError::Str("ERR array index out of range"));
+        }
+        prefix = parent.clone();
+    }
+    let keys = object_suffix(&mut query);
+    for matched in calc_once_with_paths(query, root) {
+        let mut node = matched.res.as_ref();
+        for key in &keys {
+            if node.get_type() != SelectValueType::Object {
+                return Err(err_json("object"));
+            }
+            match node.get_key(key) {
+                Some(ValueRef::Borrowed(child)) => node = child,
+                _ => break,
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Walk the suffix once, stopping at its existing value or first missing key.
@@ -1045,6 +1143,161 @@ mod tests {
 
     fn concrete(parts: &[&str]) -> Vec<String> {
         parts.iter().map(|part| (*part).to_owned()).collect()
+    }
+
+    struct CopyTestWriter {
+        root: IValue,
+        outcomes: std::collections::VecDeque<RedisResult<bool>>,
+        calls: usize,
+    }
+
+    impl CopyTestWriter {
+        fn write(&mut self) -> RedisResult<bool> {
+            self.calls += 1;
+            // Also exercise a backend that mutates before reporting failure.
+            self.root = doc("null");
+            self.outcomes.pop_front().expect("unexpected write")
+        }
+    }
+
+    // COPY must only use get_value, set_value and dict_add on this test holder.
+    macro_rules! unused_copy_methods {
+        ($($name:ident($($arg:ident: $ty:ty),*) -> $ret:ty; )*) => {
+            $(fn $name(&mut self, $($arg: $ty),*) -> $ret {
+                panic!("unexpected COPY call: {}", stringify!($name))
+            })*
+        };
+    }
+
+    impl WriteHolder<IValue, IValue> for CopyTestWriter {
+        fn get_value(&mut self) -> RedisResult<Option<&mut IValue>> {
+            Ok(Some(&mut self.root))
+        }
+        fn set_value(&mut self, _path: Vec<String>, _value: IValue) -> RedisResult<bool> {
+            self.write()
+        }
+        fn dict_add(
+            &mut self,
+            _path: Vec<String>,
+            _key: &str,
+            _value: IValue,
+        ) -> RedisResult<bool> {
+            self.write()
+        }
+        fn arr_pop<C: FnOnce(Option<&IValue>) -> RedisResult>(
+            &mut self,
+            _path: Vec<String>,
+            _index: i64,
+            _callback: C,
+        ) -> RedisResult {
+            panic!("unexpected arr_pop")
+        }
+        unused_copy_methods! {
+            delete() -> RedisResult<()>;
+            merge_value(_path: Vec<String>, _value: IValue) -> RedisResult<bool>;
+            delete_path(_path: Vec<String>) -> RedisResult<bool>;
+            incr_by(_path: Vec<String>, _num: &str) -> RedisResult<serde_json::Number>;
+            mult_by(_path: Vec<String>, _num: &str) -> RedisResult<serde_json::Number>;
+            pow_by(_path: Vec<String>, _num: &str) -> RedisResult<serde_json::Number>;
+            bool_toggle(_path: Vec<String>) -> RedisResult<bool>;
+            str_append(_path: Vec<String>, _value: String) -> RedisResult<usize>;
+            arr_append(_path: Vec<String>, _args: Vec<IValue>, _depth: usize) -> RedisResult<usize>;
+            arr_insert(_path: Vec<String>, _args: &[IValue], _index: i64) -> RedisResult<usize>;
+            arr_insert_with_depth(_path: Vec<String>, _args: &[IValue], _index: i64, _depth: usize) -> RedisResult<usize>;
+            arr_trim(_path: Vec<String>, _start: i64, _stop: i64) -> RedisResult<usize>;
+            clear(_path: Vec<String>) -> RedisResult<usize>;
+            notify_keyspace_event(_ctx: &Context, _command: &str) -> RedisResult<()>;
+        }
+    }
+
+    #[test]
+    fn copy_execution_continues_after_false_and_error_and_marks_all_failed_leaves() {
+        let plan = CopyPlan {
+            replacements: vec![concrete(&["a"]), concrete(&["b"]), concrete(&["c"])],
+            creations: vec![
+                CopyCreation {
+                    addition: addition(&[], "new", r#"{"x":null,"y":null}"#),
+                    destinations: vec![concrete(&["new", "x"]), concrete(&["new", "y"])],
+                },
+                CopyCreation {
+                    addition: addition(&[], "last", "null"),
+                    destinations: vec![concrete(&["last"])],
+                },
+            ],
+        };
+        let mut destination = CopyTestWriter {
+            root: doc(r#"{"a":0,"b":0,"c":0}"#),
+            outcomes: [
+                Ok(false),
+                Err(err_invalid_path()),
+                Ok(true),
+                Err(err_invalid_path()),
+                Ok(true),
+            ]
+            .into(),
+            calls: 0,
+        };
+        let (replies, attempted) =
+            apply_copy::<IValue, IValue>(&mut destination, plan, &doc("null")).unwrap();
+        assert_eq!(destination.calls, 5);
+        assert!(attempted);
+        let expected: Vec<_> = [
+            ("$['a']", RedisValue::Null),
+            ("$['b']", RedisValue::Null),
+            ("$['c']", RedisValue::BulkString("null".into())),
+            ("$['new']['x']", RedisValue::Null),
+            ("$['new']['y']", RedisValue::Null),
+            ("$['last']", RedisValue::BulkString("null".into())),
+        ]
+        .into_iter()
+        .map(|(path, value)| RedisValue::Array(vec![RedisValue::BulkString(path.into()), value]))
+        .collect();
+        assert_eq!(replies, expected);
+    }
+
+    #[test]
+    fn copy_serializes_all_creation_replies_before_any_write() {
+        let mut destination = CopyTestWriter {
+            root: doc(r#"{"a":0}"#),
+            outcomes: [].into(),
+            calls: 0,
+        };
+        // A deliberately invalid prepared branch makes reply serialization fail
+        // after a valid replacement reply has already been prepared.
+        let plan = CopyPlan {
+            replacements: vec![concrete(&["a"])],
+            creations: vec![CopyCreation {
+                addition: addition(&[], "new", "{}"),
+                destinations: vec![concrete(&["new", "missing"])],
+            }],
+        };
+        assert!(apply_copy::<IValue, IValue>(&mut destination, plan, &doc("5")).is_err());
+        assert_eq!(destination.calls, 0);
+        assert_eq!(destination.root, doc(r#"{"a":0}"#));
+    }
+
+    #[test]
+    fn copy_formats_all_array_paths_before_a_failed_write_mutates_the_document() {
+        let mut destination = CopyTestWriter {
+            root: doc("[0,0]"),
+            outcomes: [Ok(false), Ok(true)].into(),
+            calls: 0,
+        };
+        let plan = CopyPlan {
+            replacements: vec![concrete(&["0"]), concrete(&["1"])],
+            creations: Vec::new(),
+        };
+        let (replies, attempted) =
+            apply_copy::<IValue, IValue>(&mut destination, plan, &doc("5")).unwrap();
+        assert!(attempted);
+        assert_eq!(
+            replies,
+            vec![
+                copy_reply("$[0]".into(), "5".into(), false),
+                copy_reply("$[1]".into(), "5".into(), true)
+            ]
+        );
+        assert_eq!(destination.calls, 2);
     }
 
     #[test]

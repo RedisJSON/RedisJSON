@@ -3,6 +3,7 @@ import shlex
 from pathlib import Path
 
 from RLTest import Env
+from test_json_copy import expect_copy
 from test_auto_create_paths import _turn_aof_on, _turn_aof_off, _wait_aof_rewrite
 from test_replication import _wait_link_up
 
@@ -16,7 +17,7 @@ def _assert_documents(env, connection, expected, deadline, destination):
 
 
 def _exercise_copy(env, prefix, verify):
-    """Five successful copies; conditions, an error and a self-copy must not write."""
+    """Six successful copy commands; conditions, an error and a self-copy must not write."""
     source, destination, created = [prefix + suffix for suffix in (':src', ':dst', ':new')]
     value = {'city': 'Haifa', 'streets': [1, 2]}
     env.expect('JSON.SET', source, '$', json.dumps({'value': value})).ok()
@@ -26,27 +27,33 @@ def _exercise_copy(env, prefix, verify):
     deadline = env.cmd('PEXPIRETIME', destination)
     expected = {source: {'value': value}, destination: {'keep': 1, 'target': value}}
 
-    env.expect('JSON.COPY', source, '$.value', destination, '$.target', 'XX').ok()
+    expect_copy(env, source, '$.value', destination, '$.target', 'XX')
     verify(expected, deadline, destination)
-    env.expect('JSON.COPY', source, '$.value', created, '$', 'NX').ok()
+    expect_copy(env, source, '$.value', created, '$', 'NX')
     expected[created] = value
     env.expect('PTTL', created).equal(-1)
     verify(expected, deadline, destination)
 
-    env.expect('JSON.COPY', source, '$.value', destination, '$.target', 'NX').equal(None)
-    env.expect('JSON.COPY', source, '$.value', destination, '$.missing', 'XX').equal(None)
+    rows = env.cmd('JSON.COPY', source, '$.value', created, '$.*')
+    env.assertEqual({path for path, _ in rows}, {"$['city']", "$['streets']"})
+    env.assertTrue(all(json.loads(serialized) == value for _, serialized in rows))
+    expected[created] = {'city': value, 'streets': value}
+    verify(expected, deadline, destination)
+
+    env.expect('JSON.COPY', source, '$.value', destination, '$.target', 'NX').equal([])
+    env.expect('JSON.COPY', source, '$.value', destination, '$.missing', 'XX').equal([])
     env.expect('JSON.COPY', source, '$.missing', destination, '$.target').raiseError().contains('source path')
     verify(expected, deadline, destination)
 
-    env.expect('JSON.COPY', destination, '$.target', destination, '$.target.backup').ok()
+    expect_copy(env, destination, '$.target', destination, '$.target.backup')
     expected[destination] = {'keep': 1, 'target': dict(value, backup=value)}
     verify(expected, deadline, destination)
-    env.expect('JSON.COPY', destination, '$.target.backup', destination, '$.target').ok()
+    expect_copy(env, destination, '$.target.backup', destination, '$.target')
     expected[destination] = {'keep': 1, 'target': value}
     verify(expected, deadline, destination)
-    env.expect('JSON.COPY', destination, '$.target', destination, '$').ok()
+    expect_copy(env, destination, '$.target', destination, '$')
     expected[destination] = value
-    env.expect('JSON.COPY', destination, '$', destination, '$', 'XX').ok()
+    env.expect('JSON.COPY', destination, '$', destination, '$', 'XX').equal([])
     verify(expected, deadline, destination)
 
     # Replay must use the source at copy time, not its later state or existence.
@@ -102,7 +109,7 @@ def test_json_copy_aof_replay_and_rewrite(env):
             verify(*after[:3])
             env.expect('PTTL', after[3]).equal(-1)
 
-            # The rewrite puts the first batch in the RDB preamble. Only the five
+            # The rewrite puts the first batch in the RDB preamble. Only the six
             # successful copies in the second batch belong in the incremental AOF.
             # CI workers share dir, but each server has its own AOF manifest.
             aof_dir = (Path(env.cmd('CONFIG', 'GET', 'dir')[1]) /
@@ -116,7 +123,7 @@ def test_json_copy_aof_replay_and_rewrite(env):
                     incremental.append(aof_dir / fields['file'])
             env.assertTrue(bool(incremental), message='incremental AOF not found')
             copies = sum(path.read_bytes().upper().count(b'JSON.COPY') for path in incremental)
-            env.assertEqual(copies, 5, message='missing, duplicate or skipped copies propagated')
+            env.assertEqual(copies, 6, message='missing, duplicate or skipped copies propagated')
         finally:
             env.cmd('CONFIG', 'SET', 'auto-aof-rewrite-percentage', old_rewrite)
     finally:
