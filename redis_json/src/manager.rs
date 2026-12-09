@@ -128,6 +128,10 @@ pub fn err_json(expected_value: &'static str) -> RedisError {
     ))
 }
 
+pub fn err_syntax() -> RedisError {
+    RedisError::Str("ERR syntax error")
+}
+
 pub fn err_invalid_path() -> RedisError {
     RedisError::Str("ERR Path does not exist")
 }

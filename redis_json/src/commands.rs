@@ -506,10 +506,10 @@ pub fn json_copy_command_impl<M: Manager>(
         None => SetOptions::None,
         Some(arg) if arg.try_as_str()?.eq_ignore_ascii_case("NX") => SetOptions::NotExists,
         Some(arg) if arg.try_as_str()?.eq_ignore_ascii_case("XX") => SetOptions::AlreadyExists,
-        _ => return Err(RedisError::Str("ERR syntax error")),
+        _ => return Err(crate::manager::err_syntax()),
     };
     if args.next().is_some() {
-        return Err(RedisError::Str("ERR syntax error"));
+        return Err(crate::manager::err_syntax());
     }
     let source_path = Path::new(source_path_arg.try_as_str()?);
     let destination_path = Path::new(destination_path_arg.try_as_str()?);
