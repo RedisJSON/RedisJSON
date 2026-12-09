@@ -315,21 +315,13 @@ pub(crate) fn prepare_copy<M: Manager>(
                 let index = *match_order
                     .get(&update.path)
                     .ok_or_else(err_copy_target_not_found)?;
-                let is_source = source_location
-                    .is_some_and(|source| update.path.clone().to_string_path() == source);
+                let is_source =
+                    source_location.is_some_and(|source| update.path.to_string_path() == source);
                 if !is_source && seen.insert(index) {
                     replacement_indices.push(index);
                 }
             }
             UpdateInfo::AUI(update) => {
-                let parent_path = update.path.clone().to_string_path();
-                let parent =
-                    node_at(doc, &parent_path).ok_or_else(crate::manager::err_bad_object)?;
-                if parent.get_type() != SelectValueType::Object
-                    || parent.get_key(&update.key).is_some()
-                {
-                    continue;
-                }
                 let mut destination = update.path;
                 destination
                     .elements
@@ -337,10 +329,20 @@ pub(crate) fn prepare_copy<M: Manager>(
                 let index = *match_order
                     .get(&destination)
                     .ok_or_else(err_copy_target_not_found)?;
+                // Restore the parent after looking up the full destination, then consume it.
+                destination.elements.pop();
+                let parent_path = destination.to_string_path();
+                let parent =
+                    node_at(doc, &parent_path).ok_or_else(crate::manager::err_bad_object)?;
+                if parent.get_type() != SelectValueType::Object
+                    || parent.get_key(&update.key).is_some()
+                {
+                    continue;
+                }
                 if !seen.insert(index) {
                     continue;
                 }
-                check_depth::<M::V>(value.borrow(), destination.elements.len())?;
+                check_depth::<M::V>(value.borrow(), parent_path.len() + 1)?;
                 additions.push(Addition {
                     destination_indices: vec![index],
                     parent: parent_path,
