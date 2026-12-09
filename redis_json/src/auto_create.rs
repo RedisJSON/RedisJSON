@@ -403,7 +403,7 @@ pub(crate) fn apply_copy<O: Clone + Borrow<V>, V: SelectValue>(
         .into_iter()
         .map(|index| {
             let tracker = &plan.trackers[index];
-            let reply_path = KeyValue::<V>::format_path(tracker.clone());
+            let reply_path = KeyValue::<V>::format_path(tracker);
             (tracker.clone().to_string_path(), reply_path, index)
         })
         .collect::<Vec<_>>();
@@ -416,9 +416,9 @@ pub(crate) fn apply_copy<O: Clone + Borrow<V>, V: SelectValue>(
                 .iter()
                 .map(|&index| {
                     let tracker = &plan.trackers[index];
-                    let reply_path = KeyValue::<V>::format_path(tracker.clone());
+                    let reply_path = KeyValue::<V>::format_path(tracker);
                     let subtree = creation.addition.value.borrow();
-                    let relative_path = KeyValue::<V>::format_path(PTracker {
+                    let relative_path = KeyValue::<V>::format_path(&PTracker {
                         elements: tracker.elements[creation.addition.parent.len() + 1..].to_vec(),
                     });
                     let value = KeyValue::new(subtree).to_string_single(
