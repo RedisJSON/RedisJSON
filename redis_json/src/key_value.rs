@@ -424,6 +424,7 @@ impl<'a, V: SelectValue + 'a> KeyValue<'a, V> {
         &self,
         query: Query,
         option: SetOptions,
+        matches: Option<&mut Vec<PTracker>>,
     ) -> RedisResult<Vec<UpdateInfo<PTracker>>> {
         if query.is_projection() {
             return Err(err_projection_readonly());
@@ -434,7 +435,10 @@ impl<'a, V: SelectValue + 'a> KeyValue<'a, V> {
         let mut res = calc_once_with_paths(query, self.val.as_ref())
             .into_iter()
             .map(|matched| matched.path_tracker.unwrap())
-            .collect();
+            .collect::<Vec<_>>();
+        if let Some(matches) = matches {
+            matches.extend(res.iter().cloned());
+        }
         if option != SetOptions::MergeExisting {
             prepare_typed_paths_for_updating(&mut res);
         }
@@ -452,7 +456,7 @@ impl<'a, V: SelectValue + 'a> KeyValue<'a, V> {
         option: SetOptions,
     ) -> RedisResult<Vec<UpdateInfo>> {
         Ok(self
-            .find_typed_paths(query, option)?
+            .find_typed_paths(query, option, None)?
             .into_iter()
             .map(UpdateInfo::into_concrete)
             .collect())
@@ -462,8 +466,9 @@ impl<'a, V: SelectValue + 'a> KeyValue<'a, V> {
         &self,
         query: Query,
         option: SetOptions,
+        mut matches: Option<&mut Vec<PTracker>>,
     ) -> RedisResult<Vec<UpdateInfo<PTracker>>> {
-        let updates = self.find_existing_targets(query.clone(), option)?;
+        let updates = self.find_existing_targets(query.clone(), option, matches.as_deref_mut())?;
         if option == SetOptions::AlreadyExists || !updates.is_empty() {
             return Ok(updates);
         }
@@ -475,6 +480,11 @@ impl<'a, V: SelectValue + 'a> KeyValue<'a, V> {
                 .into_iter()
                 .map(|matched| {
                     let path = matched.path_tracker.unwrap();
+                    if let Some(matches) = &mut matches {
+                        let mut destination = path.clone();
+                        destination.elements.push(PTrackerElement::Key(key.clone()));
+                        matches.push(destination);
+                    }
                     UpdateInfo::AUI(AddUpdateInfo {
                         path,
                         key: key.clone(),
@@ -707,7 +717,7 @@ mod tests {
             SetOptions::MergeExisting,
         ] {
             let error = KeyValue::new(&doc)
-                .find_existing_targets(compile("$.a + 1").unwrap(), option)
+                .find_existing_targets(compile("$.a + 1").unwrap(), option, None)
                 .err()
                 .expect("projections must be rejected even for NX");
             assert_eq!(error.to_string(), err_projection_readonly().to_string());

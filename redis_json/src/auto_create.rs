@@ -199,7 +199,7 @@ pub(crate) fn prepare_set<M: Manager>(
     })
 }
 
-/// Prepare typed SET writes, optionally recording missing destinations for COPY replies.
+/// Prepare typed SET writes, optionally recording destinations in match order for COPY replies.
 fn prepare_set_with<M: Manager>(
     manager: &M,
     doc: &M::V,
@@ -211,7 +211,7 @@ fn prepare_set_with<M: Manager>(
 ) -> RedisResult<PreparedSet<M::O, PTracker>> {
     if !auto_create || option == SetOptions::AlreadyExists {
         // Disabled mode skips missing intermediate objects, including over-deep chains.
-        let updates = KeyValue::new(doc).find_typed_paths(query, option)?;
+        let updates = KeyValue::new(doc).find_typed_paths(query, option, destinations)?;
         return Ok(PreparedSet {
             has_existing_targets: false,
             updates,
@@ -226,12 +226,13 @@ fn prepare_set_with<M: Manager>(
     let mut has_existing_targets = false;
     let additions = prepare_paths(manager, query, doc, value, replace, |target| {
         has_existing_targets |= target.value_type.is_some();
+        if target.value_type.is_none() || option != SetOptions::NotExists {
+            if let Some(destinations) = &mut destinations {
+                destinations.push(target.path.clone());
+            }
+        }
         if target.value_type.is_some() && option != SetOptions::NotExists {
             updates.push(target.path);
-        } else if target.value_type.is_none() {
-            if let Some(destinations) = &mut destinations {
-                destinations.push(target.path);
-            }
         }
     })?;
     if option != SetOptions::MergeExisting {
@@ -249,6 +250,8 @@ fn prepare_set_with<M: Manager>(
 
 /// Prepared COPY writes; every reply is serialized before executing this plan.
 pub(crate) struct CopyPlan<O> {
+    /// Original match positions, aligned with replacement rows then creation rows.
+    pub reply_order: Vec<usize>,
     pub replacements: Vec<PTracker>,
     pub creations: Vec<CopyCreation<O>>,
 }
@@ -285,6 +288,12 @@ pub(crate) fn prepare_copy<M: Manager>(
     {
         validate_legacy_creation_path(query, doc)?;
     }
+    let mut match_order = HashMap::new();
+    for (index, tracker) in trackers.iter().enumerate() {
+        match_order
+            .entry(tracker.clone().to_string_path())
+            .or_insert(index);
+    }
     let mut additions = prepared.additions?;
     let mut replacements = Vec::new();
     let mut seen = HashSet::new();
@@ -312,11 +321,6 @@ pub(crate) fn prepare_copy<M: Manager>(
                     continue;
                 }
                 check_depth::<M::V>(value.borrow(), destination.len())?;
-                let mut tracker = update.path;
-                tracker
-                    .elements
-                    .push(PTrackerElement::Key(update.key.clone()));
-                trackers.push(tracker);
                 additions.push(Addition {
                     parent: parent_path,
                     key: update.key,
@@ -334,7 +338,7 @@ pub(crate) fn prepare_copy<M: Manager>(
     }
     trackers.sort_by_cached_key(|tracker| tracker.clone().to_string_path());
     trackers.dedup();
-    let creations = additions
+    let creations: Vec<_> = additions
         .into_iter()
         .map(|addition| {
             let mut prefix = addition.parent.clone();
@@ -352,7 +356,13 @@ pub(crate) fn prepare_copy<M: Manager>(
             }
         })
         .collect();
+    let reply_order = replacements
+        .iter()
+        .chain(creations.iter().flat_map(|creation| &creation.destinations))
+        .map(|tracker| match_order[&tracker.clone().to_string_path()])
+        .collect();
     Ok(CopyPlan {
+        reply_order,
         replacements,
         creations,
     })
@@ -366,12 +376,18 @@ pub(crate) fn apply_copy<O: Clone + Borrow<V>, V: SelectValue>(
     value: &O,
 ) -> RedisResult<(Vec<RedisValue>, bool)> {
     let serialized = serde_json::to_string(value.borrow())?;
+    let mut replies = Vec::with_capacity(plan.reply_order.len());
+    let mut reply_order = plan.reply_order.into_iter();
     let replacement_paths = plan
         .replacements
         .into_iter()
         .map(|tracker| {
             let reply_path = KeyValue::<V>::format_path(tracker.clone());
-            (tracker.to_string_path(), reply_path)
+            (
+                tracker.to_string_path(),
+                reply_path,
+                reply_order.next().unwrap(),
+            )
         })
         .collect::<Vec<_>>();
     let creation_replies = plan
@@ -394,16 +410,18 @@ pub(crate) fn apply_copy<O: Clone + Borrow<V>, V: SelectValue>(
                             crate::redisjson::ReplyFormat::STRING,
                         ),
                     )?;
-                    Ok((reply_path, value))
+                    Ok((reply_path, value, reply_order.next().unwrap()))
                 })
                 .collect::<RedisResult<Vec<_>>>()
         })
         .collect::<RedisResult<Vec<_>>>()?;
     let attempted = !replacement_paths.is_empty() || !plan.creations.is_empty();
-    let mut replies = Vec::new();
-    for (path, reply_path) in replacement_paths {
+    for (path, reply_path, order) in replacement_paths {
         let written = destination.set_value(path, value.clone()).unwrap_or(false);
-        replies.push(copy_reply(reply_path, serialized.to_owned(), written));
+        replies.push((
+            order,
+            copy_reply(reply_path, serialized.to_owned(), written),
+        ));
     }
     for (creation, rows) in plan.creations.into_iter().zip(creation_replies) {
         let addition = creation.addition;
@@ -412,10 +430,14 @@ pub(crate) fn apply_copy<O: Clone + Borrow<V>, V: SelectValue>(
             .unwrap_or(false);
         replies.extend(
             rows.into_iter()
-                .map(|(path, value)| copy_reply(path, value, written)),
+                .map(|(path, value, order)| (order, copy_reply(path, value, written))),
         );
     }
-    Ok((replies, attempted))
+    replies.sort_unstable_by_key(|(order, _)| *order);
+    Ok((
+        replies.into_iter().map(|(_, reply)| reply).collect(),
+        attempted,
+    ))
 }
 
 pub(crate) fn copy_reply(path: String, value: String, written: bool) -> RedisValue {
@@ -1260,6 +1282,7 @@ mod tests {
     #[test]
     fn copy_execution_continues_after_false_and_error_and_marks_all_failed_leaves() {
         let plan = CopyPlan {
+            reply_order: vec![4, 2, 0, 3, 5, 1],
             replacements: vec![key_target(&["a"]), key_target(&["b"]), key_target(&["c"])],
             creations: vec![
                 CopyCreation {
@@ -1289,12 +1312,12 @@ mod tests {
         assert_eq!(destination.calls, 5);
         assert!(attempted);
         let expected: Vec<_> = [
-            ("$['a']", RedisValue::Null),
-            ("$['b']", RedisValue::Null),
             ("$['c']", RedisValue::BulkString("null".into())),
-            ("$['new']['x']", RedisValue::Null),
-            ("$['new']['y']", RedisValue::Null),
             ("$['last']", RedisValue::BulkString("null".into())),
+            ("$['b']", RedisValue::Null),
+            ("$['new']['x']", RedisValue::Null),
+            ("$['a']", RedisValue::Null),
+            ("$['new']['y']", RedisValue::Null),
         ]
         .into_iter()
         .map(|(path, value)| RedisValue::Array(vec![RedisValue::BulkString(path.into()), value]))
@@ -1312,6 +1335,7 @@ mod tests {
         // A deliberately invalid prepared branch makes reply serialization fail
         // after a valid replacement reply has already been prepared.
         let plan = CopyPlan {
+            reply_order: vec![0, 1],
             replacements: vec![key_target(&["a"])],
             creations: vec![CopyCreation {
                 addition: addition(&[], "new", "{}"),
@@ -1331,6 +1355,7 @@ mod tests {
             calls: 0,
         };
         let plan = CopyPlan {
+            reply_order: vec![1, 0],
             replacements: (0..2)
                 .map(|index| PTracker {
                     elements: vec![PTrackerElement::Index(index)],
@@ -1344,8 +1369,8 @@ mod tests {
         assert_eq!(
             replies,
             vec![
-                copy_reply("$[0]".into(), "5".into(), false),
-                copy_reply("$[1]".into(), "5".into(), true)
+                copy_reply("$[1]".into(), "5".into(), true),
+                copy_reply("$[0]".into(), "5".into(), false)
             ]
         );
         assert_eq!(destination.calls, 2);
