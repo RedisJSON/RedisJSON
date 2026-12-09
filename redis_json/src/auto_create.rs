@@ -67,17 +67,22 @@ use std::collections::{HashMap, HashSet};
 use std::ops::ControlFlow;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use json_path::json_path::{CalculationResult, JsonPathToken, PTracker, Query, UserPathTracker};
+use json_path::json_path::{
+    CalculationResult, JsonPathToken, PTracker, PTrackerElement, Query, UserPathTracker,
+};
 use json_path::select_value::{SelectValue, SelectValueType, ValueRef, MAX_DEPTH};
 use json_path::{calc_once_paths, calc_once_with_paths, compile, visit_once_with_paths};
 use redis_module::{Context, RedisError, RedisResult, RedisValue};
 use serde_json::Value;
 
+#[cfg(test)]
 use crate::commands::prepare_paths_for_updating;
+use crate::commands::prepare_typed_paths_for_updating;
 use crate::key_value::KeyValue;
 use crate::manager::{
-    compile_readonly, err_invalid_path, err_json, err_projection_readonly,
-    err_recursion_limit_exceeded, Manager, SetUpdateInfo, UpdateInfo, WriteHolder,
+    compile_readonly, err_copy_target_not_found, err_invalid_path, err_json,
+    err_projection_readonly, err_recursion_limit_exceeded, Manager, SetUpdateInfo, UpdateInfo,
+    WriteHolder,
 };
 use crate::redisjson::{Format, Path, SetOptions, JSON_ROOT_PATH};
 
@@ -100,18 +105,19 @@ type PathSlice = [String];
 
 /// A command target; `None` means its value does not exist yet.
 struct WriteTarget {
-    path: ConcretePath,
+    path: PTracker,
     value_type: Option<SelectValueType>,
 }
 
 /// Where suffix traversal stopped, and the remaining object keys to create.
 struct SuffixTarget<'a> {
-    parent: ConcretePath,
+    parent: PTracker,
     missing: &'a PathSlice,
     value_type: Option<SelectValueType>,
 }
 
 struct PendingCreation {
+    target_index: usize,
     prefix_depth: usize,
     parent: ConcretePath,
     missing_len: usize,
@@ -122,6 +128,7 @@ struct CreationGroup<'a> {
     parent: ConcretePath,
     key: &'a str,
     paths: Vec<&'a PathSlice>,
+    destination_indices: Vec<usize>,
 }
 
 #[derive(Default)]
@@ -145,14 +152,16 @@ pub(crate) struct Addition<O> {
     parent: ConcretePath,
     key: String,
     value: O,
+    /// Positions in the resolved targets; collected only for COPY replies.
+    destination_indices: Vec<usize>,
 }
 
 // Historical policy; MSET now skips the entire triplet on preparation failure:
 // MSET preserves existing-target updates even if preparing new branches fails.
 pub(crate) type PreparedAdditions<O> = RedisResult<Vec<Addition<O>>>;
 
-pub(crate) struct PreparedSet<O> {
-    pub updates: Vec<UpdateInfo>,
+pub(crate) struct PreparedSet<O, P = ConcretePath> {
+    pub updates: Vec<UpdateInfo<P>>,
     pub additions: PreparedAdditions<O>,
     /// Recorded by auto-creation traversal, including matches omitted by NX.
     pub has_existing_targets: bool,
@@ -175,9 +184,39 @@ pub(crate) fn prepare_set<M: Manager>(
     value: &M::O,
     option: SetOptions,
 ) -> RedisResult<PreparedSet<M::O>> {
-    if !auto_create_enabled() || option == SetOptions::AlreadyExists {
+    let prepared = prepare_set_with(
+        manager,
+        doc,
+        query,
+        value,
+        option,
+        auto_create_enabled(),
+        None,
+    )?;
+    Ok(PreparedSet {
+        updates: prepared
+            .updates
+            .into_iter()
+            .map(UpdateInfo::into_concrete)
+            .collect(),
+        additions: prepared.additions,
+        has_existing_targets: prepared.has_existing_targets,
+    })
+}
+
+/// Prepare typed SET writes, optionally recording destinations in match order for COPY replies.
+fn prepare_set_with<M: Manager>(
+    manager: &M,
+    doc: &M::V,
+    query: Query,
+    value: &M::O,
+    option: SetOptions,
+    auto_create: bool,
+    mut destinations: Option<&mut Vec<PTracker>>,
+) -> RedisResult<PreparedSet<M::O, PTracker>> {
+    if !auto_create || option == SetOptions::AlreadyExists {
         // Disabled mode skips missing intermediate objects, including over-deep chains.
-        let updates = KeyValue::new(doc).find_paths(query, option)?;
+        let updates = KeyValue::new(doc).find_typed_paths(query, option, destinations)?;
         return Ok(PreparedSet {
             has_existing_targets: false,
             updates,
@@ -190,14 +229,27 @@ pub(crate) fn prepare_set<M: Manager>(
             || value.borrow().get_type() != SelectValueType::Object);
     let mut updates = Vec::new();
     let mut has_existing_targets = false;
-    let additions = prepare_paths(manager, query, doc, value, replace, |target| {
-        has_existing_targets |= target.value_type.is_some();
-        if target.value_type.is_some() && option != SetOptions::NotExists {
-            updates.push(target.path);
-        }
-    })?;
+    let capture_destinations = destinations.is_some();
+    let additions = prepare_paths(
+        manager,
+        query,
+        doc,
+        value,
+        replace,
+        capture_destinations,
+        |target| {
+            has_existing_targets |= target.value_type.is_some();
+            // Keep resolved-target positions stable, including existing NX targets.
+            if let Some(destinations) = &mut destinations {
+                destinations.push(target.path.clone());
+            }
+            if target.value_type.is_some() && option != SetOptions::NotExists {
+                updates.push(target.path);
+            }
+        },
+    )?;
     if option != SetOptions::MergeExisting {
-        prepare_paths_for_updating(&mut updates);
+        prepare_typed_paths_for_updating(&mut updates);
     }
     Ok(PreparedSet {
         updates: updates
@@ -207,6 +259,219 @@ pub(crate) fn prepare_set<M: Manager>(
         additions,
         has_existing_targets,
     })
+}
+
+/// Prepared COPY writes; every reply is serialized before executing this plan.
+pub(crate) struct CopyPlan<O> {
+    pub trackers: Vec<PTracker>,
+    /// Indices into trackers in SET mutation order; each index also orders its reply.
+    pub replacement_indices: Vec<usize>,
+    pub creations: Vec<CopyCreation<O>>,
+}
+
+pub(crate) struct CopyCreation<O> {
+    pub addition: Addition<O>,
+    /// Indices into CopyPlan::trackers, including leaves combined into one attachment.
+    pub destination_indices: Vec<usize>,
+}
+
+pub(crate) fn prepare_copy<M: Manager>(
+    manager: &M,
+    doc: &M::V,
+    query: Query,
+    value: &M::O,
+    option: SetOptions,
+    source_location: Option<&PathSlice>,
+    auto_create: bool,
+) -> RedisResult<CopyPlan<M::O>> {
+    let mut trackers = Vec::new();
+    let prepared = prepare_set_with(
+        manager,
+        doc,
+        query.clone(),
+        value,
+        option,
+        auto_create,
+        Some(&mut trackers),
+    )?;
+    if auto_create
+        && option != SetOptions::AlreadyExists
+        && !prepared.has_existing_targets
+        && trackers.is_empty()
+    {
+        validate_legacy_creation_path(query, doc)?;
+    }
+    let mut match_order: HashMap<&PTracker, usize> = HashMap::new();
+    for (index, tracker) in trackers.iter().enumerate() {
+        match_order.entry(tracker).or_insert(index);
+    }
+    let mut additions = prepared.additions?;
+    let mut replacement_indices = Vec::new();
+    let mut seen = HashSet::new();
+    for update in prepared.updates {
+        match update {
+            UpdateInfo::SUI(update) => {
+                // SET already pruned overlaps; skipping a parent must not restore its children.
+                let index = *match_order
+                    .get(&update.path)
+                    .ok_or_else(err_copy_target_not_found)?;
+                let is_source =
+                    source_location.is_some_and(|source| update.path.to_string_path() == source);
+                if !is_source && seen.insert(index) {
+                    replacement_indices.push(index);
+                }
+            }
+            UpdateInfo::AUI(update) => {
+                let mut destination = update.path;
+                destination
+                    .elements
+                    .push(PTrackerElement::Key(update.key.clone()));
+                let index = *match_order
+                    .get(&destination)
+                    .ok_or_else(err_copy_target_not_found)?;
+                // Restore the parent after looking up the full destination, then consume it.
+                destination.elements.pop();
+                let parent_path = destination.to_string_path();
+                let parent =
+                    node_at(doc, &parent_path).ok_or_else(crate::manager::err_bad_object)?;
+                if parent.get_type() != SelectValueType::Object
+                    || parent.get_key(&update.key).is_some()
+                {
+                    continue;
+                }
+                if !seen.insert(index) {
+                    continue;
+                }
+                check_depth::<M::V>(value.borrow(), parent_path.len() + 1)?;
+                additions.push(Addition {
+                    destination_indices: vec![index],
+                    parent: parent_path,
+                    key: update.key,
+                    value: value.clone(),
+                });
+            }
+        }
+    }
+    if let Some(max_depth) = replacement_indices
+        .iter()
+        .map(|&index| trackers[index].elements.len())
+        .max()
+    {
+        check_depth::<M::V>(value.borrow(), max_depth)?;
+    }
+    let creations: Vec<_> = additions
+        .into_iter()
+        .map(|mut addition| {
+            let mut destination_indices = std::mem::take(&mut addition.destination_indices);
+            // Canonicalize duplicates to the first match; retain only indices.
+            let mut seen = HashSet::new();
+            for index in &mut destination_indices {
+                *index = *match_order
+                    .get(&trackers[*index])
+                    .ok_or_else(err_copy_target_not_found)?;
+            }
+            destination_indices.retain(|index| seen.insert(*index));
+            Ok(CopyCreation {
+                addition,
+                destination_indices,
+            })
+        })
+        .collect::<RedisResult<Vec<_>>>()?;
+    Ok(CopyPlan {
+        trackers,
+        replacement_indices,
+        creations,
+    })
+}
+
+/// Serialize every reply before writing and report whether any assignment succeeded.
+/// Like SET, this relies on recoverable write failures leaving the document unchanged.
+/// Introducing try allocation requires making shared writes failure-safe first.
+pub(crate) fn apply_copy<O: Clone + Borrow<V>, V: SelectValue>(
+    destination: &mut impl WriteHolder<O, V>,
+    plan: CopyPlan<O>,
+    value: &O,
+) -> RedisResult<(Vec<RedisValue>, bool)> {
+    let serialized = serde_json::to_string(value.borrow())?;
+    let reply_count = plan.replacement_indices.len()
+        + plan
+            .creations
+            .iter()
+            .map(|creation| creation.destination_indices.len())
+            .sum::<usize>();
+    let mut replies = Vec::with_capacity(reply_count);
+    let replacement_paths = plan
+        .replacement_indices
+        .into_iter()
+        .map(|index| {
+            let tracker = &plan.trackers[index];
+            let reply_path = KeyValue::<V>::format_path(tracker);
+            (tracker.clone().to_string_path(), reply_path, index)
+        })
+        .collect::<Vec<_>>();
+    let creation_replies = plan
+        .creations
+        .iter()
+        .map(|creation| {
+            creation
+                .destination_indices
+                .iter()
+                .map(|&index| {
+                    let tracker = &plan.trackers[index];
+                    let reply_path = KeyValue::<V>::format_path(tracker);
+                    let subtree = creation.addition.value.borrow();
+                    let relative_path = KeyValue::<V>::format_path(&PTracker {
+                        elements: tracker.elements[creation.addition.parent.len() + 1..].to_vec(),
+                    });
+                    let value = KeyValue::new(subtree).to_string_single(
+                        &relative_path,
+                        &crate::formatter::ReplyFormatOptions::new(
+                            false,
+                            crate::redisjson::ReplyFormat::STRING,
+                        ),
+                    )?;
+                    Ok((reply_path, value, index))
+                })
+                .collect::<RedisResult<Vec<_>>>()
+        })
+        .collect::<RedisResult<Vec<_>>>()?;
+    drop(plan.trackers);
+    let mut any_written = false;
+    for (path, reply_path, order) in replacement_paths {
+        let written = destination.set_value(path, value.clone()).unwrap_or(false);
+        any_written |= written;
+        replies.push((
+            order,
+            copy_reply(reply_path, serialized.to_owned(), written),
+        ));
+    }
+    for (creation, rows) in plan.creations.into_iter().zip(creation_replies) {
+        let addition = creation.addition;
+        let written = destination
+            .dict_add(addition.parent, &addition.key, addition.value)
+            .unwrap_or(false);
+        any_written |= written;
+        replies.extend(
+            rows.into_iter()
+                .map(|(path, value, order)| (order, copy_reply(path, value, written))),
+        );
+    }
+    replies.sort_unstable_by_key(|(order, _)| *order);
+    Ok((
+        replies.into_iter().map(|(_, reply)| reply).collect(),
+        any_written,
+    ))
+}
+
+pub(crate) fn copy_reply(path: String, value: String, written: bool) -> RedisValue {
+    RedisValue::Array(vec![
+        RedisValue::BulkString(path),
+        if written {
+            RedisValue::BulkString(value)
+        } else {
+            RedisValue::Null
+        },
+    ])
 }
 
 /// Keep dynamic selectors in the prefix; only plain object fields can be invented.
@@ -219,12 +484,44 @@ fn object_suffix(query: &mut Query) -> Vec<String> {
     keys
 }
 
+/// Validate static field parents and array indexes, as in SET PR #1721.
+pub(crate) fn validate_set_parent<V: SelectValue>(mut query: Query, root: &V) -> RedisResult<()> {
+    // Check intermediate indexes too, regardless of the final selector.
+    let mut prefix = query.clone();
+    let mut parent = prefix.clone();
+    while let Some((_, token)) = parent.pop_last() {
+        if token == JsonPathToken::Number
+            && calc_once_with_paths(parent.clone(), root)
+                .iter()
+                .any(|matched| matched.res.as_ref().get_type() == SelectValueType::Array)
+            && calc_once_paths(prefix, root).is_empty()
+        {
+            return Err(RedisError::Str("ERR array index out of range"));
+        }
+        prefix = parent.clone();
+    }
+    let keys = object_suffix(&mut query);
+    for matched in calc_once_with_paths(query, root) {
+        let mut node = matched.res.as_ref();
+        for key in &keys {
+            if node.get_type() != SelectValueType::Object {
+                return Err(err_json("object"));
+            }
+            match node.get_key(key) {
+                Some(ValueRef::Borrowed(child)) => node = child,
+                _ => break,
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Walk the suffix once, stopping at its existing value or first missing key.
 /// Blocked matches (a non-object at the prefix or part way down) are skipped.
 fn walk_suffix<'a, V: SelectValue>(
     node: &V,
     keys: &'a PathSlice,
-    mut path: ConcretePath,
+    mut path: PTracker,
 ) -> Option<SuffixTarget<'a>> {
     let Some((key, rest)) = keys.split_first() else {
         return Some(SuffixTarget {
@@ -239,7 +536,7 @@ fn walk_suffix<'a, V: SelectValue>(
     match node.get_key(key) {
         // Already there: descend, nothing to create at this level.
         Some(ValueRef::Borrowed(child)) => {
-            path.push(key.clone());
+            path.elements.push(PTrackerElement::Key(key.clone()));
             walk_suffix(child, rest, path)
         }
         // A synthesized value has no address in the document.
@@ -273,6 +570,7 @@ fn prepare_paths<M: Manager>(
     root: &M::V,
     leaf: &M::O,
     replace: bool,
+    capture_destinations: bool,
     mut visit: impl FnMut(WriteTarget),
 ) -> RedisResult<PreparedAdditions<M::O>> {
     if query.is_projection() {
@@ -280,8 +578,15 @@ fn prepare_paths<M: Manager>(
     }
     let suffix = object_suffix(&mut query);
     let ResolvedPaths { targets, pending } = resolve_paths(query, root, &suffix)?;
-    let additions = group_creations(pending, &targets, &suffix, leaf.borrow(), replace)
-        .and_then(|groups| build_additions(manager, groups, leaf));
+    let additions = group_creations(
+        pending,
+        &targets,
+        &suffix,
+        leaf.borrow(),
+        replace,
+        capture_destinations,
+    )
+    .and_then(|groups| build_additions(manager, groups, leaf));
     // Historical reason for retaining targets; MSET now skips failed triplets:
     // MSET still needs existing targets when preparing additions fails.
     for target in targets {
@@ -316,8 +621,8 @@ impl ResolvedPaths {
         matched: CalculationResult<'_, V, PTracker>,
         suffix: &PathSlice,
     ) -> RedisResult<()> {
-        let prefix = matched.path_tracker.unwrap().to_string_path();
-        let prefix_depth = prefix.len();
+        let prefix = matched.path_tracker.unwrap();
+        let prefix_depth = prefix.elements.len();
         if let Some(target) = walk_suffix(matched.res.as_ref(), suffix, prefix) {
             self.record_target(target, prefix_depth, suffix.len())?;
         }
@@ -347,13 +652,15 @@ impl ResolvedPaths {
         }
         if value_type.is_none() {
             self.pending.push(PendingCreation {
+                target_index: self.targets.len(),
                 prefix_depth,
-                parent: parent.clone(),
+                parent: parent.clone().to_string_path(),
                 missing_len: missing.len(),
             });
         }
         let mut path = parent;
-        path.extend_from_slice(missing);
+        path.elements
+            .extend(missing.iter().cloned().map(PTrackerElement::Key));
         self.targets.push(WriteTarget { path, value_type });
         Ok(())
     }
@@ -366,20 +673,17 @@ fn group_creations<'a, V: SelectValue>(
     suffix: &'a PathSlice,
     leaf: &V,
     replace: bool,
+    capture_destinations: bool,
 ) -> RedisResult<Vec<CreationGroup<'a>>> {
     // Selectors can yield descendants before ancestors. Prepare missing branches
     // in prefix-depth order after all replacement targets are known; otherwise
     // a discarded descendant could cause a false error.
     pending.sort_by_key(|creation| creation.prefix_depth);
-    let replacements: HashSet<_> = if replace && !pending.is_empty() {
+    let replacements: HashSet<ConcretePath> = if replace && !pending.is_empty() {
         targets
             .iter()
-            .filter_map(|target| {
-                target
-                    .value_type
-                    .is_some()
-                    .then_some(target.path.as_slice())
-            })
+            .filter(|target| target.value_type.is_some())
+            .map(|target| target.path.clone().to_string_path())
             .collect()
     } else {
         HashSet::new()
@@ -388,6 +692,7 @@ fn group_creations<'a, V: SelectValue>(
     let mut indices = HashMap::new();
     let mut leaf_depth = None;
     for PendingCreation {
+        target_index,
         parent,
         missing_len,
         ..
@@ -416,10 +721,14 @@ fn group_creations<'a, V: SelectValue>(
                 parent,
                 key,
                 paths: Vec::new(),
+                destination_indices: Vec::new(),
             });
             groups.len() - 1
         });
         groups[index].paths.push(&missing[1..]);
+        if capture_destinations {
+            groups[index].destination_indices.push(target_index);
+        }
     }
     Ok(groups)
 }
@@ -445,6 +754,7 @@ fn build_additions<M: Manager>(
                 parent: group.parent,
                 key: group.key.to_owned(),
                 value,
+                destination_indices: group.destination_indices,
             })
         })
         .collect()
@@ -526,7 +836,15 @@ pub(crate) fn has_write_target<V: SelectValue>(mut query: Query, root: &V) -> Re
     }
     let suffix = object_suffix(&mut query);
     Ok(visit_once_with_paths(query, root, |matched| {
-        if walk_suffix(matched.res.as_ref(), &suffix, Vec::new()).is_some() {
+        if walk_suffix(
+            matched.res.as_ref(),
+            &suffix,
+            PTracker {
+                elements: Vec::new(),
+            },
+        )
+        .is_some()
+        {
             ControlFlow::Break(())
         } else {
             ControlFlow::Continue(())
@@ -823,12 +1141,12 @@ pub(crate) fn seed_missing_paths<M: Manager>(
     // Parse the seed once for detached preparation; a seed cannot fail to parse.
     let value = manager.from_str(seed.as_json(), Format::JSON, true, None)?;
     let mut paths = Vec::new();
-    let additions = prepare_paths(manager, query, root, &value, false, |target| {
+    let additions = prepare_paths(manager, query, root, &value, false, false, |target| {
         paths.push(
             target
                 .value_type
                 .is_none_or(|value_type| seed.accepts(value_type))
-                .then_some(target.path),
+                .then(|| target.path.to_string_path()),
         );
     })?;
     seed.check_array_depth(&paths)?;
@@ -888,7 +1206,735 @@ mod tests {
     }
 
     fn prepare(path: &str, root: &IValue, leaf: &IValue) -> RedisResult<Vec<Addition<IValue>>> {
-        prepare_paths(&manager(), compile(path)?, root, leaf, false, |_| {})?
+        prepare_paths(&manager(), compile(path)?, root, leaf, false, false, |_| {})?
+    }
+
+    fn copy_plan(
+        root: &IValue,
+        path: &str,
+        value: &IValue,
+        option: SetOptions,
+        source: Option<&[String]>,
+        auto_create: bool,
+    ) -> RedisResult<CopyPlan<IValue>> {
+        prepare_copy(
+            &manager(),
+            root,
+            compile(path)?,
+            value,
+            option,
+            source,
+            auto_create,
+        )
+    }
+
+    fn concrete(parts: &[&str]) -> Vec<String> {
+        parts.iter().map(|part| (*part).to_owned()).collect()
+    }
+
+    struct CopyTestWriter {
+        root: IValue,
+        outcomes: std::collections::VecDeque<RedisResult<bool>>,
+        calls: usize,
+    }
+
+    impl CopyTestWriter {
+        fn write(&mut self) -> RedisResult<bool> {
+            self.calls += 1;
+            let result = self.outcomes.pop_front().expect("unexpected write");
+            if matches!(result, Ok(true)) {
+                self.root = doc("null");
+            }
+            result
+        }
+    }
+
+    // Prepared COPY execution must not read the destination to format replies.
+    macro_rules! unused_copy_methods {
+        ($($name:ident($($arg:ident: $ty:ty),*) -> $ret:ty; )*) => {
+            $(fn $name(&mut self, $($arg: $ty),*) -> $ret {
+                panic!("unexpected COPY call: {}", stringify!($name))
+            })*
+        };
+    }
+
+    impl WriteHolder<IValue, IValue> for CopyTestWriter {
+        fn get_value(&mut self) -> RedisResult<Option<&mut IValue>> {
+            panic!("prepared COPY must not re-read the destination")
+        }
+        fn set_value(&mut self, _path: Vec<String>, _value: IValue) -> RedisResult<bool> {
+            self.write()
+        }
+        fn dict_add(
+            &mut self,
+            _path: Vec<String>,
+            _key: &str,
+            _value: IValue,
+        ) -> RedisResult<bool> {
+            self.write()
+        }
+        fn arr_pop<C: FnOnce(Option<&IValue>) -> RedisResult>(
+            &mut self,
+            _path: Vec<String>,
+            _index: i64,
+            _callback: C,
+        ) -> RedisResult {
+            panic!("unexpected arr_pop")
+        }
+        unused_copy_methods! {
+            delete() -> RedisResult<()>;
+            merge_value(_path: Vec<String>, _value: IValue) -> RedisResult<bool>;
+            delete_path(_path: Vec<String>) -> RedisResult<bool>;
+            incr_by(_path: Vec<String>, _num: &str) -> RedisResult<serde_json::Number>;
+            mult_by(_path: Vec<String>, _num: &str) -> RedisResult<serde_json::Number>;
+            pow_by(_path: Vec<String>, _num: &str) -> RedisResult<serde_json::Number>;
+            bool_toggle(_path: Vec<String>) -> RedisResult<bool>;
+            str_append(_path: Vec<String>, _value: String) -> RedisResult<usize>;
+            arr_append(_path: Vec<String>, _args: Vec<IValue>, _depth: usize) -> RedisResult<usize>;
+            arr_insert(_path: Vec<String>, _args: &[IValue], _index: i64) -> RedisResult<usize>;
+            arr_insert_with_depth(_path: Vec<String>, _args: &[IValue], _index: i64, _depth: usize) -> RedisResult<usize>;
+            arr_trim(_path: Vec<String>, _start: i64, _stop: i64) -> RedisResult<usize>;
+            clear(_path: Vec<String>) -> RedisResult<usize>;
+            notify_keyspace_event(_ctx: &Context, _command: &str) -> RedisResult<()>;
+        }
+    }
+
+    fn key_target(path: &[&str]) -> PTracker {
+        PTracker {
+            elements: path
+                .iter()
+                .map(|key| PTrackerElement::Key((*key).into()))
+                .collect(),
+        }
+    }
+
+    fn indexed_paths(trackers: &[PTracker], indices: &[usize]) -> Vec<ConcretePath> {
+        indices
+            .iter()
+            .map(|&index| trackers[index].clone().to_string_path())
+            .collect()
+    }
+
+    #[test]
+    fn copy_execution_continues_after_false_and_error_and_marks_all_failed_leaves() {
+        let plan = CopyPlan {
+            trackers: vec![
+                key_target(&["c"]),
+                key_target(&["last"]),
+                key_target(&["b"]),
+                key_target(&["new", "x"]),
+                key_target(&["a"]),
+                key_target(&["new", "y"]),
+            ],
+            replacement_indices: vec![4, 2, 0],
+            creations: vec![
+                CopyCreation {
+                    addition: addition(&[], "new", r#"{"x":null,"y":null}"#),
+                    destination_indices: vec![3, 5],
+                },
+                CopyCreation {
+                    addition: addition(&[], "last", "null"),
+                    destination_indices: vec![1],
+                },
+            ],
+        };
+        let mut destination = CopyTestWriter {
+            root: doc(r#"{"a":0,"b":0,"c":0}"#),
+            outcomes: [
+                Ok(false),
+                Err(err_invalid_path()),
+                Ok(true),
+                Err(err_invalid_path()),
+                Ok(true),
+            ]
+            .into(),
+            calls: 0,
+        };
+        let (replies, any_written) =
+            apply_copy::<IValue, IValue>(&mut destination, plan, &doc("null")).unwrap();
+        assert_eq!(destination.calls, 5);
+        assert!(any_written);
+        let expected: Vec<_> = [
+            ("$['c']", RedisValue::BulkString("null".into())),
+            ("$['last']", RedisValue::BulkString("null".into())),
+            ("$['b']", RedisValue::Null),
+            ("$['new']['x']", RedisValue::Null),
+            ("$['a']", RedisValue::Null),
+            ("$['new']['y']", RedisValue::Null),
+        ]
+        .into_iter()
+        .map(|(path, value)| RedisValue::Array(vec![RedisValue::BulkString(path.into()), value]))
+        .collect();
+        assert_eq!(replies, expected);
+    }
+
+    #[test]
+    fn copy_reports_success_only_when_a_replacement_or_creation_succeeds() {
+        for (replacement, creation) in [
+            (Ok(false), Err(err_invalid_path())),
+            (Err(err_invalid_path()), Ok(false)),
+            (Ok(true), Ok(false)),
+            (Ok(false), Ok(true)),
+        ] {
+            let replacement_written = matches!(replacement, Ok(true));
+            let creation_written = matches!(creation, Ok(true));
+            let before = doc(r#"{"a":0}"#);
+            let mut destination = CopyTestWriter {
+                root: before.clone(),
+                outcomes: [replacement, creation].into(),
+                calls: 0,
+            };
+            let plan = CopyPlan {
+                trackers: vec![key_target(&["new"]), key_target(&["a"])],
+                replacement_indices: vec![1],
+                creations: vec![CopyCreation {
+                    addition: addition(&[], "new", "5"),
+                    destination_indices: vec![0],
+                }],
+            };
+            let (replies, any_written) =
+                apply_copy::<IValue, IValue>(&mut destination, plan, &doc("5")).unwrap();
+            assert_eq!(any_written, replacement_written || creation_written);
+            assert_eq!(destination.calls, 2);
+            assert_eq!(
+                replies,
+                vec![
+                    copy_reply("$['new']".into(), "5".into(), creation_written),
+                    copy_reply("$['a']".into(), "5".into(), replacement_written),
+                ]
+            );
+            if !any_written {
+                assert_eq!(destination.root, before);
+            }
+        }
+    }
+
+    #[test]
+    fn copy_serializes_all_creation_replies_before_any_write() {
+        let mut destination = CopyTestWriter {
+            root: doc(r#"{"a":0}"#),
+            outcomes: [].into(),
+            calls: 0,
+        };
+        // A deliberately invalid prepared branch makes reply serialization fail
+        // after a valid replacement reply has already been prepared.
+        let plan = CopyPlan {
+            trackers: vec![key_target(&["a"]), key_target(&["new", "missing"])],
+            replacement_indices: vec![0],
+            creations: vec![CopyCreation {
+                addition: addition(&[], "new", "{}"),
+                destination_indices: vec![1],
+            }],
+        };
+        assert!(apply_copy::<IValue, IValue>(&mut destination, plan, &doc("5")).is_err());
+        assert_eq!(destination.calls, 0);
+        assert_eq!(destination.root, doc(r#"{"a":0}"#));
+    }
+
+    #[test]
+    fn copy_formats_all_array_paths_before_writing() {
+        let mut destination = CopyTestWriter {
+            root: doc("[0,0]"),
+            outcomes: [Ok(true), Ok(false)].into(),
+            calls: 0,
+        };
+        let plan = CopyPlan {
+            replacement_indices: vec![1, 0],
+            trackers: (0..2)
+                .rev()
+                .map(|index| PTracker {
+                    elements: vec![PTrackerElement::Index(index)],
+                })
+                .collect(),
+            creations: Vec::new(),
+        };
+        let (replies, any_written) =
+            apply_copy::<IValue, IValue>(&mut destination, plan, &doc("5")).unwrap();
+        assert!(any_written);
+        assert_eq!(
+            replies,
+            vec![
+                copy_reply("$[1]".into(), "5".into(), false),
+                copy_reply("$[0]".into(), "5".into(), true)
+            ]
+        );
+        assert_eq!(destination.calls, 2);
+    }
+
+    #[test]
+    fn shared_preparation_preserves_set_duplicates_and_nx_xx() {
+        let root = doc(r#"{"a":1}"#);
+        for auto_create in [false, true] {
+            for option in [
+                SetOptions::None,
+                SetOptions::NotExists,
+                SetOptions::AlreadyExists,
+            ] {
+                let prepared = prepare_set_with(
+                    &manager(),
+                    &root,
+                    compile("$['a','a']").unwrap(),
+                    &doc("5"),
+                    option,
+                    auto_create,
+                    None,
+                );
+                if option == SetOptions::NotExists && !auto_create {
+                    assert!(prepared.is_err(), "SET rejects dynamic legacy additions");
+                    continue;
+                }
+                let prepared = prepared.unwrap();
+                let expected = if option == SetOptions::NotExists {
+                    0
+                } else {
+                    2
+                };
+                assert_eq!(
+                    prepared.updates.len(),
+                    expected,
+                    "SET keeps duplicate matches"
+                );
+                assert!(prepared.additions.unwrap().is_empty());
+                assert_eq!(
+                    prepared.has_existing_targets,
+                    auto_create && option != SetOptions::AlreadyExists
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn set_preparation_keeps_targets_when_branch_building_fails() {
+        let root = doc(r#"{"a":{},"other":{"a":{"a":1}}}"#);
+        let before = root.clone();
+        let mut existing = Vec::new();
+        let additions = prepare_paths(
+            &manager(),
+            compile("$..a.a").unwrap(),
+            &root,
+            &doc("5"),
+            true,
+            false,
+            |target| {
+                if target.value_type.is_some() {
+                    existing.push(target.path.to_string_path());
+                }
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            additions.unwrap_err().to_string(),
+            crate::manager::err_bad_object().to_string()
+        );
+        assert_eq!(existing, vec![concrete(&["other", "a", "a"])]);
+        assert_eq!(root, before);
+    }
+
+    #[test]
+    fn copy_plan_skips_self_after_set_pruning_and_removes_duplicates() {
+        let root = doc(r#"{"a":{"child":1,"x":2},"b":2}"#);
+        let source = concrete(&["a"]);
+        for auto_create in [false, true] {
+            let plan = copy_plan(
+                &root,
+                "$..['a','child','child']",
+                &doc(r#"{"child":1,"x":2}"#),
+                SetOptions::None,
+                Some(&source),
+                auto_create,
+            )
+            .unwrap();
+            assert!(plan.replacement_indices.is_empty() && plan.creations.is_empty());
+            let plan = copy_plan(
+                &root,
+                "$..['a','child','child']",
+                &doc(r#"{"child":1,"x":2}"#),
+                SetOptions::None,
+                None,
+                auto_create,
+            )
+            .unwrap();
+            assert_eq!(
+                indexed_paths(&plan.trackers, &plan.replacement_indices),
+                vec![source.clone()]
+            );
+            let plan = copy_plan(
+                &root,
+                "$['a','b','b']",
+                &doc(r#"{"child":1,"x":2}"#),
+                SetOptions::None,
+                Some(&source),
+                auto_create,
+            )
+            .unwrap();
+            assert_eq!(
+                indexed_paths(&plan.trackers, &plan.replacement_indices),
+                vec![concrete(&["b"])]
+            );
+        }
+    }
+
+    #[test]
+    fn copy_plan_uses_set_pruning_for_special_object_keys() {
+        let root = doc(r#"{"a":{"b":1},"a,b":2,"":3}"#);
+        for auto_create in [false, true] {
+            let plan = copy_plan(
+                &root,
+                "$..*",
+                &doc("5"),
+                SetOptions::None,
+                None,
+                auto_create,
+            )
+            .unwrap();
+            let mut expected = calc_once_paths(compile("$..*").unwrap(), &root);
+            prepare_paths_for_updating(&mut expected);
+            let mut seen = HashSet::new();
+            expected.retain(|path| seen.insert(path.clone()));
+            assert_eq!(
+                indexed_paths(&plan.trackers, &plan.replacement_indices),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn copy_plan_conditions_and_disabled_creation_follow_set() {
+        let root = doc(r#"{"items":[{"x":null},{}]}"#);
+        let value = doc("5");
+        for auto_create in [false, true] {
+            let plan = copy_plan(
+                &root,
+                "$.items[*].x",
+                &value,
+                SetOptions::AlreadyExists,
+                None,
+                auto_create,
+            )
+            .unwrap();
+            assert_eq!(
+                indexed_paths(&plan.trackers, &plan.replacement_indices),
+                vec![concrete(&["items", "0", "x"])]
+            );
+            assert!(plan.creations.is_empty());
+        }
+        let plan = copy_plan(&root, "$.items[*].x", &value, SetOptions::None, None, false).unwrap();
+        assert_eq!(plan.replacement_indices.len(), 1);
+        assert!(plan.creations.is_empty());
+        let plan = copy_plan(&root, "$.items[*].x", &value, SetOptions::None, None, true).unwrap();
+        assert_eq!(plan.replacement_indices.len(), 1);
+        assert_eq!(
+            indexed_paths(&plan.trackers, &plan.creations[0].destination_indices),
+            vec![concrete(&["items", "1", "x"])]
+        );
+        let plan = copy_plan(
+            &root,
+            "$.items[*].x",
+            &value,
+            SetOptions::NotExists,
+            None,
+            true,
+        )
+        .unwrap();
+        assert!(plan.replacement_indices.is_empty());
+        assert_eq!(plan.creations.len(), 1);
+        // Disabled auto-creation retains SET's static-path restriction for additions.
+        assert!(copy_plan(
+            &root,
+            "$.items[*].x",
+            &value,
+            SetOptions::NotExists,
+            None,
+            false
+        )
+        .is_err());
+        let plan = copy_plan(
+            &root,
+            "$.items[0].x",
+            &value,
+            SetOptions::NotExists,
+            None,
+            false,
+        )
+        .unwrap();
+        assert!(plan.replacement_indices.is_empty() && plan.creations.is_empty());
+        let plan = copy_plan(
+            &root,
+            "$.items[1].x",
+            &value,
+            SetOptions::NotExists,
+            None,
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            plan.creations[0].addition,
+            addition(&["items", "1"], "x", "5")
+        );
+    }
+
+    #[test]
+    fn creation_groups_carry_only_their_own_copy_destinations() {
+        let root = doc(r#"{"items":[{},3,{}, {"v":0}]}"#);
+        let before = root.clone();
+        let value = doc("5");
+        let query = compile("$.items[2,1,0,2,3].v").unwrap();
+        let mut matches = Vec::new();
+        let prepared = prepare_set_with(
+            &manager(),
+            &root,
+            query.clone(),
+            &value,
+            SetOptions::None,
+            true,
+            Some(&mut matches),
+        )
+        .unwrap();
+        let additions = prepared.additions.unwrap();
+        assert_eq!(additions.len(), 2);
+        assert_eq!(
+            indexed_paths(&matches, &additions[0].destination_indices),
+            vec![
+                concrete(&["items", "2", "v"]),
+                concrete(&["items", "2", "v"]),
+            ]
+        );
+        assert_eq!(
+            indexed_paths(&matches, &additions[1].destination_indices),
+            vec![concrete(&["items", "0", "v"])]
+        );
+        assert_eq!(
+            matches[additions[0].destination_indices[0]].elements[1],
+            PTrackerElement::Index(2)
+        );
+        let plan = copy_plan(
+            &root,
+            "$.items[2,1,0,2,3].v",
+            &value,
+            SetOptions::None,
+            None,
+            true,
+        )
+        .unwrap();
+        assert_eq!(plan.replacement_indices, vec![3]);
+        assert_eq!(plan.creations[0].destination_indices, vec![0]);
+        assert_eq!(plan.creations[1].destination_indices, vec![1]);
+        assert_eq!(plan.creations[0].destination_indices.len(), 1);
+        assert_eq!(plan.creations[1].destination_indices.len(), 1);
+        // SET builds the same branches without collecting reply paths.
+        let set = prepare_set_with(
+            &manager(),
+            &root,
+            query,
+            &value,
+            SetOptions::None,
+            true,
+            None,
+        )
+        .unwrap();
+        for (copy, set) in additions.into_iter().zip(set.additions.unwrap()) {
+            assert_eq!(
+                (copy.parent, copy.key, copy.value),
+                (set.parent, set.key, set.value)
+            );
+            assert!(set.destination_indices.is_empty());
+        }
+        assert_eq!(root, before);
+    }
+
+    #[test]
+    fn copy_creation_indices_stay_valid_when_nx_skips_existing_targets() {
+        let root = doc(r#"{"items":[{},3,{}, {"v":0}]}"#);
+        let plan = copy_plan(
+            &root,
+            "$.items[3,2,1,0,2].v",
+            &doc("5"),
+            SetOptions::NotExists,
+            None,
+            true,
+        )
+        .unwrap();
+        assert!(plan.replacement_indices.is_empty());
+        assert_eq!(plan.creations[0].destination_indices, vec![1]);
+        assert_eq!(plan.creations[1].destination_indices, vec![2]);
+        assert_eq!(plan.creations.len(), 2);
+        assert_eq!(
+            indexed_paths(&plan.trackers, &plan.creations[0].destination_indices),
+            vec![concrete(&["items", "2", "v"])]
+        );
+        assert_eq!(
+            indexed_paths(&plan.trackers, &plan.creations[1].destination_indices),
+            vec![concrete(&["items", "0", "v"])]
+        );
+    }
+
+    #[test]
+    fn copy_plan_preserves_creation_destinations_and_skips_replaced_children() {
+        let root = doc(r#"{"a":{}}"#);
+        let before = root.clone();
+        let plan = copy_plan(&root, "$..a.a.b", &doc("5"), SetOptions::None, None, true).unwrap();
+        assert_eq!(plan.creations.len(), 1);
+        assert_eq!(
+            plan.creations[0].addition,
+            addition(&["a"], "a", r#"{"b":5,"a":{"b":5}}"#)
+        );
+        assert_eq!(
+            indexed_paths(&plan.trackers, &plan.creations[0].destination_indices),
+            vec![concrete(&["a", "a", "b"]), concrete(&["a", "a", "a", "b"])]
+        );
+        assert_eq!(root, before);
+        let root = doc(r#"{"a":{"a":{}}}"#);
+        let plan = copy_plan(&root, "$..a.a", &doc("5"), SetOptions::None, None, true).unwrap();
+        assert_eq!(
+            indexed_paths(&plan.trackers, &plan.replacement_indices),
+            vec![concrete(&["a", "a"])]
+        );
+        assert!(plan.creations.is_empty());
+        let source = concrete(&["a", "a"]);
+        let plan = copy_plan(
+            &root,
+            "$..a.a",
+            &doc("{}"),
+            SetOptions::None,
+            Some(&source),
+            true,
+        )
+        .unwrap();
+        assert!(plan.replacement_indices.is_empty());
+        assert!(
+            plan.creations.is_empty(),
+            "skipping an existing ancestor must not resurrect discarded creations"
+        );
+    }
+
+    #[test]
+    fn copy_plan_assigns_reply_paths_to_their_creation_branch() {
+        let root = doc(r#"{"items":[{},{}]}"#);
+        let plan = copy_plan(
+            &root,
+            "$.items[*].a.b",
+            &doc("5"),
+            SetOptions::None,
+            None,
+            true,
+        )
+        .unwrap();
+        assert!(plan.replacement_indices.is_empty());
+        assert_eq!(plan.creations.len(), 2);
+        for (index, creation) in plan.creations.iter().enumerate() {
+            assert_eq!(
+                creation.addition.parent,
+                concrete(&["items", &index.to_string()])
+            );
+            assert_eq!(creation.addition.key, "a");
+            assert_eq!(creation.addition.value, doc(r#"{"b":5}"#));
+            assert_eq!(
+                indexed_paths(&plan.trackers, &creation.destination_indices),
+                vec![concrete(&["items", &index.to_string(), "a", "b"])]
+            );
+        }
+    }
+
+    #[test]
+    fn copy_plan_validates_all_replacements_before_returning() {
+        let mut nested = serde_json::json!({"target": 0});
+        for _ in 0..30 {
+            nested = serde_json::json!({"child": nested});
+        }
+        let root: IValue =
+            serde_json::from_value(serde_json::json!({"target":0,"deep":nested})).unwrap();
+        let before = root.clone();
+        let mut value = serde_json::json!(5);
+        for _ in 0..100 {
+            value = serde_json::json!({"child":value});
+        }
+        let value: IValue = serde_json::from_value(value).unwrap();
+        for auto_create in [false, true] {
+            let error = copy_plan(
+                &root,
+                "$..target",
+                &value,
+                SetOptions::None,
+                None,
+                auto_create,
+            )
+            .err()
+            .expect("the shallow write must not hide the deep failure");
+            assert!(error.to_string().contains("recursion limit"));
+            assert_eq!(root, before);
+        }
+    }
+
+    #[test]
+    fn copy_plan_validates_creations_even_with_valid_replacements() {
+        let mut nested = serde_json::json!({});
+        for _ in 0..30 {
+            nested = serde_json::json!({"child":nested});
+        }
+        let root: IValue =
+            serde_json::from_value(serde_json::json!({"target":0,"deep":nested})).unwrap();
+        let before = root.clone();
+        let mut value = serde_json::json!(5);
+        for _ in 0..100 {
+            value = serde_json::json!({"child":value});
+        }
+        let value: IValue = serde_json::from_value(value).unwrap();
+        assert!(copy_plan(&root, "$..target", &value, SetOptions::None, None, true).is_err());
+        assert_eq!(root, before);
+        assert!(copy_plan(
+            &doc(r#"{"a":{}}"#),
+            "$..a.a",
+            &doc("5"),
+            SetOptions::None,
+            None,
+            true
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn copy_plan_validates_projection_indices_and_skipped_targets() {
+        let root = doc(r#"{"items":[1],"a":5}"#);
+        for auto_create in [false, true] {
+            assert!(copy_plan(
+                &root,
+                "$.a + 1",
+                &doc("5"),
+                SetOptions::None,
+                None,
+                auto_create
+            )
+            .is_err());
+            let plan = copy_plan(
+                &root,
+                "$.items[9]",
+                &doc("5"),
+                SetOptions::AlreadyExists,
+                None,
+                auto_create,
+            )
+            .unwrap();
+            assert!(plan.replacement_indices.is_empty() && plan.creations.is_empty());
+            assert!(copy_plan(
+                &root,
+                "$.items[9]",
+                &doc("5"),
+                SetOptions::None,
+                None,
+                auto_create
+            )
+            .is_err());
+            let plan = copy_plan(
+                &root,
+                "$",
+                &doc("5"),
+                SetOptions::None,
+                Some(&[]),
+                auto_create,
+            )
+            .unwrap();
+            assert!(plan.replacement_indices.is_empty() && plan.creations.is_empty());
+        }
     }
 
     fn prepare_missing(path: &str, json: &str) -> Vec<Addition<IValue>> {
@@ -908,6 +1954,7 @@ mod tests {
             parent: parent.iter().map(|s| (*s).to_string()).collect(),
             key: key.to_owned(),
             value: doc(json),
+            destination_indices: Vec::new(),
         }
     }
 
@@ -932,9 +1979,10 @@ mod tests {
                     &root,
                     &doc("5"),
                     false,
+                    false,
                     |target| {
                         assert!(target.value_type.is_none());
-                        targets.push(target.path);
+                        targets.push(target.path.to_string_path());
                     },
                 );
                 if depth >= MAX_DEPTH {
@@ -956,6 +2004,7 @@ mod tests {
                     compile(&path).unwrap(),
                     &blocked,
                     &doc("5"),
+                    false,
                     false,
                     |_| panic!("blocked paths must not produce targets"),
                 )
@@ -1012,11 +2061,19 @@ mod tests {
                 })
                 .collect();
             let mut existing = Vec::new();
-            prepare_paths(&manager(), query, &root, &doc("5"), false, |target| {
-                if let Some(value_type) = target.value_type {
-                    existing.push((target.path, value_type));
-                }
-            })
+            prepare_paths(
+                &manager(),
+                query,
+                &root,
+                &doc("5"),
+                false,
+                false,
+                |target| {
+                    if let Some(value_type) = target.value_type {
+                        existing.push((target.path.to_string_path(), value_type));
+                    }
+                },
+            )
             .unwrap()
             .unwrap();
             assert_eq!(existing, expected, "{path}");
@@ -1033,8 +2090,9 @@ mod tests {
             &root,
             &doc("5"),
             false,
+            false,
             |target| {
-                targets.push((target.path, target.value_type));
+                targets.push((target.path.to_string_path(), target.value_type));
             },
         )
         .unwrap()
@@ -1455,7 +2513,8 @@ mod tests {
             &root,
             &doc("42"),
             true,
-            |target| targets.push((target.path, target.value_type.is_some())),
+            false,
+            |target| targets.push((target.path.to_string_path(), target.value_type.is_some())),
         )
         .unwrap()
         .unwrap();
@@ -1485,9 +2544,10 @@ mod tests {
                 &root,
                 &doc("5"),
                 false,
+                false,
                 |target| {
                     if let Some(value_type) = target.value_type {
-                        existing.push((target.path, value_type));
+                        existing.push((target.path.to_string_path(), value_type));
                     }
                 },
             )
@@ -1506,7 +2566,8 @@ mod tests {
             &root,
             &doc("5"),
             false,
-            |target| paths.push((target.path, target.value_type)),
+            false,
+            |target| paths.push((target.path.to_string_path(), target.value_type)),
         )
         .unwrap()
         .unwrap();
@@ -1546,9 +2607,10 @@ mod tests {
             &doc(r#"{"a":{"a":{}}}"#),
             &doc("5"),
             true,
+            false,
             |target| {
                 if target.value_type.is_some() {
-                    updates.push(target.path);
+                    updates.push(target.path.to_string_path());
                 }
             },
         )
@@ -1573,9 +2635,10 @@ mod tests {
             &root,
             &doc("5"),
             true,
+            false,
             |target| {
                 if target.value_type.is_some() {
-                    updates.push(target.path);
+                    updates.push(target.path.to_string_path());
                 }
             },
         )

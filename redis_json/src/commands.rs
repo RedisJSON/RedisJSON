@@ -8,9 +8,10 @@
  */
 
 use crate::auto_create::{
-    attach_creations, auto_create_enabled, has_write_target, nest_in_objects, nothing_to_write,
-    prepare_new_document, prepare_set, root_key_chain, seed_missing_paths,
-    validate_legacy_creation_path, PreparedSet, Seed,
+    apply_copy, attach_creations, auto_create_enabled, copy_reply, has_write_target,
+    nest_in_objects, nothing_to_write, prepare_copy, prepare_new_document, prepare_set,
+    root_key_chain, seed_missing_paths, validate_legacy_creation_path, validate_set_parent,
+    PreparedSet, Seed,
 };
 use crate::defrag::defrag_info;
 use crate::formatter::ReplyFormatOptions;
@@ -28,6 +29,7 @@ use std::borrow::Borrow;
 use std::cmp::Ordering;
 use std::collections::{BTreeSet, HashSet};
 use std::mem;
+use std::ops::ControlFlow;
 use std::str::FromStr;
 
 use json_path::{
@@ -455,6 +457,139 @@ fn json_read_command_impl<M: Manager, const PATHS: bool>(
     };
 
     Ok(value)
+}
+
+/// JSON.COPY source_key source_path destination_key destination_path [NX | XX]
+#[macro_export]
+macro_rules! json_copy_command {
+    ($item:item) => {
+        #[::redis_module_macros::command({
+            name: "json.copy",
+            flags: [Write, DenyOOM],
+            acl_categories: [Write, Single("json")],
+            arity: -5,
+            complexity: "O(M+K*N) where M is the total replaced value size, N is the copied value size and K is the number of destinations, plus path traversal",
+            since: "99.99.99",
+            summary: "Copy one JSON value to matching destination locations",
+            key_spec: [
+                { flags: [ReadOnly, Access], begin_search: Index({ index: 1 }),
+                  find_keys: Range({ last_key: 0, steps: 1, limit: 0 }) },
+                { flags: [ReadWrite, Update], begin_search: Index({ index: 3 }),
+                  find_keys: Range({ last_key: 0, steps: 1, limit: 0 }) }
+            ],
+            args: [
+                { name: "source_key", arg_type: Key, key_spec_index: 0 },
+                { name: "source_path", arg_type: String },
+                { name: "destination_key", arg_type: Key, key_spec_index: 1 },
+                { name: "destination_path", arg_type: String },
+                { name: "condition", arg_type: OneOf, flags: [Optional], subargs: [
+                    { name: "nx", arg_type: PureToken, token: "NX" },
+                    { name: "xx", arg_type: PureToken, token: "XX" }
+                ] }
+            ]
+        })]
+        $item
+    };
+}
+
+pub fn json_copy_command_impl<M: Manager>(
+    manager: M,
+    ctx: &Context,
+    args: Vec<RedisString>,
+) -> RedisResult {
+    let mut args = args.into_iter().skip(1);
+    let source_key = args.next_arg()?;
+    let source_path_arg = args.next_arg()?;
+    let destination_key = args.next_arg()?;
+    let destination_path_arg = args.next_arg()?;
+    let option = match args.next() {
+        None => SetOptions::None,
+        Some(arg) if arg.try_as_str()?.eq_ignore_ascii_case("NX") => SetOptions::NotExists,
+        Some(arg) if arg.try_as_str()?.eq_ignore_ascii_case("XX") => SetOptions::AlreadyExists,
+        _ => return Err(crate::manager::err_syntax()),
+    };
+    if args.next().is_some() {
+        return Err(crate::manager::err_syntax());
+    }
+    let source_path = Path::new(source_path_arg.try_as_str()?);
+    let destination_path = Path::new(destination_path_arg.try_as_str()?);
+    let source_query = compile(source_path.get_path())?;
+    if source_query.is_projection() {
+        return Err(err_projection_readonly());
+    }
+    let mut destination_query = compile(destination_path.get_path())?;
+    if destination_query.is_projection() {
+        return Err(err_projection_readonly());
+    }
+    let same_key = source_key == destination_key;
+    // Detach the selected value and close the source handle before opening a
+    // writable handle: the destination may replace the source or an ancestor.
+    let (value, source_location) = {
+        let source = manager.open_key_read(ctx, &source_key)?;
+        let doc = source
+            .get_value()?
+            .ok_or_else(crate::manager::err_copy_source_key)?;
+        let mut selected = None;
+        let selection = json_path::visit_once_with_paths(source_query, doc, |matched| {
+            if selected.is_some() {
+                return ControlFlow::Break(());
+            }
+            selected = Some(matched);
+            ControlFlow::Continue(())
+        });
+        if selection.is_break() {
+            return Err(crate::manager::err_copy_multiple_source_matches());
+        }
+        let selected = selected.ok_or_else(crate::manager::err_copy_source_path)?;
+        (
+            manager.clone_value(&selected.res),
+            // visit_once_with_paths enables path tracking for every match, including the root.
+            selected.path_tracker.unwrap().to_string_path(),
+        )
+    };
+    let mut destination = manager.open_key_write(ctx, destination_key)?;
+    let (replies, any_written) = match destination.get_value()? {
+        None if option == SetOptions::AlreadyExists => return Ok(RedisValue::Array(Vec::new())),
+        None => {
+            let doc = prepare_new_document(&manager, &destination_path, value)?;
+            let selected = calc_once_with_paths(destination_query, doc.borrow())
+                .into_iter()
+                .next()
+                .ok_or_else(err_invalid_path)?;
+            let reply_path = KeyValue::<M::V>::format_path(selected.path_tracker.as_ref().unwrap());
+            let serialized = serde_json::to_string(selected.res.as_ref())?;
+            let written = destination.set_value(Vec::new(), doc)?;
+            (vec![copy_reply(reply_path, serialized, written)], written)
+        }
+        Some(_) if destination_path == JSON_ROOT_PATH && option == SetOptions::NotExists => {
+            // SET handles root NX before its path preparation as well.
+            return Ok(RedisValue::Array(Vec::new()));
+        }
+        Some(doc) => {
+            if destination_query.is_static()
+                && !destination_query.is_projection()
+                && option != SetOptions::AlreadyExists
+            {
+                validate_set_parent(destination_query.clone(), doc)?;
+            }
+            let plan = prepare_copy(
+                &manager,
+                doc,
+                destination_query,
+                &value,
+                option,
+                same_key.then_some(source_location.as_slice()),
+                auto_create_enabled(),
+            )?;
+            apply_copy::<M::O, M::V>(&mut destination, plan, &value)?
+        }
+    };
+    if any_written {
+        let notified = destination.notify_keyspace_event(ctx, "json.copy");
+        manager.apply_changes(ctx);
+        notified?;
+    }
+    Ok(RedisValue::Array(replies))
 }
 
 ///
@@ -1355,18 +1490,49 @@ fn sort_paths_for_mutation(indexed_paths: &mut [(usize, Vec<String>)]) {
 /// And longer paths precede shorter paths
 /// And if a path is a sub-path of the other, then only paths with shallower hierarchy (closer to the top-level) remain
 pub fn prepare_paths_for_updating(paths: &mut Vec<Vec<String>>) {
+    prune_update_paths(paths, Vec::as_slice);
+}
+
+/// Keep the typed payload attached while applying the existing string-path rules.
+/// In particular, numeric object keys retain SET's historical mutation order.
+pub(crate) fn prepare_typed_paths_for_updating(paths: &mut Vec<json_path::json_path::PTracker>) {
+    use json_path::json_path::PTrackerElement;
+
+    if paths.len() < 2 {
+        return;
+    }
+    let mut keyed: Vec<_> = mem::take(paths)
+        .into_iter()
+        .map(|tracker| {
+            let path: Vec<String> = tracker
+                .elements
+                .iter()
+                .map(|element| match element {
+                    PTrackerElement::Key(key) => key.clone(),
+                    PTrackerElement::Index(index) => index.to_string(),
+                })
+                .collect();
+            (path, tracker)
+        })
+        .collect();
+    prune_update_paths(&mut keyed, |(path, _)| path.as_slice());
+    *paths = keyed.into_iter().map(|(_, tracker)| tracker).collect();
+}
+
+fn prune_update_paths<T>(paths: &mut Vec<T>, path_of: impl Fn(&T) -> &[String]) {
     if paths.len() < 2 {
         // No need to reorder when there are less than 2 paths
         return;
     }
-    paths.sort_by(|v1, v2| compare_paths_for_mutation(v1, v2));
+    paths.sort_by(|v1, v2| compare_paths_for_mutation(path_of(v1), path_of(v2)));
     // Remove paths which are nested by others (on each sub-tree only top most ancestor should be deleted)
     // (TODO: Add a mode in which the jsonpath selector will already skip nested paths)
-    let all_paths: HashSet<&[String]> = paths.iter().map(Vec::as_slice).collect();
-    let depths: BTreeSet<usize> = paths.iter().map(Vec::len).collect();
+    let all_paths: HashSet<&[String]> = paths.iter().map(&path_of).collect();
+    let depths: BTreeSet<usize> = paths.iter().map(|value| path_of(value).len()).collect();
     let is_nested: Vec<bool> = paths
         .iter()
-        .map(|path| {
+        .map(|value| {
+            let path = path_of(value);
             // Check if path is a proper nested path of p
             // A path is nested if its segments start with all of p's segments (compared per
             // segment, so a member name containing a comma is not mistaken for nesting)
@@ -1375,7 +1541,7 @@ pub fn prepare_paths_for_updating(paths: &mut Vec<Vec<String>>) {
                 .any(|&prefix_len| all_paths.contains(&path[..prefix_len]))
         })
         .collect();
-    let kept: Vec<Vec<String>> = mem::take(paths)
+    let kept: Vec<T> = mem::take(paths)
         .into_iter()
         .zip(is_nested)
         .filter_map(|(path, is_nested)| (!is_nested).then_some(path))
@@ -3681,6 +3847,95 @@ mod tests {
         let pathes_expected = pathes.clone().into_iter().rev().collect::<Vec<_>>();
         prepare_paths_for_updating(&mut pathes);
         assert_eq!(pathes, pathes_expected);
+    }
+
+    #[test]
+    fn typed_update_paths_preserve_order_duplicates_and_overlap_pruning() {
+        use json_path::json_path::{PTracker, PTrackerElement};
+        use PTrackerElement::{Index, Key};
+        let mut paths = vec![
+            PTracker {
+                elements: vec![Key("items".into()), Index(2)],
+            },
+            PTracker {
+                elements: vec![Key("items".into()), Index(10)],
+            },
+            PTracker {
+                elements: vec![Key("2".into())],
+            },
+            PTracker {
+                elements: vec![Key("10".into())],
+            },
+            PTracker {
+                elements: vec![Key("02".into())],
+            },
+            PTracker {
+                elements: vec![Key("a".into()), Key("b".into())],
+            },
+            PTracker {
+                elements: vec![Key("a,b".into())],
+            },
+            PTracker {
+                elements: vec![Key("a".into())],
+            },
+            PTracker {
+                elements: vec![Key("a".into())],
+            },
+            PTracker {
+                elements: vec![Key("".into())],
+            },
+        ];
+        let mut expected: Vec<_> = paths
+            .iter()
+            .cloned()
+            .map(UserPathTracker::to_string_path)
+            .collect();
+        prepare_paths_for_updating(&mut expected);
+        prepare_typed_paths_for_updating(&mut paths);
+        assert_eq!(
+            paths
+                .iter()
+                .cloned()
+                .map(UserPathTracker::to_string_path)
+                .collect::<Vec<_>>(),
+            expected
+        );
+        assert_eq!(
+            paths
+                .iter()
+                .filter(|path| path.elements == [Key("a".into())])
+                .count(),
+            2
+        );
+        assert!(paths
+            .iter()
+            .any(|path| path.elements == [Key("a,b".into())]));
+        let indices: Vec<_> = paths
+            .iter()
+            .filter_map(|path| match path.elements.last() {
+                Some(Index(index)) => Some(*index),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(indices, vec![10, 2]);
+        let numeric_keys: Vec<_> = paths
+            .iter()
+            .filter_map(|path| match path.elements.as_slice() {
+                [Key(key)] if key.parse::<usize>().is_ok() => Some(key.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(numeric_keys, vec!["10", "2", "02"]);
+        paths.push(PTracker {
+            elements: Vec::new(),
+        });
+        prepare_typed_paths_for_updating(&mut paths);
+        assert_eq!(
+            paths,
+            vec![PTracker {
+                elements: Vec::new()
+            }]
+        );
     }
 
     #[test]

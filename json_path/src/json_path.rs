@@ -1669,7 +1669,7 @@ impl UserPathTrackerGenerator for DummyTrackerGenerator {
 }
 
 #[allow(dead_code)]
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum PTrackerElement {
     Key(String),
     Index(usize),
@@ -1677,7 +1677,7 @@ pub enum PTrackerElement {
 
 #[allow(dead_code)]
 /* An actual representation of a path that the user gets as a result. */
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct PTracker {
     pub elements: Vec<PTrackerElement>,
 }
