@@ -175,7 +175,28 @@ pub(crate) fn prepare_set<M: Manager>(
     value: &M::O,
     option: SetOptions,
 ) -> RedisResult<PreparedSet<M::O>> {
-    if !auto_create_enabled() || option == SetOptions::AlreadyExists {
+    prepare_set_with(
+        manager,
+        doc,
+        query,
+        value,
+        option,
+        auto_create_enabled(),
+        None,
+    )
+}
+
+/// Prepare SET writes, optionally recording missing target paths for COPY replies.
+fn prepare_set_with<M: Manager>(
+    manager: &M,
+    doc: &M::V,
+    query: Query,
+    value: &M::O,
+    option: SetOptions,
+    auto_create: bool,
+    mut destinations: Option<&mut Vec<ConcretePath>>,
+) -> RedisResult<PreparedSet<M::O>> {
+    if !auto_create || option == SetOptions::AlreadyExists {
         // Disabled mode skips missing intermediate objects, including over-deep chains.
         let updates = KeyValue::new(doc).find_paths(query, option)?;
         return Ok(PreparedSet {
@@ -194,6 +215,10 @@ pub(crate) fn prepare_set<M: Manager>(
         has_existing_targets |= target.value_type.is_some();
         if target.value_type.is_some() && option != SetOptions::NotExists {
             updates.push(target.path);
+        } else if target.value_type.is_none() {
+            if let Some(destinations) = &mut destinations {
+                destinations.push(target.path);
+            }
         }
     })?;
     if option != SetOptions::MergeExisting {
@@ -206,6 +231,114 @@ pub(crate) fn prepare_set<M: Manager>(
             .collect(),
         additions,
         has_existing_targets,
+    })
+}
+
+/// Prepared COPY writes for an existing document. Construction only borrows the
+/// document; no write handle is available until the complete plan is accepted.
+// The multi-destination executor will consume this plan in the next commit.
+#[allow(dead_code)]
+pub(crate) struct CopyPlan<O> {
+    pub replacements: Vec<ConcretePath>,
+    pub creations: Vec<CopyCreation<O>>,
+}
+
+#[allow(dead_code)]
+pub(crate) struct CopyCreation<O> {
+    pub addition: Addition<O>,
+    /// Logical destinations, including leaves combined into one attachment.
+    pub destinations: Vec<ConcretePath>,
+}
+
+#[allow(dead_code)]
+pub(crate) fn prepare_copy<M: Manager>(
+    manager: &M,
+    doc: &M::V,
+    query: Query,
+    value: &M::O,
+    option: SetOptions,
+    source_location: Option<&PathSlice>,
+    auto_create: bool,
+) -> RedisResult<CopyPlan<M::O>> {
+    let mut destinations = Vec::new();
+    let prepared = prepare_set_with(
+        manager,
+        doc,
+        query.clone(),
+        value,
+        option,
+        auto_create,
+        Some(&mut destinations),
+    )?;
+    if auto_create
+        && option != SetOptions::AlreadyExists
+        && !prepared.has_existing_targets
+        && destinations.is_empty()
+    {
+        validate_legacy_creation_path(query, doc)?;
+    }
+    let mut additions = prepared.additions?;
+    let mut replacements = Vec::new();
+    let mut seen = HashSet::new();
+    for update in prepared.updates {
+        match update {
+            UpdateInfo::SUI(update) => {
+                // SET already pruned overlapping children; skipping their parent
+                // must not bring those children back into the plan.
+                if Some(update.path.as_slice()) != source_location
+                    && seen.insert(update.path.clone())
+                {
+                    replacements.push(update.path);
+                }
+            }
+            UpdateInfo::AUI(update) => {
+                let parent =
+                    node_at(doc, &update.path).ok_or_else(crate::manager::err_bad_object)?;
+                if parent.get_type() != SelectValueType::Object
+                    || parent.get_key(&update.key).is_some()
+                {
+                    continue;
+                }
+                let mut destination = update.path.clone();
+                destination.push(update.key.clone());
+                if !seen.insert(destination.clone()) {
+                    continue;
+                }
+                check_depth::<M::V>(value.borrow(), destination.len())?;
+                destinations.push(destination);
+                additions.push(Addition {
+                    parent: update.path,
+                    key: update.key,
+                    value: value.clone(),
+                });
+            }
+        }
+    }
+    if let Some(max_depth) = replacements.iter().map(Vec::len).max() {
+        check_depth::<M::V>(value.borrow(), max_depth)?;
+    }
+    destinations.sort();
+    destinations.dedup();
+    let creations = additions
+        .into_iter()
+        .map(|addition| {
+            let mut prefix = addition.parent.clone();
+            prefix.push(addition.key.clone());
+            let start = destinations.partition_point(|path| path < &prefix);
+            let destinations = destinations[start..]
+                .iter()
+                .take_while(|path| path.starts_with(&prefix))
+                .cloned()
+                .collect();
+            CopyCreation {
+                addition,
+                destinations,
+            }
+        })
+        .collect();
+    Ok(CopyPlan {
+        replacements,
+        creations,
     })
 }
 
@@ -889,6 +1022,394 @@ mod tests {
 
     fn prepare(path: &str, root: &IValue, leaf: &IValue) -> RedisResult<Vec<Addition<IValue>>> {
         prepare_paths(&manager(), compile(path)?, root, leaf, false, |_| {})?
+    }
+
+    fn copy_plan(
+        root: &IValue,
+        path: &str,
+        value: &IValue,
+        option: SetOptions,
+        source: Option<&[String]>,
+        auto_create: bool,
+    ) -> RedisResult<CopyPlan<IValue>> {
+        prepare_copy(
+            &manager(),
+            root,
+            compile(path)?,
+            value,
+            option,
+            source,
+            auto_create,
+        )
+    }
+
+    fn concrete(parts: &[&str]) -> Vec<String> {
+        parts.iter().map(|part| (*part).to_owned()).collect()
+    }
+
+    #[test]
+    fn shared_preparation_preserves_set_duplicates_and_nx_xx() {
+        let root = doc(r#"{"a":1}"#);
+        for auto_create in [false, true] {
+            for option in [
+                SetOptions::None,
+                SetOptions::NotExists,
+                SetOptions::AlreadyExists,
+            ] {
+                let prepared = prepare_set_with(
+                    &manager(),
+                    &root,
+                    compile("$['a','a']").unwrap(),
+                    &doc("5"),
+                    option,
+                    auto_create,
+                    None,
+                );
+                if option == SetOptions::NotExists && !auto_create {
+                    assert!(prepared.is_err(), "SET rejects dynamic legacy additions");
+                    continue;
+                }
+                let prepared = prepared.unwrap();
+                let expected = if option == SetOptions::NotExists {
+                    0
+                } else {
+                    2
+                };
+                assert_eq!(
+                    prepared.updates.len(),
+                    expected,
+                    "SET keeps duplicate matches"
+                );
+                assert!(prepared.additions.unwrap().is_empty());
+                assert_eq!(
+                    prepared.has_existing_targets,
+                    auto_create && option != SetOptions::AlreadyExists
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn set_preparation_keeps_targets_when_branch_building_fails() {
+        let root = doc(r#"{"a":{},"other":{"a":{"a":1}}}"#);
+        let before = root.clone();
+        let mut existing = Vec::new();
+        let additions = prepare_paths(
+            &manager(),
+            compile("$..a.a").unwrap(),
+            &root,
+            &doc("5"),
+            true,
+            |target| {
+                if target.value_type.is_some() {
+                    existing.push(target.path);
+                }
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            additions.unwrap_err().to_string(),
+            crate::manager::err_bad_object().to_string()
+        );
+        assert_eq!(existing, vec![concrete(&["other", "a", "a"])]);
+        assert_eq!(root, before);
+    }
+
+    #[test]
+    fn copy_plan_skips_self_after_set_pruning_and_removes_duplicates() {
+        let root = doc(r#"{"a":{"child":1,"x":2},"b":2}"#);
+        let source = concrete(&["a"]);
+        for auto_create in [false, true] {
+            let plan = copy_plan(
+                &root,
+                "$..['a','child','child']",
+                &doc(r#"{"child":1,"x":2}"#),
+                SetOptions::None,
+                Some(&source),
+                auto_create,
+            )
+            .unwrap();
+            assert!(plan.replacements.is_empty() && plan.creations.is_empty());
+            let plan = copy_plan(
+                &root,
+                "$..['a','child','child']",
+                &doc(r#"{"child":1,"x":2}"#),
+                SetOptions::None,
+                None,
+                auto_create,
+            )
+            .unwrap();
+            assert_eq!(plan.replacements, vec![source.clone()]);
+            let plan = copy_plan(
+                &root,
+                "$['a','b','b']",
+                &doc(r#"{"child":1,"x":2}"#),
+                SetOptions::None,
+                Some(&source),
+                auto_create,
+            )
+            .unwrap();
+            assert_eq!(plan.replacements, vec![concrete(&["b"])]);
+        }
+    }
+
+    #[test]
+    fn copy_plan_uses_set_pruning_for_special_object_keys() {
+        let root = doc(r#"{"a":{"b":1},"a,b":2,"":3}"#);
+        for auto_create in [false, true] {
+            let plan = copy_plan(
+                &root,
+                "$..*",
+                &doc("5"),
+                SetOptions::None,
+                None,
+                auto_create,
+            )
+            .unwrap();
+            let mut expected = calc_once_paths(compile("$..*").unwrap(), &root);
+            prepare_paths_for_updating(&mut expected);
+            let mut seen = HashSet::new();
+            expected.retain(|path| seen.insert(path.clone()));
+            assert_eq!(plan.replacements, expected);
+        }
+    }
+
+    #[test]
+    fn copy_plan_conditions_and_disabled_creation_follow_set() {
+        let root = doc(r#"{"items":[{"x":null},{}]}"#);
+        let value = doc("5");
+        for auto_create in [false, true] {
+            let plan = copy_plan(
+                &root,
+                "$.items[*].x",
+                &value,
+                SetOptions::AlreadyExists,
+                None,
+                auto_create,
+            )
+            .unwrap();
+            assert_eq!(plan.replacements, vec![concrete(&["items", "0", "x"])]);
+            assert!(plan.creations.is_empty());
+        }
+        let plan = copy_plan(&root, "$.items[*].x", &value, SetOptions::None, None, false).unwrap();
+        assert_eq!(plan.replacements.len(), 1);
+        assert!(plan.creations.is_empty());
+        let plan = copy_plan(&root, "$.items[*].x", &value, SetOptions::None, None, true).unwrap();
+        assert_eq!(plan.replacements.len(), 1);
+        assert_eq!(
+            plan.creations[0].destinations,
+            vec![concrete(&["items", "1", "x"])]
+        );
+        let plan = copy_plan(
+            &root,
+            "$.items[*].x",
+            &value,
+            SetOptions::NotExists,
+            None,
+            true,
+        )
+        .unwrap();
+        assert!(plan.replacements.is_empty());
+        assert_eq!(plan.creations.len(), 1);
+        // Disabled auto-creation retains SET's static-path restriction for additions.
+        assert!(copy_plan(
+            &root,
+            "$.items[*].x",
+            &value,
+            SetOptions::NotExists,
+            None,
+            false
+        )
+        .is_err());
+        let plan = copy_plan(
+            &root,
+            "$.items[0].x",
+            &value,
+            SetOptions::NotExists,
+            None,
+            false,
+        )
+        .unwrap();
+        assert!(plan.replacements.is_empty() && plan.creations.is_empty());
+        let plan = copy_plan(
+            &root,
+            "$.items[1].x",
+            &value,
+            SetOptions::NotExists,
+            None,
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            plan.creations[0].addition,
+            addition(&["items", "1"], "x", "5")
+        );
+    }
+
+    #[test]
+    fn copy_plan_preserves_creation_destinations_and_skips_replaced_children() {
+        let root = doc(r#"{"a":{}}"#);
+        let before = root.clone();
+        let plan = copy_plan(&root, "$..a.a.b", &doc("5"), SetOptions::None, None, true).unwrap();
+        assert_eq!(plan.creations.len(), 1);
+        assert_eq!(
+            plan.creations[0].addition,
+            addition(&["a"], "a", r#"{"b":5,"a":{"b":5}}"#)
+        );
+        assert_eq!(
+            plan.creations[0].destinations,
+            vec![concrete(&["a", "a", "a", "b"]), concrete(&["a", "a", "b"])]
+        );
+        assert_eq!(root, before);
+        let root = doc(r#"{"a":{"a":{}}}"#);
+        let plan = copy_plan(&root, "$..a.a", &doc("5"), SetOptions::None, None, true).unwrap();
+        assert_eq!(plan.replacements, vec![concrete(&["a", "a"])]);
+        assert!(plan.creations.is_empty());
+        let source = concrete(&["a", "a"]);
+        let plan = copy_plan(
+            &root,
+            "$..a.a",
+            &doc("{}"),
+            SetOptions::None,
+            Some(&source),
+            true,
+        )
+        .unwrap();
+        assert!(plan.replacements.is_empty());
+        assert!(
+            plan.creations.is_empty(),
+            "skipping an existing ancestor must not resurrect discarded creations"
+        );
+    }
+
+    #[test]
+    fn copy_plan_assigns_reply_paths_to_their_creation_branch() {
+        let root = doc(r#"{"items":[{},{}]}"#);
+        let plan = copy_plan(
+            &root,
+            "$.items[*].a.b",
+            &doc("5"),
+            SetOptions::None,
+            None,
+            true,
+        )
+        .unwrap();
+        assert!(plan.replacements.is_empty());
+        assert_eq!(plan.creations.len(), 2);
+        for (index, creation) in plan.creations.iter().enumerate() {
+            assert_eq!(
+                creation.addition.parent,
+                concrete(&["items", &index.to_string()])
+            );
+            assert_eq!(creation.addition.key, "a");
+            assert_eq!(creation.addition.value, doc(r#"{"b":5}"#));
+            assert_eq!(
+                creation.destinations,
+                vec![concrete(&["items", &index.to_string(), "a", "b"])]
+            );
+        }
+    }
+
+    #[test]
+    fn copy_plan_validates_all_replacements_before_returning() {
+        let mut nested = serde_json::json!({"target": 0});
+        for _ in 0..30 {
+            nested = serde_json::json!({"child": nested});
+        }
+        let root: IValue =
+            serde_json::from_value(serde_json::json!({"target":0,"deep":nested})).unwrap();
+        let before = root.clone();
+        let mut value = serde_json::json!(5);
+        for _ in 0..100 {
+            value = serde_json::json!({"child":value});
+        }
+        let value: IValue = serde_json::from_value(value).unwrap();
+        for auto_create in [false, true] {
+            let error = copy_plan(
+                &root,
+                "$..target",
+                &value,
+                SetOptions::None,
+                None,
+                auto_create,
+            )
+            .err()
+            .expect("the shallow write must not hide the deep failure");
+            assert!(error.to_string().contains("recursion limit"));
+            assert_eq!(root, before);
+        }
+    }
+
+    #[test]
+    fn copy_plan_validates_creations_even_with_valid_replacements() {
+        let mut nested = serde_json::json!({});
+        for _ in 0..30 {
+            nested = serde_json::json!({"child":nested});
+        }
+        let root: IValue =
+            serde_json::from_value(serde_json::json!({"target":0,"deep":nested})).unwrap();
+        let before = root.clone();
+        let mut value = serde_json::json!(5);
+        for _ in 0..100 {
+            value = serde_json::json!({"child":value});
+        }
+        let value: IValue = serde_json::from_value(value).unwrap();
+        assert!(copy_plan(&root, "$..target", &value, SetOptions::None, None, true).is_err());
+        assert_eq!(root, before);
+        assert!(copy_plan(
+            &doc(r#"{"a":{}}"#),
+            "$..a.a",
+            &doc("5"),
+            SetOptions::None,
+            None,
+            true
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn copy_plan_validates_projection_indices_and_skipped_targets() {
+        let root = doc(r#"{"items":[1],"a":5}"#);
+        for auto_create in [false, true] {
+            assert!(copy_plan(
+                &root,
+                "$.a + 1",
+                &doc("5"),
+                SetOptions::None,
+                None,
+                auto_create
+            )
+            .is_err());
+            let plan = copy_plan(
+                &root,
+                "$.items[9]",
+                &doc("5"),
+                SetOptions::AlreadyExists,
+                None,
+                auto_create,
+            )
+            .unwrap();
+            assert!(plan.replacements.is_empty() && plan.creations.is_empty());
+            assert!(copy_plan(
+                &root,
+                "$.items[9]",
+                &doc("5"),
+                SetOptions::None,
+                None,
+                auto_create
+            )
+            .is_err());
+            let plan = copy_plan(
+                &root,
+                "$",
+                &doc("5"),
+                SetOptions::None,
+                Some(&[]),
+                auto_create,
+            )
+            .unwrap();
+            assert!(plan.replacements.is_empty() && plan.creations.is_empty());
+        }
     }
 
     fn prepare_missing(path: &str, json: &str) -> Vec<Addition<IValue>> {
