@@ -154,6 +154,15 @@ fn remove(mut path: Vec<String>, root: &mut IValue) -> bool {
         .is_some()
 }
 
+fn remove_member_path(mut root: &mut IValue, path: &[String]) -> Option<IValue> {
+    // A missing field or non-object parent is already a no-op; no existence check is needed.
+    let (field, parents) = path.split_last()?;
+    for name in parents {
+        root = root.as_object_mut()?.get_mut(name.as_str())?;
+    }
+    root.as_object_mut()?.remove(field.as_str())
+}
+
 enum NumOpResult {
     INumber(INumber),
     U64(u64),
@@ -458,6 +467,13 @@ impl<'a> WriteHolder<IValue, IValue> for IValueKeyHolderWrite<'a> {
     fn delete_path(&mut self, path: Vec<String>) -> RedisResult<bool> {
         let root = self.get_value()?.ok_or(RedisError::nonexistent_key())?;
         Ok(remove(path, root))
+    }
+
+    fn delete_member_path(&mut self, path: &[String]) -> RedisResult<()> {
+        if let Some(root) = self.get_value()? {
+            remove_member_path(root, path);
+        }
+        Ok(())
     }
 
     fn incr_by(&mut self, path: Vec<String>, num: &str) -> RedisResult<Number> {
@@ -883,6 +899,24 @@ mod tests {
 
     fn keys(names: &[&str]) -> Vec<String> {
         names.iter().map(|n| (*n).to_string()).collect()
+    }
+
+    #[test]
+    fn remove_member_path_follows_only_object_keys() {
+        let mut doc: IValue =
+            serde_json::from_str(r#"{"obj":{"0":{"a.b":1}},"arr":[{"a.b":2}]}"#).unwrap();
+        let path = keys(&["obj", "0", "a.b"]);
+        assert_eq!(remove_member_path(&mut doc, &path), Some(1.into()));
+        assert_eq!(remove_member_path(&mut doc, &path), None);
+        assert_eq!(
+            remove_member_path(&mut doc, &keys(&["arr", "0", "a.b"])),
+            None
+        );
+        assert_eq!(remove_member_path(&mut doc, &keys(&["arr", "0"])), None);
+        assert_eq!(
+            serde_json::to_string(&doc).unwrap(),
+            r#"{"obj":{"0":{}},"arr":[{"a.b":2}]}"#
+        );
     }
 
     #[test]

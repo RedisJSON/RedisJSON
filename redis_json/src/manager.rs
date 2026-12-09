@@ -44,6 +44,19 @@ pub trait WriteHolder<O: Clone, V: SelectValue> {
     fn merge_value(&mut self, path: Vec<String>, v: O) -> RedisResult<bool>;
     fn dict_add(&mut self, path: Vec<String>, key: &str, v: O) -> RedisResult<bool>;
     fn delete_path(&mut self, path: Vec<String>) -> RedisResult<bool>;
+    fn delete_member_path(&mut self, path: &[String]) -> RedisResult<()> {
+        fn member_exists<V: SelectValue>(value: &V, path: &[String]) -> bool {
+            path.split_first().is_some_and(|(name, rest)| {
+                value
+                    .get_key(name)
+                    .is_some_and(|child| rest.is_empty() || member_exists(child.as_ref(), rest))
+            })
+        }
+        if self.get_value()?.is_some_and(|v| member_exists(v, path)) {
+            self.delete_path(path.to_vec())?;
+        }
+        Ok(())
+    }
     fn incr_by(&mut self, path: Vec<String>, num: &str) -> RedisResult<Number>;
     fn mult_by(&mut self, path: Vec<String>, num: &str) -> RedisResult<Number>;
     fn pow_by(&mut self, path: Vec<String>, num: &str) -> RedisResult<Number>;

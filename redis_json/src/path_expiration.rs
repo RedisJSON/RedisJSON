@@ -1,5 +1,4 @@
 use crate::manager::{Manager, WriteHolder};
-use json_path::select_value::SelectValue;
 use redis_module::{key::RedisKey, raw, Context, RedisError, RedisResult, RedisString, Status};
 use std::collections::HashSet;
 use std::ffi::{c_char, c_int, c_void};
@@ -86,14 +85,6 @@ fn sweep_due(
     result
 }
 
-fn member_exists<V: SelectValue>(value: &V, path: &[String]) -> bool {
-    path.split_first().is_none_or(|(name, rest)| {
-        value
-            .get_key(name)
-            .is_some_and(|child| member_exists(child.as_ref(), rest))
-    })
-}
-
 pub fn sweep<M: Manager>(manager: &M, ctx: &Context, key: &RedisString) -> RedisResult<()> {
     let id = CLASS.load(Ordering::Relaxed);
     if id < 0 {
@@ -117,12 +108,7 @@ pub fn sweep<M: Manager>(manager: &M, ctx: &Context, key: &RedisString) -> Redis
         return Ok(());
     }
     let mut holder = manager.open_key_write(ctx, key.safe_clone(ctx))?;
-    sweep_due(entries, now, |path| {
-        if holder.get_value()?.is_some_and(|v| member_exists(v, path)) {
-            holder.delete_path(path.to_vec())?;
-        }
-        Ok(())
-    })
+    sweep_due(entries, now, |path| holder.delete_member_path(path))
 }
 
 pub(crate) fn apply(
