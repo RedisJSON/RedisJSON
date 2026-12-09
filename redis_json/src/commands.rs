@@ -559,7 +559,7 @@ pub fn json_copy_command_impl<M: Manager>(
             let path = selected.path_tracker.unwrap().to_string_path();
             let reply_path = KeyValue::format_concrete_path(doc.borrow(), &path)?;
             let serialized = serde_json::to_string(selected.res.as_ref())?;
-            let written = destination.set_value(Vec::new(), doc).unwrap_or(false);
+            let written = destination.set_value(Vec::new(), doc)?;
             (vec![copy_reply(reply_path, serialized, written)], true)
         }
         Some(_) if destination_path == JSON_ROOT_PATH && option == SetOptions::NotExists => {
