@@ -1,0 +1,174 @@
+from RLTest import Env
+
+from common import server_version_is_less_than
+from docs_utils import _extract_docs_for_command, _kv_list_to_dict
+
+
+CMD = 'JSON.PEXPIREAT'
+FUTURE = 4102444800000
+
+
+def test_json_pexpireat_compared_to_hash():
+    env = Env(decodeResponses=True)
+    env.skipOnVersionSmaller('8.6')
+    env.cmd('JSON.SET', 'doc', '$', '{"a":1,"b":null,"author":{"name":"A"},"c":false}')
+    env.cmd('HSET', 'hash', 'a', '1', 'b', '', 'author.name', 'A', 'c', '0')
+    future = FUTURE
+    cases = [
+        (future, ('XX',), ['c'], [0], [0]),
+        (future, ('GT',), ['c'], [0], [0]),
+        (future, ('LT',), ['c'], [1], [1]),
+        (future, (), ['a'], [1], [1]),
+        (future, (), ['missing'], [-2], [-2]),
+        (future, (), ['b', 'missing', 'author.name'], [1, -2, 1], [1, -2, 1]),
+        (future, ('NX',), ['a', 'b'], [0, 0], [0, 0]),
+        (future, ('XX',), ['author.name', 'missing'], [1, -2], [1, -2]),
+        (future + 1, ('GT',), ['a', 'a'], [1, 0], [1, 0]),
+        (future + 1, ('LT',), ['a', 'b'], [0, 0], [0, 0]),
+        (future - 1, ('LT',), ['a', 'b'], [1, 1], [1, 1]),
+        (0, (), ['a', 'b'], [1, 1], [2, 2]),
+    ]
+    for timestamp, flags, names, json_reply, hash_reply in cases:
+        env.expect(CMD, 'doc', timestamp, *flags, 'PATHS', len(names),
+                   *['$.' + name for name in names]).equal(json_reply)
+        env.expect('HPEXPIREAT', 'hash', timestamp, *flags, 'FIELDS', len(names), *names).equal(hash_reply)
+    for timestamp in (-1, 'abc'):
+        for name in ('author.name', 'missing'):
+            env.expect(CMD, 'doc', timestamp, 'PATHS', 1, '$.' + name).raiseError()
+            env.expect('HPEXPIREAT', 'hash', timestamp, 'FIELDS', 1, name).raiseError()
+    env.expect('JSON.GET', 'doc', '$.b').equal('[]')
+    env.expect('HEXISTS', 'hash', 'b').equal(0)
+    env.expect(CMD, 'missing', future, 'PATHS', 2, '$.a', '$.b').equal([-2, -2])
+    env.expect('HPEXPIREAT', 'no-hash', future, 'FIELDS', 2, 'a', 'b').equal([-2, -2])
+    env.expect('EXISTS', 'missing').equal(0)
+    env.cmd('SET', 'string', 'unchanged')
+    env.expect(CMD, 'string', future, 'PATHS', 1, '$.a').raiseError().contains('wrong Redis type')
+
+
+def test_json_pexpireat_member_identity_and_atomic_validation():
+    env = Env(decodeResponses=True)
+    env.skipOnVersionSmaller('8.6')
+    env.cmd('JSON.SET', 'doc', '$', '{"a":{"b":null},"a.b":false}')
+    for bad in ('$', '$.*', '$.a[*]', '$.a[?(@.b==false)]', '$[0]', '$[-1]',
+                '$[0:2]', '$..b', "$['a','b']", '$.a + 1'):
+        env.expect(CMD, 'doc', 1, 'PATHS', 2, '$.a.b', bad).raiseError()
+    env.expect(CMD, 'doc', FUTURE, 'nx', 'paths', 3, '.a.b', "$['a']['b']", "$['a.b']").equal([1, 0, 1])
+    env.expect(CMD, 'doc', FUTURE, 'PATHS', 1, '$.a.b', 'xx').equal([1])
+
+
+def test_json_pexpireat_persistence():
+    env = Env(decodeResponses=True)
+    env.skipOnVersionSmaller('8.6')
+    key, dest = '{doc}:src', '{doc}:dst'
+    env.cmd('JSON.SET', key, '$', '{"a":1,"b":2,"c":3}')
+    for timestamp, path in [(30, '$.a'), (10, '$.b'), (20, '$.c'), (5, '$.a'), (40, '$.b')]:
+        env.expect(CMD, key, FUTURE + timestamp, 'PATHS', 1, path).equal([1])
+    env.expect('EVAL', "return redis.call('RESTORE',KEYS[2],0,redis.call('DUMP',KEYS[1]))", 2, key, dest).ok()
+    env.expect(CMD, dest, FUTURE + 20, 'GT', 'PATHS', 3, '$.a', '$.b', '$.c').equal([1, 0, 0])
+    env.cmd('DEL', dest)
+    env.expect('COPY', key, dest).equal(1)
+    env.expect(CMD, dest, FUTURE + 35, 'LT', 'PATHS', 3, '$.a', '$.b', '$.c').equal([0, 1, 0])
+    env.expect(CMD, key, FUTURE + 40, 'LT', 'PATHS', 1, '$.b').equal([0])
+
+
+def test_json_pexpireat_native_metadata_format():
+    env = Env(decodeResponses=True)
+    env.skipOnVersionSmaller('8.6')
+    key, dest = '{native}:src', '{native}:dst'
+    env.cmd('JSON.SET', key, '$', '{"a":{"b":1},"a.b":2}')
+    env.expect(CMD, key, FUTURE + 12, 'PATHS', 1, "$['a.b']").equal([1])
+    env.expect(CMD, key, FUTURE + 7, 'PATHS', 1, '$.a.b').equal([1])
+    payload = env.cmd('DUMP', key, NEVER_DECODE=True)
+    uint, string = b'\x02', b'\x05'
+    entries = (uint + b'\x02' +
+               uint + b'\x81' + (FUTURE + 7).to_bytes(8, 'big') + uint + b'\x02' + string + b'\x01a' + string + b'\x01b' +
+               uint + b'\x81' + (FUTURE + 12).to_bytes(8, 'big') + uint + b'\x01' + string + b'\x03a.b')
+    env.assertContains(entries + b'\x00', payload)
+    env.expect('RESTORE', dest, 0, payload).ok()
+    env.expect(CMD, dest, FUTURE + 10, 'GT', 'PATHS', 2, '$.a.b', "$['a.b']").equal([1, 0])
+
+
+def test_lazy_expiration_sweeps_due_siblings_and_keeps_future_deadlines():
+    env = Env(decodeResponses=True)
+    env.skipOnVersionSmaller('8.6')
+    env.expect('JSON.SET', 'doc', '$', '{"a":1,"b.c":2,"keep":3}').ok()
+    env.expect(CMD, 'doc', FUTURE, 'PATHS', 1, '$.keep').equal([1])
+    env.expect(CMD, 'doc', 0, 'PATHS', 2, '$.a', "$['b.c']").equal([1, 1])
+    env.expect('JSON.GET', 'doc').equal('{"keep":3}')
+    env.expect(CMD, 'doc', FUTURE, 'XX', 'PATHS', 1, '$.keep').equal([1])
+    env.expect('JSON.SET', 'doc', '$.a', '4', 'NX').ok()
+    env.expect(CMD, 'doc', FUTURE, 'XX', 'PATHS', 1, '$.a').equal([0])
+
+
+def test_lazy_expiration_deletes_key_only_when_sweep_empties_root():
+    env = Env(decodeResponses=True)
+    env.skipOnVersionSmaller('8.6')
+    env.expect('JSON.SET', 'doc', '$', '{"a":{"b":1}}').ok()
+    env.expect(CMD, 'doc', 0, 'PATHS', 1, '$.a.b').equal([1])
+    env.expect('JSON.GET', 'doc').equal('{"a":{}}')
+    env.expect(CMD, 'doc', 0, 'PATHS', 1, '$.a').equal([1])
+    env.expect('JSON.GET', 'doc').equal(None)
+    env.expect('EXISTS', 'doc').equal(0)
+
+    env.expect('JSON.SET', 'doc', '$', '{"a":1}').ok()
+    env.expect(CMD, 'doc', 0, 'PATHS', 1, '$.a').equal([1])
+    env.expect('JSON.MSET', 'doc', '$', '{}').ok()
+    env.expect('JSON.GET', 'doc').equal('{}')
+
+
+def test_lazy_expiration_precedes_single_key_commands():
+    env = Env(decodeResponses=True)
+    env.skipOnVersionSmaller('8.6')
+    for command, reply in [
+        (('JSON.SET', 'doc', '$.a', '2', 'NX'), 'OK'),
+        (('JSON.FORGET', 'doc', '$.a'), 0),
+        (('JSON.DEBUG', 'mEmOrY', 'doc', '$.a'), []),
+        ((CMD, 'doc', FUTURE, 'PATHS', 1, '$.a'), [-2]),
+    ]:
+        env.expect('JSON.SET', 'doc', '$', '{"a":1,"keep":2}').ok()
+        env.expect(CMD, 'doc', 0, 'PATHS', 1, '$.a').equal([1])
+        env.expect(*command).equal(reply)
+
+
+def test_lazy_expiration_skips_multikey_commands_and_only_deletes_object_members():
+    env = Env(decodeResponses=True)
+    env.skipOnVersionSmaller('8.6')
+    env.expect('JSON.SET', 'doc', '$', '{"a":{"0":0},"due":1}').ok()
+    env.expect(CMD, 'doc', 0, 'PATHS', 2, "$.a['0']", '$.due').equal([1, 1])
+    env.expect('JSON.MSET', 'doc', '$.a', '[2]').ok()
+    env.expect('JSON.MGET', 'doc', '$.due').equal(['[1]'])
+    env.expect('JSON.GET', 'doc').equal('{"a":[2]}')
+
+
+def test_json_pexpireat_invalid_arguments():
+    env = Env(decodeResponses=True)
+    for timestamp in (-1, 70368744177664, '1.5', 'not-an-integer'):
+        env.expect(CMD, 'doc', timestamp, 'PATHS', 1, '$').raiseError()
+    for args in ((), ('NX',), ('PATHS',), ('FIELDS', 1, '$'),
+                 ('PATHS', 0, '$'), ('PATHS', -1, '$'), ('PATHS', 'x', '$'),
+                 ('PATHS', 2, '$'), ('PATHS', 1, '$', '$.extra'),
+                 ('PATHS', 1, '$', 'PATHS', 1, '$'), ('NX', 'XX', 'PATHS', 1, '$'),
+                 ('LT', 'PATHS', 1, '$', 'GT'), ('PATHS', 2, '$', '$['),
+                 ('PATHS', 1, '$.a + 1')):
+        env.expect(CMD, 'doc', 0, *args).raiseError()
+
+
+def test_json_pexpireat_command_info():
+    env = Env(decodeResponses=True)
+    if server_version_is_less_than('7.0.0'):
+        env.skip()
+    env.expect('COMMAND GETKEYS', CMD, 'doc', 0, 'PATHS', 1, '$').equal(['doc'])
+    info = env.cmd('COMMAND INFO ' + CMD)[0]
+    env.assertEqual(info[1], -6)
+    env.assertContains('write', info[2])
+    env.assertEqual(info[3:6], [1, 1, 1])
+    docs = _extract_docs_for_command(env.cmd('COMMAND DOCS ' + CMD), CMD.lower())
+    key, timestamp, condition, paths = map(_kv_list_to_dict, docs['arguments'])
+    env.assertEqual((key['type'], timestamp['type']), ('key', 'unix-time'))
+    env.assertContains('optional', condition['flags'])
+    env.assertEqual([_kv_list_to_dict(c)['token'] for c in condition['arguments']],
+                    ['NX', 'XX', 'GT', 'LT'])
+    env.assertEqual(paths['token'], 'PATHS')
+    count, path = map(_kv_list_to_dict, paths['arguments'])
+    env.assertEqual((count['type'], path['type']), ('integer', 'string'))
+    env.assertContains('multiple', path['flags'])

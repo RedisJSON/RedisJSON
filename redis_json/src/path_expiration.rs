@@ -1,4 +1,5 @@
 use crate::manager::{Manager, WriteHolder};
+use json_path::select_value::SelectValue;
 use redis_module::{key::RedisKey, raw, Context, RedisError, RedisResult, RedisString, Status};
 use std::collections::HashSet;
 use std::ffi::{c_char, c_int, c_void};
@@ -94,7 +95,7 @@ pub fn sweep<M: Manager>(manager: &M, ctx: &Context, key: &RedisString) -> Redis
         | raw::KeyMode::from_bits_retain(raw::REDISMODULE_OPEN_KEY_NOEFFECTS as c_int);
     let handle = raw::open_key(ctx.get_raw(), key.inner, mode);
     // SAFETY: the guard owns the read handle, including the null handle for an absent key.
-    let _guard = unsafe { RedisKey::from_raw_parts(ctx.get_raw(), handle) };
+    let read_key = unsafe { RedisKey::from_raw_parts(ctx.get_raw(), handle) };
     let mut slot = 0;
     // SAFETY: GetKeyMeta accepts null handles and leaves slot zero when the class is absent.
     unsafe { raw::RedisModule_GetKeyMeta.unwrap()(id, handle, &mut slot) };
@@ -108,7 +109,19 @@ pub fn sweep<M: Manager>(manager: &M, ctx: &Context, key: &RedisString) -> Redis
         return Ok(());
     }
     let mut holder = manager.open_key_write(ctx, key.safe_clone(ctx))?;
-    sweep_due(entries, now, |path| holder.delete_member_path(path))
+    let was_nonempty = holder
+        .get_value()?
+        .is_some_and(|v| v.is_empty() == Some(false));
+    sweep_due(entries, now, |path| holder.delete_member_path(path))?;
+    if was_nonempty
+        && holder
+            .get_value()?
+            .is_some_and(|v| v.is_empty() == Some(true))
+    {
+        drop(read_key);
+        holder.delete()?;
+    }
+    Ok(())
 }
 
 pub(crate) fn apply(
