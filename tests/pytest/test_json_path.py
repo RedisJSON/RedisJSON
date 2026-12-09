@@ -39,6 +39,8 @@ EXPECTED = [
     ('items', '$.items[?(@.price == null)].price', ["$['items'][5]['price']"]),
 ]
 
+CORPUS = [('doc', path) for path, _ in EXIST_PATHS] + [(key, path) for key, path, _ in EXPECTED]
+
 
 def error_of(env, *args):
     try:
@@ -148,12 +150,11 @@ def test_json_path_normalized_names():
 
 
 def test_json_path_agrees_with_json_get():
-    corpus = [('doc', path) for path, _ in EXIST_PATHS] + [(key, path) for key, path, _ in EXPECTED]
     for protocol in (2, 3):
         env = Env(protocol=protocol, decodeResponses=True)
         for key, doc in DOCS.items():
             env.expect('JSON.SET', key, '$', json.dumps(doc)).ok()
-        for key, path in corpus:
+        for key, path in CORPUS:
             message = '%s %s' % (key, path)
             locations = json.loads(env.cmd('JSON.PATH', key, path))
             values = json.loads(env.cmd('JSON.GET', key, path))
@@ -318,7 +319,7 @@ def test_json_path_under_maxmemory():
         con.execute_command('CONFIG', 'SET', 'maxmemory', 0)
 
 
-def test_json_path_is_not_replicated():
+def test_json_path_on_replica():
     env = Env(decodeResponses=True)
     if not env.useSlaves:
         env.skip()
@@ -327,7 +328,11 @@ def test_json_path_is_not_replicated():
     # Wait for the link first, so the writes below reach the replica as commands, not in a full sync.
     env.assertEqual(master.execute_command('WAIT', 1, 10000), 1)
     replica.execute_command('CONFIG', 'RESETSTAT')
-    master.execute_command('JSON.SET', 'doc', '$', '{"a":1}')
+    for key, doc in DOCS.items():
+        master.execute_command('JSON.SET', key, '$', json.dumps(doc))
+    queries = CORPUS + [('missing', '$')]
+    for key, path in queries:
+        master.execute_command('JSON.PATH', key, path)
     for key in ['doc', 'missing']:
         for args in [(), ('$.a', '$.missing'), ('$[',)]:
             try:
@@ -336,6 +341,177 @@ def test_json_path_is_not_replicated():
                 pass
     master.execute_command('JSON.SET', 'doc', '$.b', '2')
     env.assertEqual(master.execute_command('WAIT', 1, 10000), 1)
+    # JSON.PATH is not propagated.
     replica_stats = replica.execute_command('INFO', 'commandstats')
     env.assertContains('cmdstat_json.set', replica_stats)
     env.assertNotContains('cmdstat_json.path', replica_stats)
+    # The read-only replica gives the primary's answers.
+    for key, path in queries:
+        env.assertEqual(replica.execute_command('JSON.PATH', key, path), master.execute_command('JSON.PATH', key, path),
+                        message='%s %s' % (key, path))
+
+
+def test_json_path_command_info():
+    env = Env(decodeResponses=True)
+    info = env.cmd('COMMAND', 'INFO', 'json.path')['json.path']
+    env.assertEqual(info['arity'], -2)
+    env.assertEqual((info['first_key_pos'], info['last_key_pos'], info['step_count']), (1, 1, 1))
+    env.assertContains('readonly', info['flags'])
+    for flag in ['write', 'denyoom', 'noscript']:
+        env.assertNotContains(flag, info['flags'])
+    # Cluster clients route by these keys: only the first argument, whatever follows it.
+    for args in [('doc',), ('doc', '$'), ('doc', 'FORMAT', 'EXPAND', '$', '$.a'),
+                 ('doc', 'INDENT', 'x', 'NEWLINE', 'y', 'SPACE', 'z', '$.a', '$.b'), ('{tag}doc', '$', 'doc')]:
+        env.expect('COMMAND GETKEYS', 'JSON.PATH', *args).equal([args[0]])
+
+
+def test_json_path_acl():
+    env = Env(decodeResponses=True)
+    env.expect('JSON.SET', 'doc', '$', '{"a":1}').ok()
+    env.expect('JSON.SET', 'other', '$', '{"a":1}').ok()
+    env.expect('ACL', 'SETUSER', 'path_reader', 'on', '>pw', 'resetkeys', '~doc*', '+@read').ok()
+    env.expect('ACL', 'SETUSER', 'no_path', 'on', '>pw', 'allkeys', '+@json', '-json.path').ok()
+    try:
+        env.expect('AUTH', 'path_reader', 'pw').true()
+        env.expect('JSON.PATH', 'doc', '$.a').equal('["$[\'a\']"]')
+        env.expect('JSON.PATH', 'doc_missing', '$').equal(None)
+        # A key outside the user's patterns is refused whether it exists or not.
+        for key in ['other', 'missing']:
+            env.expect('JSON.PATH', key, '$').error().contains('No permissions to access a key')
+        env.expect('AUTH', 'no_path', 'pw').true()
+        for key in ['doc', 'missing']:
+            env.expect('JSON.PATH', key, '$').error().contains("no permissions to run the 'json.path' command")
+        env.expect('JSON.GET', 'doc', '$.a').equal('[1]')
+    finally:
+        env.expect('AUTH', 'default', '').true()
+        env.cmd('ACL', 'DELUSER', 'path_reader', 'no_path')
+
+
+def test_json_path_pairs_with_other_commands_in_multi():
+    env = Env(decodeResponses=True)
+    con = env.getConnection()
+    doc = {'l': [['x', 'y'], [], None, 's', {'a': 1}, 3, [1, 2, 3]],
+           'o': {'n': 1, 'm': {'n': 2.5}, 'k': [{'n': 'str'}, {'n': 4}]}}
+    con.execute_command('JSON.SET', 'doc', '$', json.dumps(doc))
+
+    def in_multi(*commands):
+        with con.pipeline(transaction=True) as pipe:
+            for command in commands:
+                pipe.execute_command(*command)
+            return pipe.execute(raise_on_error=False)
+
+    # Each reply slot, nil for a wrong type included, belongs to the path in the same position.
+    for command, path, extra in [('JSON.ARRLEN', '$.l[*]', ()), ('JSON.ARRINDEX', '$.l[*]', ('1',)),
+                                 ('JSON.STRLEN', '$.l[*]', ()), ('JSON.OBJLEN', '$.l[*]', ()),
+                                 ('JSON.OBJKEYS', '$.l[*]', ()), ('JSON.TYPE', '$.l[*]', ()),
+                                 ('JSON.TYPE', '$..n', ()), ('JSON.ARRLEN', '$..*', ())]:
+        message = '%s %s' % (command, path)
+        locations, results = in_multi(('JSON.PATH', 'doc', path), (command, 'doc', path, *extra))
+        locations = json.loads(locations)
+        env.assertEqual(len(locations), len(results), message=message)
+        for location, result in zip(locations, results):
+            env.assertEqual(con.execute_command(command, 'doc', location, *extra), [result], message=message + ' ' + location)
+
+    # Writes: the NUMINCRBY reply, the DEL count and the SET targets follow the same paths.
+    locations, results = in_multi(('JSON.PATH', 'doc', '$..n'), ('JSON.NUMINCRBY', 'doc', '$..n', 10))
+    locations, results = json.loads(locations), json.loads(results)
+    env.assertEqual(results, [11, 12.5, None, 14])
+    for location, result in zip(locations, results):
+        env.assertEqual(json.loads(con.execute_command('JSON.GET', 'doc', location)), ['str' if result is None else result])
+    locations, _ = in_multi(('JSON.PATH', 'doc', '$.o..n'), ('JSON.SET', 'doc', '$.o..n', '0'))
+    for location in json.loads(locations):
+        env.assertEqual(con.execute_command('JSON.GET', 'doc', location), '[0]', message=location)
+    locations, deleted = in_multi(('JSON.PATH', 'doc', '$..n'), ('JSON.DEL', 'doc', '$..n'))
+    env.assertEqual(deleted, len(json.loads(locations)))
+    for location in json.loads(locations):
+        env.assertEqual(con.execute_command('JSON.GET', 'doc', location), '[]', message=location)
+
+    # Paths are positions: after an insert at the front, they select the shifted elements.
+    con.execute_command('JSON.SET', 'arr', '$', '{"a":[10,20,30]}')
+    locations, inserted = in_multi(('JSON.PATH', 'arr', '$.a[*]'), ('JSON.ARRINSERT', 'arr', '$.a', 0, '5'))
+    env.assertEqual(inserted, [4])
+    env.assertEqual([con.execute_command('JSON.GET', 'arr', location) for location in json.loads(locations)],
+                    ['[5]', '[10]', '[20]'])
+
+    # JSON.PATH sees writes queued before it, and its error does not abort the transaction.
+    res = in_multi(('JSON.SET', 'arr', '$.b', '1'), ('JSON.PATH', 'arr', '$.b'), ('JSON.PATH', 'arr', '$.b + 1'),
+                   ('JSON.PATH', 'arr', '$.b'))
+    env.assertEqual(res[:2] + res[3:], ['OK', '["$[\'b\']"]', '["$[\'b\']"]'])
+    env.assertContains('projection', str(res[2]))
+
+
+PATH_LIB = """#!lua name=json_path_test
+redis.register_function{function_name='path_ro', flags={'no-writes'},
+    callback=function(keys, args) return redis.call('JSON.PATH', keys[1], unpack(args)) end}
+"""
+PATH_SCRIPT = "return redis.call('JSON.PATH', KEYS[1], unpack(ARGV))"
+
+
+def test_json_path_in_scripts():
+    env = Env(decodeResponses=True)
+    con = env.getConnection()
+    con.execute_command('JSON.SET', 'doc', '$', '{"a":[1,2,null]}')
+    con.execute_command('FUNCTION', 'LOAD', 'REPLACE', PATH_LIB)
+    try:
+        for key, args in [('doc', ('$.a[*]',)), ('doc', ('$.a[*]', '$.none')), ('doc', ()), ('missing', ('$',))]:
+            # The key order of a several-path reply is not fixed, so compare decoded replies.
+            def path_from(*command):
+                reply = con.execute_command(*command)
+                return reply if reply is None else json.loads(reply)
+            expected = path_from('JSON.PATH', key, *args)
+            for command in [('EVAL', PATH_SCRIPT), ('EVAL_RO', PATH_SCRIPT), ('FCALL_RO', 'path_ro')]:
+                env.assertEqual(path_from(*command, 1, key, *args), expected, message='%s %s %r' % (command[0], key, args))
+    finally:
+        con.execute_command('FUNCTION', 'DELETE', 'json_path_test')
+
+    # What Lua receives: a string, a table of tables with RESP3 FORMAT EXPAND, and false or nil for a missing key.
+    for resp, key, args, expected in [(2, 'doc', "'$.a[*]'", 'string'), (2, 'missing', "'$'", 'boolean'),
+                                      (3, 'doc', "'$.a[*]'", 'string'), (3, 'missing', "'$'", 'nil'),
+                                      (3, 'doc', "'FORMAT', 'EXPAND', '$.a[*]'", 'table'),
+                                      (3, 'missing', "'FORMAT', 'EXPAND', '$'", 'nil')]:
+        script = "redis.setresp(%d); return type(redis.call('JSON.PATH', KEYS[1], %s))" % (resp, args)
+        env.expect('EVAL', script, 1, key).equal(expected)
+    script = "redis.setresp(3); local r = redis.call('JSON.PATH', KEYS[1], 'FORMAT', 'EXPAND', '$.a[0]', '$.a[1]'); return {r[1][1], r[2][1]}"
+    env.expect('EVAL', script, 1, 'doc').equal(["$['a'][0]", "$['a'][1]"])
+
+
+def test_json_path_client_tracking():
+    env = Env(decodeResponses=True)
+    con = env.getConnection()
+    con.execute_command('JSON.SET', 'doc', '$', '{"a":1}')
+    for key in ['missing', 'untracked']:
+        con.execute_command('DEL', key)
+    sub = con.pubsub()
+    sub.subscribe('__redis__:invalidate')
+    env.assertEqual(sub.get_message(timeout=1)['type'], 'subscribe')
+    tracked = redis.Redis(connection_pool=con.connection_pool, single_connection_client=True)
+    try:
+        tracked.execute_command('CLIENT', 'TRACKING', 'ON', 'REDIRECT', con.client_list(_type='pubsub')[0]['id'])
+        env.assertEqual(tracked.execute_command('JSON.PATH', 'doc', '$.a'), '["$[\'a\']"]')
+        # The missing key is tracked too, so a client caching the null hears when the key appears.
+        env.assertEqual(tracked.execute_command('JSON.PATH', 'missing', '$'), None)
+        for key in ['untracked', 'doc', 'missing']:
+            con.execute_command('JSON.SET', key, '$', '1')
+        for key in ['doc', 'missing']:
+            msg = sub.get_message(timeout=1)
+            env.assertEqual(msg and msg['data'], [key])
+        env.assertIsNone(sub.get_message(timeout=0.2))
+    finally:
+        tracked.close()
+        sub.close()
+
+
+def test_json_path_order_survives_reload():
+    env = Env(decodeResponses=True)
+    con = env.getConnection()
+    # Deletes and merges leave the members out of insertion order.
+    con.execute_command('JSON.SET', 'doc', '$', json.dumps(DOC))
+    con.execute_command('JSON.DEL', 'doc', '$.a')
+    con.execute_command('JSON.SET', 'doc', '$.a', '1')
+    con.execute_command('JSON.MERGE', 'doc', '$', '{"str":null,"added":{"x":[1,{"y":2}]}}')
+    con.execute_command('JSON.DEL', 'doc', '$.obj.k[0]')
+    expected = con.execute_command('JSON.PATH', 'doc', '$..*')
+    reloads = [('DEBUG', 'RELOAD')] + ([('DEBUG', 'LOADAOF')] if env.useAof else [])
+    for reload in reloads:
+        con.execute_command(*reload)
+        env.assertEqual(con.execute_command('JSON.PATH', 'doc', '$..*'), expected, message=' '.join(reload))

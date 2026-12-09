@@ -175,6 +175,22 @@ class testCommandDocsAndHelp:
             group="module",
         )
     
+    def test_command_docs_json_path(self):
+        env = self.env
+        if server_version_is_less_than("7.0.0"):
+            env.skip()
+        assert_docs(
+            env,
+            "json.path",
+            summary="Return the concrete paths of matched JSON values",
+            complexity="O(N) where N is the size of the JSON",
+            arity=-2,
+            since="99.99.99",
+            group="module",
+            args=[("key", "key"), ("indent", "block"), ("newline", "block"), ("space", "block"),
+                  ("format", "block"), ("path", "string")],
+        )
+
     def test_command_docs_json_merge(self):
         env = self.env
         if server_version_is_less_than("7.0.0"):
