@@ -1,5 +1,51 @@
 import json
+import re
+import time
+import redis
 from RLTest import Env
+from test_json_exist import DOC, PATHS as EXIST_PATHS
+
+# RFC 9535 normalized path: `$` then `[<non-negative index>]` or `['<name>']` segments.
+NORMALIZED = re.compile(r"\$(?:\[(?:0|[1-9][0-9]*|'(?:[^'\\]|\\.)*')\])*")
+
+DOCS = {
+    'doc': DOC,
+    'arr': [10, 20, 30, 40],
+    'nested': {'a': {'a': {'a': 1}}, 'x': [{'a': 2}]},
+    'items': {'items': [{'price': 1}, 5, 'x', None, [1], {'price': None}, {}]},
+}
+
+# (key, path, expected paths): negative indexes, duplicates, recursive descent and
+# matches that skip elements of the wrong type.
+EXPECTED = [
+    ('arr', '$[-1]', ['$[3]']),
+    # A negative index past the start selects element 0, as in JSON.GET.
+    ('arr', '$[-5]', ['$[0]']),
+    ('arr', '$[-2:]', ['$[2]', '$[3]']),
+    ('arr', '$[1:3]', ['$[1]', '$[2]']),
+    ('arr', '$[0,0]', ['$[0]', '$[0]']),
+    ('arr', '$[-1,-1,0]', ['$[3]', '$[3]', '$[0]']),
+    ('arr', '$[?@ > 15]', ['$[1]', '$[2]', '$[3]']),
+    ('arr', '$[100]', []),
+    ('nested', '$["a","a"]', ["$['a']", "$['a']"]),
+    ('nested', '$..a', ["$['a']", "$['a']['a']", "$['a']['a']['a']", "$['x'][0]['a']"]),
+    ('nested', '$..a.a', ["$['a']['a']", "$['a']['a']['a']"]),
+    ('nested', '$..[0]', ["$['x'][0]"]),
+    ('nested', '$..*..a', ["$['a']['a']", "$['a']['a']['a']", "$['x'][0]['a']", "$['a']['a']['a']", "$['x'][0]['a']"]),
+    ('items', '$.items[*].price', ["$['items'][0]['price']", "$['items'][5]['price']"]),
+    ('items', '$..price', ["$['items'][0]['price']", "$['items'][5]['price']"]),
+    ('items', '$.items[*][0]', ["$['items'][4][0]"]),
+    ('items', '$.items[*].*', ["$['items'][0]['price']", "$['items'][4][0]", "$['items'][5]['price']"]),
+    ('items', '$.items[?(@.price == null)].price', ["$['items'][5]['price']"]),
+]
+
+
+def error_of(env, *args):
+    try:
+        env.cmd(*args)
+    except redis.ResponseError as e:
+        return str(e).replace(args[0].lower(), '<command>')
+    return None
 
 
 def check_paths(protocol):
@@ -94,3 +140,150 @@ def test_json_path_normalized_names():
         # Control-character escapes are not decoded by the current path parser.
         if not any(ord(c) < 32 for c in name):
             env.expect('JSON.GET', key, expected).equal('[1]')
+
+
+def test_json_path_agrees_with_json_get():
+    corpus = [('doc', path) for path, _ in EXIST_PATHS] + [(key, path) for key, path, _ in EXPECTED]
+    for protocol in (2, 3):
+        env = Env(protocol=protocol, decodeResponses=True)
+        for key, doc in DOCS.items():
+            env.expect('JSON.SET', key, '$', json.dumps(doc)).ok()
+        for key, path in corpus:
+            message = '%s %s' % (key, path)
+            locations = json.loads(env.cmd('JSON.PATH', key, path))
+            values = json.loads(env.cmd('JSON.GET', key, path))
+            env.assertEqual(len(locations), len(values), message=message)
+            for location, value in zip(locations, values):
+                env.assertTrue(NORMALIZED.fullmatch(location) is not None, message=message + ' ' + location)
+                env.assertEqual(json.loads(env.cmd('JSON.GET', key, location)), [value], message=message + ' ' + location)
+        for path, expected in EXIST_PATHS:
+            env.assertEqual(int(len(json.loads(env.cmd('JSON.PATH', 'doc', path))) > 0), expected, message=path)
+        for key, path, expected in EXPECTED:
+            env.assertEqual(json.loads(env.cmd('JSON.PATH', key, path)), expected, message='%s %s' % (key, path))
+
+
+def test_json_path_member_order():
+    env = Env(decodeResponses=True)
+
+    def check():
+        names = env.cmd('JSON.OBJKEYS', 'obj', '$')[0]
+        env.assertEqual(json.loads(env.cmd('JSON.PATH', 'obj', '$.*')), ["$['%s']" % name for name in names])
+
+    env.expect('JSON.SET', 'obj', '$', '{"z":1,"a":2,"m":3}').ok()
+    check()
+    env.expect('JSON.SET', 'obj', '$.a', '9').ok()
+    check()
+    env.expect('JSON.DEL', 'obj', '$.z').equal(1)
+    env.expect('JSON.SET', 'obj', '$.z', '1').ok()
+    check()
+    env.expect('JSON.MERGE', 'obj', '$', '{"a":null,"q":5}').ok()
+    check()
+
+
+def test_json_path_match_semantics():
+    env = Env(decodeResponses=True)
+    env.expect('JSON.SET', 'doc', '$', '{"null":null,"empty_arr":[],"empty_obj":{}}').ok()
+    # A stored null is a match, a missing member is not.
+    for path, expected in [('$.null', ["$['null']"]), ('$.missing', []), ('$.null.x', []),
+                           ('$.empty_arr[*]', []), ('$.empty_obj.*', []), ('$.empty_obj..*', [])]:
+        env.assertEqual(json.loads(env.cmd('JSON.PATH', 'doc', path)), expected, message=path)
+    for root in ['5', '1.5', '"s"', 'null', 'true', '[]', '{}']:
+        env.expect('JSON.SET', 'root', '$', root).ok()
+        for args, expected in [((), ['$']), (('$',), ['$']), (('$.*',), []), (('$[0]',), []), (('$..*',), [])]:
+            env.assertEqual(json.loads(env.cmd('JSON.PATH', 'root', *args)), expected, message=root + ' ' + repr(args))
+
+
+def test_json_path_reply_shapes():
+    found = ["$['a'][0]", "$['a'][1]", "$['a'][2]"]
+    for protocol in (2, 3):
+        env = Env(protocol=protocol, decodeResponses=True)
+        env.expect('JSON.SET', 'doc', '$', '{"a":[1,2,null],"s":"x"}').ok()
+        for options in [()] + ([('FORMAT', 'STRING')] if protocol == 3 else []):
+            def paths(*args):
+                return json.loads(env.cmd('JSON.PATH', 'doc', *options, *args))
+            # One path: a JSON array. Several: a JSON object keyed by input path, so a
+            # repeated input path appears once.
+            env.assertEqual(paths('$.a[*]'), found)
+            env.assertEqual(paths('$.none'), [])
+            env.assertEqual(paths('$.a[*]', '$.none', '$.a[*]'), {'$.a[*]': found, '$.none': []})
+            env.expect('JSON.PATH', 'missing', *options, '$').equal(None)
+            env.expect('JSON.PATH', 'missing', *options, '$', '$.a').equal(None)
+        env.expect('JSON.PATH', 'doc', 'INDENT', '\t', 'NEWLINE', '\n', 'SPACE', ' ', '$.a[0:2]') \
+            .equal('[\n\t"$[\'a\'][0]",\n\t"$[\'a\'][1]"\n]')
+        if protocol == 3:
+            # EXPAND: one array of paths per input path, in input order, repeats kept.
+            env.expect('JSON.PATH', 'doc', 'FORMAT', 'EXPAND', '$.a[*]', '$.none', '$.a[0]', '$.a[0]') \
+                .equal([found, [], found[:1], found[:1]])
+            env.expect('JSON.PATH', 'doc', 'FORMAT', 'EXPAND1', '$.a[*]').equal([[json.dumps(p) for p in found]])
+            for reply_format in ['EXPAND', 'EXPAND1']:
+                env.expect('JSON.PATH', 'missing', 'FORMAT', reply_format, '$').equal(None)
+
+
+def test_json_path_parses_options_like_json_get():
+    options = [
+        ('FORMAT', 'STRING', '$'), ('FORMAT', 'EXPAND', '$'), ('FORMAT', 'EXPAND1', '$'), ('FORMAT', 'EXPAND'),
+        ('$', 'FORMAT', 'EXPAND'), ('$', 'FORMAT', 'EXPAND1'), ('format', 'expand', '$'), ('FORMAT', 'STRINGS', '$'),
+        ('FORMAT', 'BOGUS', '$'), ('$', 'FORMAT', 'BOGUS'), ('FORMAT',), ('$', 'FORMAT'),
+        ('INDENT',), ('$', 'INDENT'), ('NEWLINE',), ('SPACE',), ('$', 'SPACE'), ('indent', '  ', '$'),
+        ('INDENT', '\t', 'NEWLINE', '\n', 'SPACE', ' ', '$'), ('NOESCAPE', '$'), ('$', 'NOESCAPE'),
+    ]
+    for protocol in (2, 3):
+        env = Env(protocol=protocol, decodeResponses=True)
+        env.expect('JSON.SET', 'doc', '$', '{"a":1}').ok()
+        for args in options:
+            for key in ['doc', 'missing']:
+                env.assertEqual(error_of(env, 'JSON.PATH', key, *args), error_of(env, 'JSON.GET', key, *args),
+                                message='RESP%d %s %r' % (protocol, key, args))
+
+
+def test_json_path_errors():
+    env = Env(decodeResponses=True)
+    env.expect('JSON.SET', 'doc', '$', '{"a":1,"arr":[1],"obj":{"x":1}}').ok()
+    env.expect('JSON.PATH').raiseError().contains('wrong number of arguments')
+    for key, command in [('string', ('SET', 'string', 'v')), ('hash', ('HSET', 'hash', 'f', 'v')),
+                         ('list', ('RPUSH', 'list', 'v')), ('set', ('SADD', 'set', 'v')),
+                         ('zset', ('ZADD', 'zset', 1, 'v')), ('stream', ('XADD', 'stream', '*', 'f', 'v'))]:
+        env.cmd(*command)
+        env.expect('JSON.PATH', key).raiseError().contains('wrong Redis type')
+        env.expect('JSON.PATH', key, '$.a').raiseError().contains('wrong Redis type')
+    # Legacy paths are refused before the key is read.
+    for path in ['', '.', 'a', '.a', '$a', '["a"]', '..a', '.arr[*]', 'a + 1']:
+        for key in ['doc', 'missing', 'string']:
+            env.expect('JSON.PATH', key, path).raiseError().contains('legacy')
+            env.expect('JSON.PATH', key, '$', path).raiseError().contains('legacy')
+    # Invalid paths fail like JSON.GET, also when other paths are valid. Like JSON.GET, a
+    # missing key returns null before the path is compiled.
+    for path in ['$[', '$.', '$..', '$.a[', '$[?(@.a ==)]', '$.arr[1.5]', '$[::-1]']:
+        error = error_of(env, 'JSON.GET', 'doc', path)
+        env.assertTrue(error is not None, message=path)
+        env.assertEqual(error_of(env, 'JSON.PATH', 'doc', path), error, message=path)
+        env.assertEqual(error_of(env, 'JSON.PATH', 'doc', '$', path), error, message=path)
+        env.expect('JSON.PATH', 'missing', path).equal(None)
+    for path in ['$.a + 1', '-$.a', '$.arr.length()', '$.obj.keys()', '$.obj~', '$.arr.append(2)']:
+        env.expect('JSON.PATH', 'doc', path).raiseError().contains('projection')
+        env.expect('JSON.PATH', 'doc', '$', path).raiseError().contains('projection')
+        env.expect('JSON.PATH', 'missing', path).equal(None)
+
+
+def test_json_path_is_read_only():
+    env = Env(decodeResponses=True)
+    con = env.getConnection()
+    con.execute_command('JSON.SET', 'doc', '$', '{"a":1}')
+    con.execute_command('PEXPIRE', 'doc', 100000)
+    expire_at = con.execute_command('PEXPIRETIME', 'doc')
+    dirty = con.info('persistence')['rdb_changes_since_last_save']
+    for key in ['doc', 'missing']:
+        for args in [(), ('$',), ('$.a', '$.missing'), ('$[',), ('$.a + 1',), ('.a',)]:
+            try:
+                con.execute_command('JSON.PATH', key, *args)
+            except redis.ResponseError:
+                pass
+    env.assertEqual(con.info('persistence')['rdb_changes_since_last_save'], dirty)
+    env.assertEqual(con.execute_command('JSON.GET', 'doc', '$'), '[{"a":1}]')
+    env.assertEqual(con.execute_command('PEXPIRETIME', 'doc'), expire_at)
+    env.assertEqual(con.execute_command('EXISTS', 'missing'), 0)
+
+    con.execute_command('JSON.SET', 'short', '$', '{"a":1}')
+    con.execute_command('PEXPIRE', 'short', 1)
+    time.sleep(0.01)
+    env.assertEqual(con.execute_command('JSON.PATH', 'short', '$'), None)
