@@ -129,6 +129,10 @@ def test_json_path_normalized_names():
         ("it's", r"$['it\'s']"),
         ('a\\b', r"$['a\\b']"),
         ('שלום😀/\u007f\u0085\u2028', "$['שלום😀/\u007f\u0085\u2028']"),
+        # JSONPath syntax inside a member name stays literal.
+        ('[', "$['[']"), (']', "$[']']"), ('[0]', "$['[0]']"), ("a['b']", r"$['a[\'b\']']"),
+        ('*', "$['*']"), ('..', "$['..']"), (',', "$[',']"), (':', "$[':']"), ('?', "$['?']"), ('@', "$['@']"),
+        (' sp', "$[' sp']"),
     ]
     short_escapes = {8: r'\b', 9: r'\t', 10: r'\n', 12: r'\f', 13: r'\r'}
     for code in range(32):
@@ -137,8 +141,9 @@ def test_json_path_normalized_names():
     for name, expected in cases:
         env.expect('JSON.SET', key, '$', json.dumps({name: 1})).ok()
         env.assertEqual(json.loads(env.cmd('JSON.PATH', key, '$.*')), [expected])
-        # Control-character escapes are not decoded by the current path parser.
-        if not any(ord(c) < 32 for c in name):
+        # Control-character escapes are not decoded by the current path parser, and it
+        # skips a leading space inside quotes.
+        if not any(ord(c) < 32 for c in name) and not name.startswith(' '):
             env.expect('JSON.GET', key, expected).equal('[1]')
 
 
@@ -206,15 +211,25 @@ def test_json_path_reply_shapes():
             env.assertEqual(paths('$.a[*]'), found)
             env.assertEqual(paths('$.none'), [])
             env.assertEqual(paths('$.a[*]', '$.none', '$.a[*]'), {'$.a[*]': found, '$.none': []})
+            # NOESCAPE is accepted and ignored, as in JSON.GET.
+            env.assertEqual(paths('NOESCAPE', '$.a[*]'), found)
+            env.assertEqual(paths('$.a[*]', 'NOESCAPE'), found)
             env.expect('JSON.PATH', 'missing', *options, '$').equal(None)
             env.expect('JSON.PATH', 'missing', *options, '$', '$.a').equal(None)
         env.expect('JSON.PATH', 'doc', 'INDENT', '\t', 'NEWLINE', '\n', 'SPACE', ' ', '$.a[0:2]') \
             .equal('[\n\t"$[\'a\'][0]",\n\t"$[\'a\'][1]"\n]')
-        if protocol == 3:
+        if protocol == 2:
+            # As in JSON.GET, RESP2 accepts FORMAT after a path and ignores it.
+            for reply_format in ['EXPAND', 'EXPAND1']:
+                env.assertEqual(json.loads(env.cmd('JSON.PATH', 'doc', '$.a[*]', 'FORMAT', reply_format)), found)
+        else:
             # EXPAND: one array of paths per input path, in input order, repeats kept.
             env.expect('JSON.PATH', 'doc', 'FORMAT', 'EXPAND', '$.a[*]', '$.none', '$.a[0]', '$.a[0]') \
                 .equal([found, [], found[:1], found[:1]])
-            env.expect('JSON.PATH', 'doc', 'FORMAT', 'EXPAND1', '$.a[*]').equal([[json.dumps(p) for p in found]])
+            # EXPAND1: the same, with each path JSON-encoded.
+            encoded = [json.dumps(p) for p in found]
+            env.expect('JSON.PATH', 'doc', 'FORMAT', 'EXPAND1', '$.a[*]', '$.none', '$.a[0]', '$.a[0]') \
+                .equal([encoded, [], encoded[:1], encoded[:1]])
             for reply_format in ['EXPAND', 'EXPAND1']:
                 env.expect('JSON.PATH', 'missing', 'FORMAT', reply_format, '$').equal(None)
 
@@ -287,3 +302,40 @@ def test_json_path_is_read_only():
     con.execute_command('PEXPIRE', 'short', 1)
     time.sleep(0.01)
     env.assertEqual(con.execute_command('JSON.PATH', 'short', '$'), None)
+
+
+def test_json_path_under_maxmemory():
+    env = Env(decodeResponses=True)
+    con = env.getConnection()
+    con.execute_command('JSON.SET', 'doc', '$', '{"a":1}')
+    try:
+        # JSON.PATH is not deny-oom, so it keeps answering while writes are refused.
+        con.execute_command('CONFIG', 'SET', 'maxmemory', 1)
+        env.expect('JSON.SET', 'doc', '$.b', '1').error().contains('maxmemory')
+        env.assertEqual(con.execute_command('JSON.PATH', 'doc', '$.a'), '["$[\'a\']"]')
+        env.assertEqual(con.execute_command('JSON.PATH', 'missing', '$'), None)
+    finally:
+        con.execute_command('CONFIG', 'SET', 'maxmemory', 0)
+
+
+def test_json_path_is_not_replicated():
+    env = Env(decodeResponses=True)
+    if not env.useSlaves:
+        env.skip()
+    env.skipOnCluster()
+    master, replica = env.getConnection(), env.getSlaveConnection()
+    # Wait for the link first, so the writes below reach the replica as commands, not in a full sync.
+    env.assertEqual(master.execute_command('WAIT', 1, 10000), 1)
+    replica.execute_command('CONFIG', 'RESETSTAT')
+    master.execute_command('JSON.SET', 'doc', '$', '{"a":1}')
+    for key in ['doc', 'missing']:
+        for args in [(), ('$.a', '$.missing'), ('$[',)]:
+            try:
+                master.execute_command('JSON.PATH', key, *args)
+            except redis.ResponseError:
+                pass
+    master.execute_command('JSON.SET', 'doc', '$.b', '2')
+    env.assertEqual(master.execute_command('WAIT', 1, 10000), 1)
+    replica_stats = replica.execute_command('INFO', 'commandstats')
+    env.assertContains('cmdstat_json.set', replica_stats)
+    env.assertNotContains('cmdstat_json.path', replica_stats)
