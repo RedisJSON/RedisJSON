@@ -173,3 +173,15 @@ pub fn err_bad_object() -> RedisError {
 pub fn err_bson_trailing_bytes() -> RedisError {
     RedisError::Str("ERR malformed BSON: unexpected bytes after the document")
 }
+
+pub fn err_copy_source_key() -> RedisError {
+    RedisError::Str("ERR source key does not exist")
+}
+
+pub fn err_copy_source_path() -> RedisError {
+    RedisError::Str("ERR source path does not exist")
+}
+
+pub fn err_copy_single_location() -> RedisError {
+    RedisError::Str("ERR path must identify a single location")
+}
