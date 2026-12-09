@@ -598,9 +598,7 @@ pub fn json_copy_command_impl<M: Manager>(
     if !changed {
         return Ok(RedisValue::Null);
     }
-    // shortcut: use the recognized write event until Search supports json.copy;
-    // switch both sides together to avoid silently leaving indexes stale.
-    let notified = destination.notify_keyspace_event(ctx, "json.set");
+    let notified = destination.notify_keyspace_event(ctx, "json.copy");
     manager.apply_changes(ctx);
     notified?;
     REDIS_OK

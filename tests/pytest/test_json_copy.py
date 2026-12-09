@@ -128,3 +128,23 @@ def test_json_copy_depth_failure_preserves_destination():
     env.cmd('CONFIG', 'SET', 'json-auto-create-deep-paths', 'yes')
     env.expect('JSON.COPY', SRC, '$', DST, '$' + '.missing' * 30).raiseError().contains('recursion limit')
     env.assertEqual(get(env, DST), target)
+
+
+def test_json_copy_emits_only_copy_event_on_destination():
+    env = Env(decodeResponses=True)
+    put(env, SRC, {'value': 1})
+    put(env, DST, {'target': 0})
+    env.cmd('CONFIG', 'SET', 'notify-keyspace-events', 'KEd')
+    with env.getConnection().pubsub() as events:
+        events.subscribe('__keyevent@0__:json.copy', '__keyevent@0__:json.set')
+        for _ in range(2):
+            events.get_message(timeout=1)
+        env.expect('JSON.COPY', SRC, '$.value', DST, '$.target').ok()
+        message = events.get_message(timeout=1)
+        env.assertTrue(message is not None)
+        env.assertEqual(message['channel'], '__keyevent@0__:json.copy')
+        env.assertEqual(message['data'], DST)
+        env.assertEqual(events.get_message(timeout=0.1), None)
+        env.expect('JSON.COPY', SRC, '$.value', DST, '$.target', 'NX').equal(None)
+        env.expect('JSON.COPY', SRC, '$.missing', DST, '$.target').raiseError()
+        env.assertEqual(events.get_message(timeout=0.1), None)
