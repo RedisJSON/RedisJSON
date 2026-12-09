@@ -2059,6 +2059,57 @@ def testRepeatedPathsOnArrayRangesAndMissingKeys(env):
     env.expect('JSON.SET', 'doc', out_of_range, '0').raiseError().contains('index out of range')
 
 
+def testRepeatedMultiTargetWritesMatchFirstEvaluation(env):
+    # Once a multi-target path is cached, STRAPPEND/ARRAPPEND/NUM*BY mutate each match
+    # where one walk finds it. Each reply and resulting document must equal the first
+    # (uncached) evaluation's; the reference spells the path with a fresh amount of
+    # whitespace so it is never seen twice and never cached.
+    doc = {
+        "s": "str", "n": 3,
+        "items": [{"name": "a", "qty": 2, "extra": [1]},
+                  {"name": "b", "qty": 2.5, "extra": "e"},
+                  {"qty": 4, "extra": [2, 3]}],
+        "o": {"x": "x1", "y": [1], "z": 5},
+        "p": {"x": [0]},
+        "m": [[1, "s", [0]], [2.5, "t"], "u"],
+        "t": [1, 2, 3, 4],
+    }
+    paths = [
+        '$.items[*].name', '$.items[0,1,5].name', '$.items[1:].extra', '$.items[::2].qty',
+        '$.items[*][*]', '$.items[-1,0].extra', '$["o","p"].x', '$["o","q","p"].x',
+        '$.o["x","y","z"]', '$.m[*][0]', '$.m[*][0,1]', '$.m[0:2][-1]', '$.m[0,1][*]',
+        '$.m[*][*][*]', '$[*].x', '$[*][*]', '$.t[*]', '$.t[0,2,9]', '$.t[1:3]',
+        '$.s[*]', '$.items[*].missing.x',
+    ]
+    commands = [
+        ('JSON.STRAPPEND', '"-x"'),
+        ('JSON.ARRAPPEND', '"z"', '7'),
+        ('JSON.NUMMULTBY', '2'),
+        ('JSON.NUMINCRBY', '1'),
+        ('JSON.STRAPPEND', '5'),
+        ('JSON.NUMMULTBY', '"a"'),
+    ]
+
+    def run(key, cmd, path):
+        env.expect('JSON.SET', key, '$', json.dumps(doc)).ok()
+        try:
+            reply = env.cmd(cmd[0], key, path, *cmd[1:])
+        except Exception as e:
+            reply = 'error: ' + str(e)
+        return reply, env.cmd('JSON.GET', key, '$')
+
+    pad = 0
+    for path in paths:
+        for cmd in commands:
+            pad += 1
+            spelled = path.replace('[', '[' + ' ' * pad, 1)
+            expected = run('first', cmd, spelled)
+            for _ in range(3):
+                run('warm', cmd, path)
+            got = run('cached', cmd, path)
+            env.assertEqual(got, expected, message=f'{cmd[0]} {path} {cmd[1:]}')
+
+
 def testFilterFunctions(env):
     # Test RFC 9535 filter functions: length, count, value, match, search
     r = env
