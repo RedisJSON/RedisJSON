@@ -368,8 +368,9 @@ pub(crate) fn prepare_copy<M: Manager>(
     })
 }
 
-/// Serialize every reply before writing. Assignment failures are per-target;
-/// an attempted write may mutate a packed array even when it reports failure.
+/// Serialize every reply before writing and report whether any assignment succeeded.
+/// Like SET, this relies on recoverable write failures leaving the document unchanged.
+/// Introducing try allocation requires making shared writes failure-safe first.
 pub(crate) fn apply_copy<O: Clone + Borrow<V>, V: SelectValue>(
     destination: &mut impl WriteHolder<O, V>,
     plan: CopyPlan<O>,
@@ -415,9 +416,10 @@ pub(crate) fn apply_copy<O: Clone + Borrow<V>, V: SelectValue>(
                 .collect::<RedisResult<Vec<_>>>()
         })
         .collect::<RedisResult<Vec<_>>>()?;
-    let attempted = !replacement_paths.is_empty() || !plan.creations.is_empty();
+    let mut any_written = false;
     for (path, reply_path, order) in replacement_paths {
         let written = destination.set_value(path, value.clone()).unwrap_or(false);
+        any_written |= written;
         replies.push((
             order,
             copy_reply(reply_path, serialized.to_owned(), written),
@@ -428,6 +430,7 @@ pub(crate) fn apply_copy<O: Clone + Borrow<V>, V: SelectValue>(
         let written = destination
             .dict_add(addition.parent, &addition.key, addition.value)
             .unwrap_or(false);
+        any_written |= written;
         replies.extend(
             rows.into_iter()
                 .map(|(path, value, order)| (order, copy_reply(path, value, written))),
@@ -436,7 +439,7 @@ pub(crate) fn apply_copy<O: Clone + Borrow<V>, V: SelectValue>(
     replies.sort_unstable_by_key(|(order, _)| *order);
     Ok((
         replies.into_iter().map(|(_, reply)| reply).collect(),
-        attempted,
+        any_written,
     ))
 }
 
@@ -1206,9 +1209,11 @@ mod tests {
     impl CopyTestWriter {
         fn write(&mut self) -> RedisResult<bool> {
             self.calls += 1;
-            // Also exercise a backend that mutates before reporting failure.
-            self.root = doc("null");
-            self.outcomes.pop_front().expect("unexpected write")
+            let result = self.outcomes.pop_front().expect("unexpected write");
+            if matches!(result, Ok(true)) {
+                self.root = doc("null");
+            }
+            result
         }
     }
 
@@ -1307,10 +1312,10 @@ mod tests {
             .into(),
             calls: 0,
         };
-        let (replies, attempted) =
+        let (replies, any_written) =
             apply_copy::<IValue, IValue>(&mut destination, plan, &doc("null")).unwrap();
         assert_eq!(destination.calls, 5);
-        assert!(attempted);
+        assert!(any_written);
         let expected: Vec<_> = [
             ("$['c']", RedisValue::BulkString("null".into())),
             ("$['last']", RedisValue::BulkString("null".into())),
@@ -1323,6 +1328,47 @@ mod tests {
         .map(|(path, value)| RedisValue::Array(vec![RedisValue::BulkString(path.into()), value]))
         .collect();
         assert_eq!(replies, expected);
+    }
+
+    #[test]
+    fn copy_reports_success_only_when_a_replacement_or_creation_succeeds() {
+        for (replacement, creation) in [
+            (Ok(false), Err(err_invalid_path())),
+            (Err(err_invalid_path()), Ok(false)),
+            (Ok(true), Ok(false)),
+            (Ok(false), Ok(true)),
+        ] {
+            let replacement_written = matches!(replacement, Ok(true));
+            let creation_written = matches!(creation, Ok(true));
+            let before = doc(r#"{"a":0}"#);
+            let mut destination = CopyTestWriter {
+                root: before.clone(),
+                outcomes: [replacement, creation].into(),
+                calls: 0,
+            };
+            let plan = CopyPlan {
+                reply_order: vec![1, 0],
+                replacements: vec![key_target(&["a"])],
+                creations: vec![CopyCreation {
+                    addition: addition(&[], "new", "5"),
+                    destinations: vec![key_target(&["new"])],
+                }],
+            };
+            let (replies, any_written) =
+                apply_copy::<IValue, IValue>(&mut destination, plan, &doc("5")).unwrap();
+            assert_eq!(any_written, replacement_written || creation_written);
+            assert_eq!(destination.calls, 2);
+            assert_eq!(
+                replies,
+                vec![
+                    copy_reply("$['new']".into(), "5".into(), creation_written),
+                    copy_reply("$['a']".into(), "5".into(), replacement_written),
+                ]
+            );
+            if !any_written {
+                assert_eq!(destination.root, before);
+            }
+        }
     }
 
     #[test]
@@ -1348,10 +1394,10 @@ mod tests {
     }
 
     #[test]
-    fn copy_formats_all_array_paths_before_a_failed_write_mutates_the_document() {
+    fn copy_formats_all_array_paths_before_writing() {
         let mut destination = CopyTestWriter {
             root: doc("[0,0]"),
-            outcomes: [Ok(false), Ok(true)].into(),
+            outcomes: [Ok(true), Ok(false)].into(),
             calls: 0,
         };
         let plan = CopyPlan {
@@ -1363,14 +1409,14 @@ mod tests {
                 .collect(),
             creations: Vec::new(),
         };
-        let (replies, attempted) =
+        let (replies, any_written) =
             apply_copy::<IValue, IValue>(&mut destination, plan, &doc("5")).unwrap();
-        assert!(attempted);
+        assert!(any_written);
         assert_eq!(
             replies,
             vec![
-                copy_reply("$[1]".into(), "5".into(), true),
-                copy_reply("$[0]".into(), "5".into(), false)
+                copy_reply("$[1]".into(), "5".into(), false),
+                copy_reply("$[0]".into(), "5".into(), true)
             ]
         );
         assert_eq!(destination.calls, 2);

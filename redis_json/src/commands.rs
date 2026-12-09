@@ -548,7 +548,7 @@ pub fn json_copy_command_impl<M: Manager>(
         )
     };
     let mut destination = manager.open_key_write(ctx, destination_key)?;
-    let (replies, attempted) = match destination.get_value()? {
+    let (replies, any_written) = match destination.get_value()? {
         None if option == SetOptions::AlreadyExists => return Ok(RedisValue::Array(Vec::new())),
         None => {
             let doc = prepare_new_document(&manager, &destination_path, value)?;
@@ -559,7 +559,7 @@ pub fn json_copy_command_impl<M: Manager>(
             let reply_path = KeyValue::<M::V>::format_path(selected.path_tracker.unwrap());
             let serialized = serde_json::to_string(selected.res.as_ref())?;
             let written = destination.set_value(Vec::new(), doc)?;
-            (vec![copy_reply(reply_path, serialized, written)], true)
+            (vec![copy_reply(reply_path, serialized, written)], written)
         }
         Some(_) if destination_path == JSON_ROOT_PATH && option == SetOptions::NotExists => {
             // SET handles root NX before its path preparation as well.
@@ -584,9 +584,7 @@ pub fn json_copy_command_impl<M: Manager>(
             apply_copy::<M::O, M::V>(&mut destination, plan, &value)?
         }
     };
-    if attempted {
-        // Assignment can mutate before returning failure; propagate attempted
-        // writes as well as successes so partial changes are not lost.
+    if any_written {
         let notified = destination.notify_keyspace_event(ctx, "json.copy");
         manager.apply_changes(ctx);
         notified?;
