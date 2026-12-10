@@ -68,8 +68,8 @@ use std::ops::ControlFlow;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use json_path::json_path::{
-    abs_index, range_indexes, CalculationResult, JsonPathToken, PTracker, Query,
-    UserPathTracker, WriteStep,
+    abs_index, range_indexes, CalculationResult, JsonPathToken, PTracker, Query, UserPathTracker,
+    WriteStep,
 };
 use json_path::select_value::{SelectValue, SelectValueType, ValueRef, MAX_DEPTH};
 use json_path::{calc_once_paths, calc_once_with_paths, compile, visit_once_with_paths};
@@ -837,15 +837,17 @@ fn any_match<V: SelectValue, F: FnMut(&V) -> bool>(
     match *step {
         WriteStep::Key(key) => is_object && at_key(node, key, rest, found),
         WriteStep::Keys(keys) => is_object && keys.iter().any(|key| at_key(node, key, rest, found)),
-        WriteStep::All if is_object => node.values()
+        WriteStep::All if is_object => node
+            .values()
             .is_some_and(|mut children| children.any(|child| any_match(&*child, rest, found))),
         WriteStep::All => (0..len).any(|i| at_index(node, i, rest, found)),
         WriteStep::Indexes(_) | WriteStep::Range { .. } if is_object => false,
         WriteStep::Indexes(indexes) => indexes
             .iter()
             .any(|&index| at_index(node, abs_index(index, len), rest, found)),
-        WriteStep::Range { start, end, step } => range_indexes(start, end, step, len)
-            .any(|i| at_index(node, i, rest, found)),
+        WriteStep::Range { start, end, step } => {
+            range_indexes(start, end, step, len).any(|i| at_index(node, i, rest, found))
+        }
     }
 }
 
