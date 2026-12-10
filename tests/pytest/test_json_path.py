@@ -1,4 +1,5 @@
 import json
+import random
 import re
 import time
 import redis
@@ -711,3 +712,195 @@ def test_json_path_wide_documents():
         ('$..k%d' % last, obj[-1:]), ('$..nothing', []),
     ]:
         _assert_paths(env, 'wide', path, expected)
+
+
+# Member names for the random documents: dots, quotes, a backslash, inner and trailing
+# spaces, non-ASCII, `$`, digits, `*` and the empty name. Names with a leading space or a
+# control character are left out: the path parser drops the space and does not decode
+# control-character escapes (see test_json_path_normalized_names).
+FUZZ_NAMES = ['a', 'b', 'price', 'a.b', "it's", 'dq"', 'back\\slash', 'sp ace', 'trail ', 'שלום', '$', '0', '', '*']
+FUZZ_STRINGS = ['', 'a', 'b', 'price']
+FUZZ_LITERALS = [-1, 0, 1, 3, 'a', 'price', None, True]
+IDENTIFIER = re.compile(r'[A-Za-z_][A-Za-z0-9_]*')
+_MISSING = object()
+
+
+def _random_value(rng, depth):
+    kind = rng.choice(['int', 'str', 'bool', 'null'] + ['arr', 'obj'] * 2 * (depth > 0))
+    if kind == 'int':
+        return rng.randint(-2, 5)
+    if kind == 'str':
+        return rng.choice(FUZZ_STRINGS)
+    if kind == 'bool':
+        return rng.random() < 0.5
+    if kind == 'null':
+        return None
+    if kind == 'arr':
+        return [_random_value(rng, depth - 1) for _ in range(rng.randint(0, 4))]
+    return {name: _random_value(rng, depth - 1) for name in rng.sample(FUZZ_NAMES, rng.randint(0, 4))}
+
+
+def _escape(name, quote):
+    return name.replace('\\', '\\\\').replace(quote, '\\' + quote)
+
+
+def _quoted(rng, name):
+    quote = rng.choice(["'", '"'])
+    return quote + _escape(name, quote) + quote
+
+
+def _random_selector(rng, descendant, node):
+    """Returns (path text, selector) for one segment, mostly naming members or indexes of `node`."""
+    children = _children(node)
+    def name():
+        names = [key for key, _ in children if isinstance(node, dict)]
+        return rng.choice(names) if names and rng.random() < 0.8 else rng.choice(FUZZ_NAMES)
+    def index():
+        size = len(children) if isinstance(node, list) else 0
+        return rng.randint(-size, size - 1) if size and rng.random() < 0.8 else rng.randint(-5, 5)
+    def member(name):
+        return ('.' + name) if IDENTIFIER.fullmatch(name) and rng.random() < 0.5 else '[%s]' % _quoted(rng, name)
+    # Mostly selectors that suit `node`, sometimes ones that cannot match it.
+    kinds = ['name', 'names'] * (2 if isinstance(node, dict) else 1) + ['index', 'indexes', 'slice'] * (
+        2 if isinstance(node, list) else 1)
+    kind = rng.choice(kinds + ['wild', 'filter'] * 2)
+    if kind == 'name':
+        selected = name()
+        text = member(selected)
+        return (text[1:] if descendant and text[0] == '.' else text), ('names', [selected])
+    if kind == 'names':
+        names = [name() for _ in range(rng.randint(2, 3))]
+        return '[%s]' % ','.join(_quoted(rng, selected) for selected in names), ('names', names)
+    if kind == 'wild':
+        return rng.choice(['*' if descendant else '.*', '[*]']), ('wild',)
+    if kind in ('index', 'indexes'):
+        indexes = [index() for _ in range(1 if kind == 'index' else rng.randint(2, 3))]
+        return '[%s]' % ','.join(map(str, indexes)), ('indexes', indexes)
+    if kind == 'slice':
+        start, end = [rng.choice([None, index()]) for _ in range(2)]
+        step = rng.choice([None, 1, 2, 3])
+        text = '%s:%s' % ('' if start is None else start, '' if end is None else end)
+        return '[%s]' % (text if step is None else '%s:%d' % (text, step)), ('slice', start, end, step)
+    # A filter on `@` or on one member of `@`, compared with a value that some children hold.
+    fields = [key for _, child in children if isinstance(child, dict) for key in child] + [None]
+    field = rng.choice(fields) if rng.random() < 0.7 else rng.choice([None, 'a', 'price'])
+    operands = [_operand(child, field) for _, child in children]
+    scalars = [value for value in operands if value is None or isinstance(value, (bool, int, str))]
+    value = rng.choice(scalars) if scalars and rng.random() < 0.6 else rng.choice(FUZZ_LITERALS)
+    literal = _quoted(rng, value) if isinstance(value, str) else json.dumps(value)
+    op = rng.choice(['==', '!=', '<', '<=', '>', '>='])
+    test = '@%s %s %s' % ('' if field is None else member(field), op, literal)
+    return '[?(%s)]' % test, ('filter', field, op, value)
+
+
+def _random_path(rng, doc):
+    """Returns (path text, [(descendant, selector)]), with at most one `..` segment. Segments
+    follow one existing location most of the time, so most paths match something."""
+    text, segments, descended, node = '$', [], False, doc
+    for _ in range(rng.randint(1, 4)):
+        if segments and not _children(node) and rng.random() < 0.8:
+            break
+        descendant = not descended and rng.random() < 0.25
+        descended |= descendant
+        if descendant:
+            containers = [visited for _, visited in _visit((), node) if _children(visited)]
+            node = rng.choice(containers) if containers else node
+        selector_text, selector = _random_selector(rng, descendant, node)
+        text += ('..' if descendant else '') + selector_text
+        segments.append((descendant, selector))
+        matched = _select(node, selector)
+        node = rng.choice(matched)[1] if matched else None
+    return text, segments
+
+
+def _children(node):
+    if isinstance(node, list):
+        return list(enumerate(node))
+    if isinstance(node, dict):
+        return list(node.items())
+    return []
+
+
+def _operand(child, field):
+    if field is None:
+        return child
+    return child.get(field, _MISSING) if isinstance(child, dict) else _MISSING
+
+
+def _compare(left, op, right):
+    # As in RFC 9535 2.3.5.2.2, != negates == and an ordering needs two values of one type.
+    # Unlike the RFC, RedisJSON also orders booleans, false before true.
+    equal = left is not _MISSING and type(left) == type(right) and left == right
+    if op in ('==', '!='):
+        return equal == (op == '==')
+    if type(left) != type(right) or type(left) not in (int, str, bool):
+        return op in ('<=', '>=') and equal
+    return {'<': left < right, '<=': left <= right, '>': left > right, '>=': left >= right}[op]
+
+
+def _select(node, selector):
+    kind = selector[0]
+    if kind == 'names':
+        return [(name, node[name]) for name in selector[1] if isinstance(node, dict) and name in node]
+    if kind == 'wild':
+        return _children(node)
+    if kind == 'filter':
+        _, field, op, value = selector
+        return [(key, child) for key, child in _children(node) if _compare(_operand(child, field), op, value)]
+    if not isinstance(node, list):
+        return []
+    if kind == 'indexes':
+        # A negative index before the start selects element 0, as in JSON.GET.
+        indexes = [i if i >= 0 else max(len(node) + i, 0) for i in selector[1]]
+        return [(i, node[i]) for i in indexes if i < len(node)]
+    _, start, end, step = selector
+    return [(i, node[i]) for i in range(len(node))[start:end:step]]
+
+
+def _visit(location, node):
+    yield location, node
+    for key, child in _children(node):
+        yield from _visit(location + (key,), child)
+
+
+def _evaluate(doc, segments):
+    """Reference evaluator for the generated paths: [(location, value)] in match order."""
+    nodes = [((), doc)]
+    for descendant, selector in segments:
+        nodes = [(location + (key,), child)
+                 for start in nodes
+                 for location, visited in (_visit(*start) if descendant else [start])
+                 for key, child in _select(visited, selector)]
+    return nodes
+
+
+def _normalized(location):
+    return '$' + ''.join('[%d]' % key if isinstance(key, int) else "['%s']" % _escape(key, "'") for key in location)
+
+
+def test_json_path_random_paths():
+    # Seeded random documents and paths, checked against _evaluate, JSON.GET and JSON.EXIST.
+    env = Env(decodeResponses=True)
+    for seed in range(200):
+        rng = random.Random(seed)
+        doc = None
+        while len(list(_visit((), doc))) < 6:
+            doc = _random_value(rng, 4)
+        env.expect('JSON.SET', 'fuzz', '$', json.dumps(doc)).ok()
+        queries, texts = {}, []
+        for _ in range(10):
+            text, segments = _random_path(rng, doc)
+            matches = _evaluate(doc, segments)
+            paths = [_normalized(location) for location, _ in matches]
+            message = 'seed %d: %s on %s' % (seed, text, json.dumps(doc))
+            env.assertEqual(json.loads(env.cmd('JSON.PATH', 'fuzz', text)), paths, message=message)
+            env.assertEqual(json.loads(env.cmd('JSON.GET', 'fuzz', text)), [value for _, value in matches], message=message)
+            env.assertEqual(env.cmd('JSON.EXIST', 'fuzz', text), int(bool(matches)), message=message)
+            # Each returned path selects exactly the match it names.
+            for path, (_, value) in list(zip(paths, matches))[:5]:
+                env.assertEqual(json.loads(env.cmd('JSON.PATH', 'fuzz', path)), [path], message=message + ' ' + path)
+                env.assertEqual(json.loads(env.cmd('JSON.GET', 'fuzz', path)), [value], message=message + ' ' + path)
+            queries[text] = paths
+            texts.append(text)
+        # Several paths in one call reply with an object keyed by path, repeats merged.
+        env.assertEqual(json.loads(env.cmd('JSON.PATH', 'fuzz', *texts)), queries, message='seed %d' % seed)
