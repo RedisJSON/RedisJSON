@@ -219,6 +219,38 @@ fn object_suffix(query: &mut Query) -> Vec<String> {
     keys
 }
 
+/// SET rejects out-of-range array indexes and non-object field parents.
+pub(crate) fn validate_set_parent<V: SelectValue>(mut query: Query, root: &V) -> RedisResult<()> {
+    // Check intermediate indexes too, regardless of the final selector.
+    let mut prefix = query.clone();
+    let mut parent = prefix.clone();
+    while let Some((_, token)) = parent.pop_last() {
+        if token == JsonPathToken::Number
+            && calc_once_with_paths(parent.clone(), root)
+                .iter()
+                .any(|matched| matched.res.as_ref().get_type() == SelectValueType::Array)
+            && calc_once_paths(prefix, root).is_empty()
+        {
+            return Err(RedisError::Str("ERR array index out of range"));
+        }
+        prefix = parent.clone();
+    }
+    let keys = object_suffix(&mut query);
+    for matched in calc_once_with_paths(query, root) {
+        let mut node = matched.res.as_ref();
+        for key in &keys {
+            if node.get_type() != SelectValueType::Object {
+                return Err(err_json("object"));
+            }
+            match node.get_key(key) {
+                Some(ValueRef::Borrowed(child)) => node = child,
+                _ => break,
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Walk the suffix once, stopping at its existing value or first missing key.
 /// Blocked matches (a non-object at the prefix or part way down) are skipped.
 fn walk_suffix<'a, V: SelectValue>(

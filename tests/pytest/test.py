@@ -290,9 +290,8 @@ def testSetWithPathErrors(env):
 
     r.expect('JSON.SET', 'x', '.', '{}').ok()
 
-    # Add to non static path
-    r.expect('JSON.SET', 'x', '$..f', 1).raiseError()
-    # r.assertEqual(str(e.exception), 'Err: wrong static path')
+    # A valid dynamic path with no matches is a no-op.
+    r.expect('JSON.SET', 'x', '$..f', 1).equal(None)
 
     # Treat object as array
     r.expect('JSON.SET', 'x', '$[0]', 1).raiseError()
