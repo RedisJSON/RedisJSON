@@ -469,6 +469,7 @@ impl std::fmt::Display for Rule {
 }
 
 fn unescape_string_value<'a>(pair: Pair<'a, Rule>) -> Cow<'a, str> {
+    let pair = pair.into_inner().next().expect("string contains a value");
     let s = pair.as_str();
     match pair.as_rule() {
         Rule::string_value => Cow::Borrowed(s),
@@ -530,7 +531,7 @@ fn build_literal(pair: Pair<Rule>) -> Value {
                 Value::Null
             }
         }
-        Rule::string_value | Rule::string_value_escape_1 | Rule::string_value_escape_2 => {
+        Rule::string => {
             Value::String(unescape_string_value(pair).into_owned())
         }
         Rule::boolean_true => Value::Bool(true),
@@ -2580,7 +2581,7 @@ impl<'i, UPTG: UserPathTrackerGenerator> PathCalculator<'i, UPTG> {
                 }
                 eval_function(name, args, &mut calc_data.caches.borrow_mut().regex)
             }
-            Rule::string_value | Rule::string_value_escape_1 | Rule::string_value_escape_2 => {
+            Rule::string => {
                 match unescape_string_value(term) {
                     Cow::Borrowed(s) => TermEvaluationResult::Str(s),
                     Cow::Owned(s) => TermEvaluationResult::String(s),
@@ -4048,7 +4049,7 @@ mod json_path_compiler_tests {
     #[test]
     fn static_scanner_leaves_a_leading_space_key_to_pest() {
         use super::{scan_static_path, DummyTrackerGenerator, PathCalculator};
-        // pest skips whitespace after the opening quote, so `[" a"]` names the key `a`.
+        // Quoted keys preserve leading spaces when handled by pest.
         for path in [r#"$[" a"]"#, "$[' a']"] {
             assert_eq!(scan_static_path(path), None, "{path}");
             let doc = serde_json::json!({"a": 1, " a": 2});
@@ -4059,7 +4060,7 @@ mod json_path_compiler_tests {
                 .iter()
                 .map(|v| v.inner_cloned())
                 .collect();
-            assert_eq!(values, vec![serde_json::json!(1)], "{path}");
+            assert_eq!(values, vec![serde_json::json!(2)], "{path}");
         }
     }
 
