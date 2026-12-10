@@ -150,3 +150,38 @@ fn parenthesized_filter_dispatch_preserves_arithmetic_strings_and_operators() {
         assert!(json_path::compile(path).is_err(), "{path}");
     }
 }
+
+#[test]
+fn quoted_strings_preserve_whitespace_without_wrapper_tokens() {
+    let doc = json!({" a": 1, "a": 2, " a'b": 3, " a\"b": 4, "": 5,
+                     "rows": [{"s": " a"}, {"s": "a"}]});
+    for (path, expected) in [
+        (r#"$[' a']"#, vec![json!(1)]),
+        (r#"$[" a"]"#, vec![json!(1)]),
+        (r#"$[' a', 'a']"#, vec![json!(1), json!(2)]),
+        (r#"$[' a\'b']"#, vec![json!(3)]),
+        (r#"$[" a\"b"]"#, vec![json!(4)]),
+        (r#"$['']"#, vec![json!(5)]),
+        (r#"$.rows[?@.s == ' a']"#, vec![json!({"s": " a"})]),
+        (r#"$.rows[?@.s == " a"]"#, vec![json!({"s": " a"})]),
+    ] {
+        for _ in 0..3 {
+            let query = json_path::compile(path).unwrap();
+            let values = json_path::calc_once(query, &doc);
+            let actual: Vec<_> = values.iter().map(|v| v.as_ref().clone()).collect();
+            assert_eq!(actual, expected, "{path}");
+        }
+    }
+    for (path, expected) in [
+        (r#"' a '"#, " a "),
+        (r#"" שלום ""#, " שלום "),
+        (r#"''"#, ""),
+    ] {
+        let query = json_path::compile(path).unwrap();
+        assert_eq!(
+            json_path::calc_once_projection(query, &doc),
+            vec![json!(expected)],
+            "{path}"
+        );
+    }
+}

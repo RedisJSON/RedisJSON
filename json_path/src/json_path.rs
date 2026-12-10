@@ -469,8 +469,8 @@ impl std::fmt::Display for Rule {
 }
 
 fn unescape_string_value<'a>(pair: Pair<'a, Rule>) -> Cow<'a, str> {
-    let pair = pair.into_inner().next().expect("string contains a value");
     let s = pair.as_str();
+    let s = &s[1..s.len() - 1];
     match pair.as_rule() {
         Rule::string_value => Cow::Borrowed(s),
         Rule::string_value_escape_1 => Cow::Owned(s.replace("\\\\", "\\").replace("\\\"", "\"")),
@@ -531,7 +531,9 @@ fn build_literal(pair: Pair<Rule>) -> Value {
                 Value::Null
             }
         }
-        Rule::string => Value::String(unescape_string_value(pair).into_owned()),
+        Rule::string_value | Rule::string_value_escape_1 | Rule::string_value_escape_2 => {
+            Value::String(unescape_string_value(pair).into_owned())
+        }
         Rule::boolean_true => Value::Bool(true),
         Rule::boolean_false => Value::Bool(false),
         Rule::null => Value::Null,
@@ -2579,10 +2581,12 @@ impl<'i, UPTG: UserPathTrackerGenerator> PathCalculator<'i, UPTG> {
                 }
                 eval_function(name, args, &mut calc_data.caches.borrow_mut().regex)
             }
-            Rule::string => match unescape_string_value(term) {
-                Cow::Borrowed(s) => TermEvaluationResult::Str(s),
-                Cow::Owned(s) => TermEvaluationResult::String(s),
-            },
+            Rule::string_value | Rule::string_value_escape_1 | Rule::string_value_escape_2 => {
+                match unescape_string_value(term) {
+                    Cow::Borrowed(s) => TermEvaluationResult::Str(s),
+                    Cow::Owned(s) => TermEvaluationResult::String(s),
+                }
+            }
             Rule::from_current => match term.into_inner().next() {
                 Some(term) => {
                     let mut calc_data =

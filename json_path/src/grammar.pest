@@ -1,10 +1,11 @@
 literal = @{('a' .. 'z' | 'A' .. 'Z' | '0' .. '9' | "-" | "_" | "`" | "+" | "#" | "%" | "$" | "^" | "/" | ":")+}
 
-string = ${("'" ~ (string_value) ~ "'") | ("\"" ~ (string_value) ~ "\"") | ("\"" ~ (string_value_escape_1) ~ "\"") | ("'" ~ (string_value_escape_2) ~ "'")}
+// Reject non-quotes early; atomic leaves preserve whitespace without a wrapper token.
+string = _{ &("'" | "\"") ~ (string_value | string_value_escape_1 | string_value_escape_2) }
     string_escape = @{"\\"}
-    string_value = @{((!("\""|"\\"|"'") ~ ANY)+)*}
-    string_value_escape_1 = @{((!("\""|"\\") ~ ANY)+ | string_escape ~ ("\"" | "\\"))*}
-    string_value_escape_2 = @{((!("'"|"\\") ~ ANY)+ | string_escape ~ ("'" | "\\"))*}
+    string_value = @{("'" ~ (!("\"" | "\\" | "'") ~ ANY)* ~ "'") | ("\"" ~ (!("\"" | "\\" | "'") ~ ANY)* ~ "\"")}
+    string_value_escape_1 = @{"\"" ~ ((!("\""|"\\") ~ ANY)+ | string_escape ~ ("\"" | "\\"))* ~ "\""}
+    string_value_escape_2 = @{"'" ~ ((!("'"|"\\") ~ ANY)+ | string_escape ~ ("'" | "\\"))* ~ "'"}
 
 string_list = {string ~ ("," ~ string)*}
 
