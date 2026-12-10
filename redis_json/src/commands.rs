@@ -1699,9 +1699,13 @@ fn json_num_op<M: Manager>(
     } else {
         query.write_steps()
     };
-    let results = if let Some(steps) = one_walk {
-        // Every match at one depth: mutate it where the walk finds it.
-        let results = redis_key.num_op_steps(&steps, number, op)?;
+    // Every match at one depth: mutate it where the walk finds it, unless this holder
+    // leaves it to the two-phase path below (`None`).
+    let walked = match one_walk {
+        Some(steps) => redis_key.num_op_steps(&steps, number, op)?,
+        None => None,
+    };
+    let results = if let Some(results) = walked {
         if !is_resp3(ctx) && path.is_legacy() {
             return json_num_op_legacy_reply(manager, &mut redis_key, ctx, results, cmd);
         }
@@ -2216,17 +2220,19 @@ pub fn json_str_append_command_impl<M: Manager>(
     }
     if !auto_create_enabled() {
         if let Some(steps) = query.write_steps() {
-            // Every match at one depth: append where the walk finds it.
-            let results = redis_key.str_append_steps(&steps, json)?;
-            return finish_multi_write(
-                manager,
-                &mut redis_key,
-                ctx,
-                "json.strappend",
-                results,
-                path.is_legacy().then_some("not a string"),
-                RedisValue::from,
-            );
+            // Every match at one depth: append where the walk finds it, unless this
+            // holder leaves it to the two-phase path below (`None`).
+            if let Some(results) = redis_key.str_append_steps(&steps, json)? {
+                return finish_multi_write(
+                    manager,
+                    &mut redis_key,
+                    ctx,
+                    "json.strappend",
+                    results,
+                    path.is_legacy().then_some("not a string"),
+                    RedisValue::from,
+                );
+            }
         }
     }
     // The empty string leaves the append below to produce `json` on its own.
@@ -2497,17 +2503,19 @@ pub fn json_arr_append_command_impl<M: Manager>(
     }
     if !auto_create_enabled() {
         if let Some(steps) = query.write_steps() {
-            // Every match at one depth: append where the walk finds it.
-            let results = redis_key.arr_append_steps(&steps, &args, operand_depth)?;
-            return finish_multi_write(
-                manager,
-                &mut redis_key,
-                ctx,
-                "json.arrappend",
-                results,
-                path.is_legacy().then_some("not an array"),
-                |n| RedisValue::from(n as i64),
-            );
+            // Every match at one depth: append where the walk finds it, unless this
+            // holder leaves it to the two-phase path below (`None`).
+            if let Some(results) = redis_key.arr_append_steps(&steps, &args, operand_depth)? {
+                return finish_multi_write(
+                    manager,
+                    &mut redis_key,
+                    ctx,
+                    "json.arrappend",
+                    results,
+                    path.is_legacy().then_some("not an array"),
+                    |n| RedisValue::from(n as i64),
+                );
+            }
         }
     }
     // An empty array is what makes the append below work unchanged.
