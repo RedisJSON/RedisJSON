@@ -2798,8 +2798,11 @@ pub fn json_arr_insert_command_impl<M: Manager>(
         .map(|arg| arg.borrow().calculate_value_depth())
         .max()
         .unwrap_or(0);
+    // Index zero is valid for every array, including newly created ones, so only
+    // it seeds missing paths.
+    let seeded = index == 0 && auto_create_enabled();
     let mut compiled = None;
-    if !(path.is_legacy() || (index == 0 && auto_create_enabled())) {
+    if !path.is_legacy() {
         redis_key
             .get_value()?
             .ok_or_else(RedisError::nonexistent_key)?;
@@ -2808,36 +2811,49 @@ pub fn json_arr_insert_command_impl<M: Manager>(
             return Err(err_projection_readonly());
         }
         if let Some(steps) = query.write_steps() {
-            // Every match at one depth, unless this holder leaves it to the two-phase
-            // path below (`None`): each is a different array, so the order the
-            // two-phase command inserts in (higher indexes first) changes nothing.
-            if let Some(results) =
-                redis_key.arr_insert_steps(&steps, &args, index, operand_depth)?
-            {
-                return finish_multi_write(
-                    manager,
-                    &mut redis_key,
-                    ctx,
-                    "json.arrinsert",
-                    results,
-                    None,
-                    |n: usize| RedisValue::Integer(n as i64),
-                );
+            // Every match at one depth and nothing to create, unless this holder leaves
+            // it to the two-phase path below (`None`): each is a different array, so
+            // the order the two-phase command inserts in (higher indexes first) changes
+            // nothing.
+            if index != 0 || seeds_nothing(&mut redis_key, &steps)? {
+                if let Some(results) =
+                    redis_key.arr_insert_steps(&steps, &args, index, operand_depth)?
+                {
+                    return finish_multi_write(
+                        manager,
+                        &mut redis_key,
+                        ctx,
+                        "json.arrinsert",
+                        results,
+                        None,
+                        |n: usize| RedisValue::Integer(n as i64),
+                    );
+                }
             }
         }
         compiled = Some(query);
     }
-    let paths = if index == 0 && auto_create_enabled() {
-        // Index zero is valid for every array, including newly created ones.
+    let paths = if seeded {
         // The creation pass validates depths before attaching any missing paths.
-        seed_missing_paths(
-            &manager,
-            &mut redis_key,
-            ctx,
-            "json.arrinsert",
-            path.get_path(),
-            Seed::Array { operand_depth },
-        )?
+        let seed = Seed::Array { operand_depth };
+        match compiled {
+            Some(query) => seed_missing_paths_compiled(
+                &manager,
+                &mut redis_key,
+                ctx,
+                "json.arrinsert",
+                query,
+                seed,
+            )?,
+            None => seed_missing_paths(
+                &manager,
+                &mut redis_key,
+                ctx,
+                "json.arrinsert",
+                path.get_path(),
+                seed,
+            )?,
+        }
     } else {
         let root = redis_key
             .get_value()?

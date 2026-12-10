@@ -1319,6 +1319,10 @@ ONE_WALK_COMMANDS = (
     ('JSON.NUMINCRBY', '1'),
     ('JSON.NUMINCRBY', '"a"'),
     ('JSON.NUMINCRBY', '9223372036854775807'),
+    # Only index zero seeds; a nonzero index never creates.
+    ('JSON.ARRINSERT', '0', '"z"', '7'),
+    ('JSON.ARRINSERT', '0', '[' * 126 + ']' * 126),
+    ('JSON.ARRINSERT', '-1', '"z"'),
 )
 
 
@@ -1383,6 +1387,7 @@ def test_seeded_writes_with_nothing_to_create():
         ('$["a","a"].n', ('JSON.NUMINCRBY', '1'), '[2,3]', '[3]'),
         ('$[*].s', ('JSON.STRAPPEND', '"z"'), [2, 2], '["xz","yz"]'),
         ('$[*].l', ('JSON.ARRAPPEND', '1'), [1, 2], '[[1],[0,1]]'),
+        ('$[*].l', ('JSON.ARRINSERT', '0', '1'), [1, 2], '[[1],[1,0]]'),
         ('.a["s"]', ('JSON.STRAPPEND', '"z"'), 2, '["xz"]'),
         ('$[*].s', ('JSON.STRAPPEND', '5'), ERR(''), '["x","y"]'),
         ('$[*].n', ('JSON.NUMINCRBY', '"a"'), ERR(''), '[1,2]'),
