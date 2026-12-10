@@ -33,7 +33,6 @@ use std::str::FromStr;
 use json_path::json_path::WriteStep;
 use json_path::{
     calc_once, calc_once_with_paths, compile, json_path::Query, json_path::UserPathTracker,
-    json_path::WriteStep,
 };
 
 use serde_json::{Number, Value};
