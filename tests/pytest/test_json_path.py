@@ -2,6 +2,28 @@ import json
 from RLTest import Env
 
 
+def check_read_invalid_utf8(protocol):
+    env = Env(protocol=protocol, decodeResponses=True)
+    key = 'utf8{test}'
+    env.expect('JSON.SET', key, '$', '{"a":1,"b":2}').ok()
+    for command in ['JSON.GET', 'JSON.PATH']:
+        for args in [(b'$.\xff',), (b'\xff', '$.a'),
+                     ('$.a', b'\xff'), ('$.a', b'\xff', '$.b')]:
+            env.expect(command, key, *args).raiseError().contains("Couldn't parse as UTF-8 string")
+        for option in ['INDENT', 'NEWLINE', 'SPACE', 'FORMAT']:
+            env.expect(command, key, '$.a', option, b'\xff').raiseError().contains("Couldn't parse as UTF-8 string")
+    env.assertEqual(json.loads(env.cmd('JSON.GET', key, '$.a', '$.c', '$.b')), {'$.a': [1], '$.c': [], '$.b': [2]})
+    env.assertEqual(json.loads(env.cmd('JSON.PATH', key, '$.a', '$.c', '$.b')), {'$.a': ["$['a']"], '$.c': [], '$.b': ["$['b']"]})
+
+
+def test_read_invalid_utf8_resp2():
+    check_read_invalid_utf8(2)
+
+
+def test_read_invalid_utf8_resp3():
+    check_read_invalid_utf8(3)
+
+
 def check_paths(protocol):
     env = Env(protocol=protocol, decodeResponses=True)
     key = 'paths{test}'

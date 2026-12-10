@@ -401,7 +401,8 @@ fn json_read_command_impl<M: Manager, const PATHS: bool>(
 
     let mut format_options = ReplyFormatOptions::new(is_resp3(ctx), ReplyFormat::STRING);
 
-    while let Ok(arg) = args.next_str() {
+    while let Some(arg) = args.next() {
+        let arg = arg.try_as_str()?;
         match arg {
             // fast way to consider arg a path by using the max length of all possible subcommands
             // See #390 for the comparison of this function with/without this optimization
