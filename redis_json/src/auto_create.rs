@@ -67,7 +67,10 @@ use std::collections::{HashMap, HashSet};
 use std::ops::ControlFlow;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use json_path::json_path::{CalculationResult, JsonPathToken, PTracker, Query, UserPathTracker};
+use json_path::json_path::{
+    abs_index, range_indexes, CalculationResult, JsonPathToken, PTracker, Query,
+    UserPathTracker, WriteStep,
+};
 use json_path::select_value::{SelectValue, SelectValueType, ValueRef, MAX_DEPTH};
 use json_path::{calc_once_paths, calc_once_with_paths, compile, visit_once_with_paths};
 use redis_module::{Context, RedisError, RedisResult, RedisValue};
@@ -783,6 +786,108 @@ pub(crate) fn validate_array_depth(target_depth: usize, operand_depth: usize) ->
     Ok(())
 }
 
+/// Whether [`seed_missing_paths_compiled`], with auto-creation enabled, would create
+/// anything for the path whose segments are `steps` (see
+/// [`json_path::json_path::Query::write_steps`]) in `root`: whether some match of the
+/// path without its trailing object keys is an object chain that lacks one of those
+/// keys. Only those keys are ever created ([`object_suffix`]), and a match blocked by a
+/// non-object on them is skipped, as [`walk_suffix`] does.
+///
+/// When this is false, that function creates nothing and returns the targets the path
+/// selects with auto-creation disabled, so a seeded command may apply its operation in
+/// one walk as it does then. Read-only; builds no paths, and stops at the first match
+/// that needs creating.
+pub(crate) fn needs_creation<V: SelectValue>(root: &V, steps: &[WriteStep<'_>]) -> bool {
+    let keys = steps
+        .iter()
+        .rev()
+        .take_while(|step| creatable_key(step).is_some())
+        .count();
+    if keys == 0 {
+        return false;
+    }
+    let (prefix, suffix) = steps.split_at(steps.len() - keys);
+    any_match(root, prefix, &mut |node| lacks_suffix(node, suffix))
+}
+
+/// The object key a step names, when [`object_suffix`] would peel it off the path.
+fn creatable_key<'a>(step: &WriteStep<'a>) -> Option<&'a str> {
+    match *step {
+        WriteStep::Key(key) => Some(key),
+        WriteStep::Keys([key]) => Some(&**key),
+        _ => None,
+    }
+}
+
+/// Whether `found` holds for some node `steps` selects below `node`, in match order.
+fn any_match<V: SelectValue, F: FnMut(&V) -> bool>(
+    node: &V,
+    steps: &[WriteStep<'_>],
+    found: &mut F,
+) -> bool {
+    let Some((step, rest)) = steps.split_first() else {
+        return found(node);
+    };
+    let len = match node.get_type() {
+        SelectValueType::Array => node.len().unwrap_or(0),
+        SelectValueType::Object => 0,
+        _ => return false,
+    };
+    let is_object = node.get_type() == SelectValueType::Object;
+    match *step {
+        WriteStep::Key(key) => is_object && at_key(node, key, rest, found),
+        WriteStep::Keys(keys) => is_object && keys.iter().any(|key| at_key(node, key, rest, found)),
+        WriteStep::All if is_object => node.values()
+            .is_some_and(|mut children| children.any(|child| any_match(&*child, rest, found))),
+        WriteStep::All => (0..len).any(|i| at_index(node, i, rest, found)),
+        WriteStep::Indexes(_) | WriteStep::Range { .. } if is_object => false,
+        WriteStep::Indexes(indexes) => indexes
+            .iter()
+            .any(|&index| at_index(node, abs_index(index, len), rest, found)),
+        WriteStep::Range { start, end, step } => range_indexes(start, end, step, len)
+            .any(|i| at_index(node, i, rest, found)),
+    }
+}
+
+/// [`any_match`] at member `key` of the object `node` (nothing if absent).
+fn at_key<V: SelectValue, F: FnMut(&V) -> bool>(
+    node: &V,
+    key: &str,
+    rest: &[WriteStep<'_>],
+    found: &mut F,
+) -> bool {
+    node.get_key(key)
+        .is_some_and(|child| any_match(&*child, rest, found))
+}
+
+/// [`any_match`] at element `i` of the array `node` (nothing if out of range).
+fn at_index<V: SelectValue, F: FnMut(&V) -> bool>(
+    node: &V,
+    i: usize,
+    rest: &[WriteStep<'_>],
+    found: &mut F,
+) -> bool {
+    node.get_index(i)
+        .is_some_and(|child| any_match(&*child, rest, found))
+}
+
+/// Whether following the object keys of `suffix` from `node` reaches an object that
+/// lacks the next key (see [`walk_suffix`]).
+fn lacks_suffix<V: SelectValue>(mut node: &V, suffix: &[WriteStep<'_>]) -> bool {
+    for key in suffix.iter().filter_map(creatable_key) {
+        if node.get_type() != SelectValueType::Object {
+            return false;
+        }
+        match node.get_key(key) {
+            Some(ValueRef::Borrowed(child)) => node = child,
+            // A synthesized value has no address in the document.
+            Some(ValueRef::Owned(_)) => return false,
+            None => return true,
+        }
+    }
+    false
+}
+
 /// Create the missing object levels of `path` and leave `seed` at each new
 /// leaf, so the command that follows needs no change of its own.
 ///
@@ -917,6 +1022,87 @@ mod tests {
             Ok(reply) => format!("{reply:?}"),
             Err(e) => e.to_string(),
         }
+    }
+
+    /// Compile `path` until the compiled-path cache has lowered it, so its one-walk
+    /// segments are available.
+    fn with_write_steps(path: &str, f: impl FnOnce(&[WriteStep<'_>])) {
+        for _ in 0..4 {
+            let mut query = compile(path).unwrap();
+            if let Some(steps) = query.write_steps() {
+                f(&steps);
+                return;
+            }
+            let _ = calc_once_paths(compile(path).unwrap(), &IValue::NULL);
+        }
+        panic!("{path}: no one-walk form");
+    }
+
+    /// `needs_creation` agrees with what preparation would attach, for each seed.
+    #[test]
+    fn needs_creation_matches_preparation() {
+        let cases: &[(&str, &str, bool)] = &[
+            // Every target exists, whatever its type.
+            ("$.a.b", r#"{"a":{"b":1}}"#, false),
+            ("$.a.b", r#"{"a":{"b":"s"}}"#, false),
+            // A missing trailing key, and a missing intermediate one.
+            ("$.a.b", r#"{"a":{}}"#, true),
+            ("$.a.b.c", r#"{"a":{}}"#, true),
+            ("$.a.b", "{}", true),
+            // A non-object on the suffix blocks the match: nothing to create.
+            ("$.a.b", r#"{"a":5}"#, false),
+            ("$.a.b.c", r#"{"a":{"b":[1]}}"#, false),
+            ("$.a.b", "[1]", false),
+            // A missing key before a fan-out is no match, not a creation.
+            ("$.x.*.b", r#"{"a":{}}"#, false),
+            // A union repeat: the union itself is never created, a key below it is.
+            ("$['a','a']", r#"{"a":1}"#, false),
+            ("$['a','a']", "{}", false),
+            ("$['a','a'].b", r#"{"a":{}}"#, true),
+            // A wildcard prefix over objects with the key present and missing.
+            ("$.*.b", r#"{"x":{"b":1},"y":{"b":2}}"#, false),
+            ("$.*.b", r#"{"x":{"b":1},"y":{}}"#, true),
+            ("$.*.b", r#"{"x":{"b":1},"y":3}"#, false),
+            ("$[*].b", r#"[{"b":1},{"c":2}]"#, true),
+            ("$[*].b", r#"[{"b":1},[],5]"#, false),
+            // Indexes and slices in the prefix, in and out of range.
+            ("$[0].b", r#"[{"b":1},{}]"#, false),
+            ("$[1].b", r#"[{"b":1},{}]"#, true),
+            ("$[-1].b", r#"[{"b":1},{}]"#, true),
+            ("$[5].b", r#"[{"b":1},{}]"#, false),
+            ("$[0,1].b", r#"[{"b":1},{}]"#, true),
+            ("$[0:1].b", r#"[{"b":1},{}]"#, false),
+            ("$[0:2].b", r#"[{"b":1},{}]"#, true),
+            // No trailing object key: nothing can be created.
+            ("$.a[0]", r#"{"a":[]}"#, false),
+            ("$.a.*", r#"{"a":{}}"#, false),
+            ("$", "{}", false),
+        ];
+        for &(path, json, expected) in cases {
+            let root = doc(json);
+            with_write_steps(path, |steps| {
+                assert_eq!(needs_creation(&root, steps), expected, "{path} on {json}");
+            });
+            for seed in ["[]", "0", "\"\""] {
+                let prepared = prepare(path, &root, &doc(seed));
+                let creates = !matches!(prepared, Ok(additions) if additions.is_empty());
+                assert_eq!(creates, expected, "{path} on {json}, seed {seed}");
+            }
+        }
+    }
+
+    /// An impossibly deep missing suffix needs creating: preparation then fails with
+    /// the recursion limit, which the two-phase path reports.
+    #[test]
+    fn needs_creation_for_an_impossibly_deep_suffix() {
+        let suffix = (0..MAX_DEPTH)
+            .map(|i| format!("x{i}"))
+            .collect::<Vec<_>>()
+            .join(".");
+        let path = format!("$.a.{suffix}");
+        let root = doc(r#"{"a":{}}"#);
+        with_write_steps(&path, |steps| assert!(needs_creation(&root, steps)));
+        assert!(prepare(&path, &root, &doc("0")).is_err());
     }
 
     fn addition(parent: &[&str], key: &str, json: &str) -> Addition<IValue> {

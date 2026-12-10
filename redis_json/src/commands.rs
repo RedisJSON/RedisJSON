@@ -8,8 +8,8 @@
  */
 
 use crate::auto_create::{
-    attach_creations, auto_create_enabled, has_write_target, nest_in_objects, nothing_to_write,
-    prepare_new_document, prepare_set, root_key_chain, seed_missing_paths,
+    attach_creations, auto_create_enabled, has_write_target, needs_creation, nest_in_objects,
+    nothing_to_write, prepare_new_document, prepare_set, root_key_chain, seed_missing_paths,
     seed_missing_paths_compiled, validate_legacy_creation_path, PreparedSet, Seed,
 };
 use crate::defrag::defrag_info;
@@ -33,6 +33,7 @@ use std::str::FromStr;
 use json_path::json_path::WriteStep;
 use json_path::{
     calc_once, calc_once_with_paths, compile, json_path::Query, json_path::UserPathTracker,
+    json_path::WriteStep,
 };
 
 use serde_json::{Number, Value};
@@ -1694,10 +1695,9 @@ fn json_num_op<M: Manager>(
     if query.is_projection() {
         return Err(err_projection_readonly());
     }
-    let one_walk = if create && auto_create_enabled() {
-        None
-    } else {
-        query.write_steps()
+    let one_walk = match query.write_steps() {
+        Some(steps) if !create || seeds_nothing(&mut redis_key, &steps)? => Some(steps),
+        _ => None,
     };
     // Every match at one depth: mutate it where the walk finds it, unless this holder
     // leaves it to the two-phase path below (`None`).
@@ -2220,10 +2220,10 @@ pub fn json_str_append_command_impl<M: Manager>(
     if query.is_projection() {
         return Err(err_projection_readonly());
     }
-    if !auto_create_enabled() {
-        if let Some(steps) = query.write_steps() {
-            // Every match at one depth: append where the walk finds it, unless this
-            // holder leaves it to the two-phase path below (`None`).
+    if let Some(steps) = query.write_steps() {
+        // Every match at one depth and nothing to create: append where the walk finds
+        // it, unless this holder leaves it to the two-phase path below (`None`).
+        if seeds_nothing(&mut redis_key, &steps)? {
             if let Some(results) = redis_key.str_append_steps(&steps, json)? {
                 return finish_multi_write(
                     manager,
@@ -2258,6 +2258,23 @@ pub fn json_str_append_command_impl<M: Manager>(
     } else {
         json_str_append_impl(manager, &mut redis_key, ctx, paths, json)
     }
+}
+
+/// Whether a seeded command may apply `steps` in one walk: always with auto-creation
+/// disabled, and with it enabled when no match needs anything created (see
+/// [`needs_creation`]), since seeding then leaves the document and the targets as the
+/// disabled mode has them.
+fn seeds_nothing<O: Clone, V: SelectValue>(
+    redis_key: &mut impl WriteHolder<O, V>,
+    steps: &[WriteStep<'_>],
+) -> RedisResult<bool> {
+    if !auto_create_enabled() {
+        return Ok(true);
+    }
+    let root = redis_key
+        .get_value()?
+        .ok_or_else(RedisError::nonexistent_key)?;
+    Ok(!needs_creation(&*root, steps))
 }
 
 /// Reply to a write applied in one walk (see [`WriteHolder::str_append_steps`]) and
@@ -2503,10 +2520,10 @@ pub fn json_arr_append_command_impl<M: Manager>(
     if query.is_projection() {
         return Err(err_projection_readonly());
     }
-    if !auto_create_enabled() {
-        if let Some(steps) = query.write_steps() {
-            // Every match at one depth: append where the walk finds it, unless this
-            // holder leaves it to the two-phase path below (`None`).
+    if let Some(steps) = query.write_steps() {
+        // Every match at one depth and nothing to create: append where the walk finds
+        // it, unless this holder leaves it to the two-phase path below (`None`).
+        if seeds_nothing(&mut redis_key, &steps)? {
             if let Some(results) = redis_key.arr_append_steps(&steps, &args, operand_depth)? {
                 return finish_multi_write(
                     manager,
