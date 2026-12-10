@@ -739,6 +739,33 @@ def testDelCommand(env):
     r.assertEqual(r.execute_command('JSON.DEL', 'test', '.'), 1)
     r.assertIsNone(r.execute_command('JSON.GET', 'test'))
 
+def test_json_del_repeated_targets(env):
+    cases = [
+        ([1, 2, 3, 4], '$[0,0]', [2, 3, 4], 1),
+        ([1, 2, 3, 4], '$[1,1,1]', [1, 3, 4], 1),
+        ([1, 2, 3, 4], '$[0,-4]', [2, 3, 4], 1),
+        ([1, 2, 3, 4], '$[0,2,0]', [2, 4], 2),
+        ({'a': [1, 2, 3]}, '$.a[0,0]', {'a': [2, 3]}, 1),
+        ({'a': [1, 2], 'b': 3}, '$["a","a"]', {'b': 3}, 1),
+        ({'1': [1, 2, 3], '01': [4, 5, 6]}, '$["1","01","1"][0]',
+         {'1': [2, 3], '01': [5, 6]}, 2),
+    ]
+    for command in ('JSON.DEL', 'JSON.FORGET'):
+        for document, path, expected, deleted in cases:
+            env.expect('JSON.SET', 'k', '$', json.dumps(document)).ok()
+            env.expect(command, 'k', path).equal(deleted)
+            env.assertEqual(json.loads(env.cmd('JSON.GET', 'k')), expected)
+
+
+def test_json_set_repeated_numeric_named_targets(env):
+    for command in ('JSON.SET', 'JSON.MSET'):
+        env.expect('JSON.SET', 'k', '$',
+                   '{"1":[1,2,3],"01":[4,5,6]}').ok()
+        env.expect(command, 'k', '$["1","01","1"][0]', '9').ok()
+        env.assertEqual(json.loads(env.cmd('JSON.GET', 'k')),
+                        {'1': [9, 2, 3], '01': [9, 5, 6]})
+
+
 def testObjectCRUD(env):
     r = env
 

@@ -1359,7 +1359,9 @@ pub fn prepare_paths_for_updating(paths: &mut Vec<Vec<String>>) {
         // No need to reorder when there are less than 2 paths
         return;
     }
-    paths.sort_by(|v1, v2| compare_paths_for_mutation(v1, v2));
+    // Break numeric ties (e.g. object keys "1" and "01") so equal paths are adjacent.
+    paths.sort_by(|v1, v2| compare_paths_for_mutation(v1, v2).then_with(|| v1.cmp(v2)));
+    paths.dedup();
     // Remove paths which are nested by others (on each sub-tree only top most ancestor should be deleted)
     // (TODO: Add a mode in which the jsonpath selector will already skip nested paths)
     let all_paths: HashSet<&[String]> = paths.iter().map(Vec::as_slice).collect();
@@ -3681,6 +3683,22 @@ mod tests {
         let pathes_expected = pathes.clone().into_iter().rev().collect::<Vec<_>>();
         prepare_paths_for_updating(&mut pathes);
         assert_eq!(pathes, pathes_expected);
+    }
+
+    #[test]
+    fn test_prepare_paths_for_updating_deduplicates_numeric_named_paths() {
+        let path = |segments: &[&str]| segments.iter().map(|s| s.to_string()).collect_vec();
+        let mut paths = vec![
+            path(&["1", "0"]),
+            path(&["01", "0"]),
+            path(&["1", "0"]),
+            path(&["1", "2"]),
+        ];
+        prepare_paths_for_updating(&mut paths);
+        assert_eq!(
+            paths,
+            vec![path(&["1", "2"]), path(&["01", "0"]), path(&["1", "0"])]
+        );
     }
 
     #[test]
