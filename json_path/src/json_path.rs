@@ -180,11 +180,11 @@ pub enum WriteStep<'a> {
     /// `['a','b']`: object members, in the order written (repeats included).
     Keys(&'a [Box<str>]),
     /// `[n]`, `[n,m]`: array elements, in the order written; resolve each with
-    /// [`WriteStep::abs_index`].
+    /// [`abs_index`].
     Indexes(&'a [i64]),
     /// `*`: every member or element, in order.
     All,
-    /// A slice of an array (see [`WriteStep::range_indexes`]).
+    /// A slice of an array (see [`range_indexes`]).
     Range {
         start: Option<i64>,
         end: Option<i64>,
@@ -192,26 +192,26 @@ pub enum WriteStep<'a> {
     },
 }
 
-#[allow(dead_code)]
-impl WriteStep<'_> {
-    /// The element an index written in a path selects in an array of `len` elements, as
-    /// the evaluator resolves it (a result `>= len` selects nothing).
-    #[must_use]
-    pub fn abs_index(index: i64, len: usize) -> usize {
-        calc_abs_index(index, len)
-    }
+/// The element an index written in a path selects in an array of `len` elements, as the
+/// evaluator resolves it (a result `>= len` selects nothing). For [`WriteStep::Indexes`].
+#[allow(dead_code)] // The standalone binary does not write.
+#[must_use]
+pub fn abs_index(index: i64, len: usize) -> usize {
+    calc_abs_index(index, len)
+}
 
-    /// The elements a slice selects in an array of `len` elements, in order.
-    pub fn range_indexes(
-        start: Option<i64>,
-        end: Option<i64>,
-        step: usize,
-        len: usize,
-    ) -> impl Iterator<Item = usize> {
-        let start = start.map_or(0, |i| calc_abs_index(i, len));
-        let end = end.map_or(len, |i| calc_abs_index(i, len));
-        (start..end).step_by(step)
-    }
+/// The elements a slice selects in an array of `len` elements, in order. For
+/// [`WriteStep::Range`].
+#[allow(dead_code)] // The standalone binary does not write.
+pub fn range_indexes(
+    start: Option<i64>,
+    end: Option<i64>,
+    step: usize,
+    len: usize,
+) -> impl Iterator<Item = usize> {
+    let start = start.map_or(0, |i| calc_abs_index(i, len));
+    let end = end.map_or(len, |i| calc_abs_index(i, len));
+    (start..end).step_by(step)
 }
 
 /// The segments of a compiled path.

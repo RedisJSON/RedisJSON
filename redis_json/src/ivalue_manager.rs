@@ -20,7 +20,7 @@ use ijson::array::{ArrayTag, IArray, TryExtend};
 use ijson::{
     DestructuredMut, FPHAConfig, FloatType, INumber, IObject, IString, IValue, IValueDeserSeed,
 };
-use json_path::json_path::WriteStep;
+use json_path::json_path::{abs_index, range_indexes, WriteStep};
 use json_path::select_value::{SelectValue, MAX_DEPTH};
 use redis_module::key::{verify_type, KeyFlags, RedisKey, RedisKeyWritable};
 use redis_module::raw::{self as rawmod, RedisModuleKey, Status};
@@ -158,9 +158,10 @@ fn remove(mut path: Vec<String>, root: &mut IValue) -> bool {
 }
 
 /// Visit every node `steps` selects below `node`, in match order, with mutable access.
-/// `depth` is the depth of `node`. Mirrors `calc_ir` / `calc_static` for the segments a
-/// [`WriteStep`] can hold; a typed-array element is visited as its `PathValue` variant,
-/// as [`follow_path`] would resolve it.
+/// `depth` is the depth of `node`. Mirrors json_path's evaluators,
+/// `PathCalculator::calc_with_paths_on_ir` and `PathCalculator::calc_static`, for the
+/// segments a [`WriteStep`] can hold; a typed-array element is visited as its
+/// `PathValue` variant, as [`follow_path`] would resolve it.
 ///
 /// Steps that select at most one node (a key, a single index) are followed in a loop, so
 /// a static path costs no call per segment; the walk fans out only at a step that can
@@ -190,7 +191,7 @@ where
                 let Some(arr) = node.as_array_mut() else {
                     return ControlFlow::Continue(());
                 };
-                let i = WriteStep::abs_index(*index, arr.len() as usize);
+                let i = abs_index(*index, arr.len() as usize);
                 if rest.is_empty() {
                     return PathValue::get_from_array(arr, i)
                         .map_or(ControlFlow::Continue(()), |target| visit(target, depth + 1));
@@ -253,14 +254,14 @@ where
             if let Some(arr) = node.as_array_mut() {
                 let len = arr.len() as usize;
                 for &index in indexes {
-                    let i = WriteStep::abs_index(index, len);
+                    let i = abs_index(index, len);
                     visit_element_mut(arr, i, rest, depth + 1, visit)?;
                 }
             }
         }
         WriteStep::Range { start, end, step } => {
             if let Some(arr) = node.as_array_mut() {
-                for i in WriteStep::range_indexes(start, end, step, arr.len() as usize) {
+                for i in range_indexes(start, end, step, arr.len() as usize) {
                     visit_element_mut(arr, i, rest, depth + 1, visit)?;
                 }
             }
@@ -868,7 +869,7 @@ impl<'a> WriteHolder<IValue, IValue> for IValueKeyHolderWrite<'a> {
         &mut self,
         steps: &[WriteStep<'_>],
         val: &str,
-    ) -> RedisResult<Vec<Option<usize>>> {
+    ) -> RedisResult<Option<Vec<Option<usize>>>> {
         let root = self.get_value()?.ok_or(RedisError::nonexistent_key())?;
         let mut operand = None;
         for_each_match(root, steps, |v, _depth| {
@@ -884,6 +885,7 @@ impl<'a> WriteHolder<IValue, IValue> for IValueKeyHolderWrite<'a> {
             };
             str_append_at(v, s).map(Some)
         })
+        .map(Some)
     }
 
     fn arr_append_steps(
@@ -891,7 +893,7 @@ impl<'a> WriteHolder<IValue, IValue> for IValueKeyHolderWrite<'a> {
         steps: &[WriteStep<'_>],
         args: &[IValue],
         operand_depth: usize,
-    ) -> RedisResult<Vec<Option<usize>>> {
+    ) -> RedisResult<Option<Vec<Option<usize>>>> {
         let root = self.get_value()?.ok_or(RedisError::nonexistent_key())?;
         for_each_match(root, steps, |v, depth| {
             let PathValue::IValue(target) = &v else {
@@ -902,6 +904,7 @@ impl<'a> WriteHolder<IValue, IValue> for IValueKeyHolderWrite<'a> {
             }
             arr_append_at(v, depth, args.iter().cloned(), operand_depth).map(Some)
         })
+        .map(Some)
     }
 
     fn num_op_steps(
@@ -909,7 +912,7 @@ impl<'a> WriteHolder<IValue, IValue> for IValueKeyHolderWrite<'a> {
         steps: &[WriteStep<'_>],
         num: &str,
         op: NumOp,
-    ) -> RedisResult<Vec<Option<Number>>> {
+    ) -> RedisResult<Option<Vec<Option<Number>>>> {
         fn run<F1, F2>(
             root: &mut IValue,
             steps: &[WriteStep<'_>],
@@ -949,6 +952,7 @@ impl<'a> WriteHolder<IValue, IValue> for IValueKeyHolderWrite<'a> {
                 f64::powf,
             ),
         }
+        .map(Some)
     }
 
     fn clear(&mut self, path: Vec<String>) -> RedisResult<usize> {
