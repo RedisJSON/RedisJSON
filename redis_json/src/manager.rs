@@ -125,37 +125,50 @@ pub trait WriteHolder<O: Clone, V: SelectValue> {
     }
 
     /// [`WriteHolder::bool_toggle`] on every boolean matched: the new value.
-    fn bool_toggle_steps(&mut self, steps: &[WriteStep<'_>]) -> RedisResult<Vec<Option<bool>>>;
+    fn bool_toggle_steps(
+        &mut self,
+        _steps: &[WriteStep<'_>],
+    ) -> RedisResult<Option<Vec<Option<bool>>>> {
+        Ok(None)
+    }
     /// [`WriteHolder::clear`] on every match that [`crate::commands::clear_takes`] (as
     /// the match is when the walk reaches it): the number of matches cleared. A
     /// typed-array element it takes is an error that stops the walk, as `clear` is. The
     /// caller must not pass steps that can select one position twice (a union): the
     /// two-phase command filters every match before it clears any.
-    fn clear_steps(&mut self, steps: &[WriteStep<'_>]) -> RedisResult<usize>;
+    fn clear_steps(&mut self, _steps: &[WriteStep<'_>]) -> RedisResult<Option<usize>> {
+        Ok(None)
+    }
     /// [`WriteHolder::arr_insert_with_depth`] on every array matched. Every array is
     /// checked (index, then depth, in match order) before any is changed, as the
     /// two-phase command validates all its paths first.
     fn arr_insert_steps(
         &mut self,
-        steps: &[WriteStep<'_>],
-        args: &[O],
-        index: i64,
-        operand_depth: usize,
-    ) -> RedisResult<Vec<Option<usize>>>;
+        _steps: &[WriteStep<'_>],
+        _args: &[O],
+        _index: i64,
+        _operand_depth: usize,
+    ) -> RedisResult<Option<Vec<Option<usize>>>> {
+        Ok(None)
+    }
     /// [`WriteHolder::arr_pop`] on every array matched: `Some(popped)` per array
     /// (`Some(None)` for an empty one), `None` for a match that is not an array.
     fn arr_pop_steps(
         &mut self,
-        steps: &[WriteStep<'_>],
-        index: i64,
-    ) -> RedisResult<Vec<Option<Option<O>>>>;
+        _steps: &[WriteStep<'_>],
+        _index: i64,
+    ) -> RedisResult<Option<Vec<Option<Option<O>>>>> {
+        Ok(None)
+    }
     /// [`WriteHolder::arr_trim`] on every array matched: the new length.
     fn arr_trim_steps(
         &mut self,
-        steps: &[WriteStep<'_>],
-        start: i64,
-        stop: i64,
-    ) -> RedisResult<Vec<Option<usize>>>;
+        _steps: &[WriteStep<'_>],
+        _start: i64,
+        _stop: i64,
+    ) -> RedisResult<Option<Vec<Option<usize>>>> {
+        Ok(None)
+    }
 
     fn notify_keyspace_event(&mut self, ctx: &Context, command: &str) -> RedisResult<()>;
 }
@@ -346,5 +359,13 @@ mod tests {
         for op in [NumOp::Incr, NumOp::Mult, NumOp::Pow] {
             assert!(holder.num_op_steps(&steps, "1", op).unwrap().is_none());
         }
+        assert!(holder.bool_toggle_steps(&steps).unwrap().is_none());
+        assert!(holder.clear_steps(&steps).unwrap().is_none());
+        assert!(holder
+            .arr_insert_steps(&steps, &[IValue::NULL], 0, 0)
+            .unwrap()
+            .is_none());
+        assert!(holder.arr_pop_steps(&steps, -1).unwrap().is_none());
+        assert!(holder.arr_trim_steps(&steps, 0, -1).unwrap().is_none());
     }
 }

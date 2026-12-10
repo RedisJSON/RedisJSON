@@ -2060,30 +2060,32 @@ pub fn json_bool_toggle_command_impl<M: Manager>(
         return Err(err_projection_readonly());
     }
     if let Some(steps) = query.write_steps() {
-        // Every match at one depth: toggle where the walk finds it. Both the legacy and
-        // the JSONPath form visit matches in this order (neither sorts its paths).
-        let results = redis_key.bool_toggle_steps(&steps)?;
-        return if path.is_legacy() {
-            finish_multi_write(
-                manager,
-                &mut redis_key,
-                ctx,
-                "json.toggle",
-                results,
-                Some("not a bool"),
-                |b: bool| RedisValue::from(b.to_string()),
-            )
-        } else {
-            finish_multi_write(
-                manager,
-                &mut redis_key,
-                ctx,
-                "json.toggle",
-                results,
-                None,
-                |b: bool| RedisValue::Integer(b.into()),
-            )
-        };
+        // Every match at one depth: toggle where the walk finds it, unless this holder
+        // leaves it to the two-phase path below (`None`). Both the legacy and the
+        // JSONPath form visit matches in this order (neither sorts its paths).
+        if let Some(results) = redis_key.bool_toggle_steps(&steps)? {
+            return if path.is_legacy() {
+                finish_multi_write(
+                    manager,
+                    &mut redis_key,
+                    ctx,
+                    "json.toggle",
+                    results,
+                    Some("not a bool"),
+                    |b: bool| RedisValue::from(b.to_string()),
+                )
+            } else {
+                finish_multi_write(
+                    manager,
+                    &mut redis_key,
+                    ctx,
+                    "json.toggle",
+                    results,
+                    None,
+                    |b: bool| RedisValue::Integer(b.into()),
+                )
+            };
+        }
     }
 
     if path.is_legacy() {
@@ -2789,18 +2791,22 @@ pub fn json_arr_insert_command_impl<M: Manager>(
             return Err(err_projection_readonly());
         }
         if let Some(steps) = query.write_steps() {
-            // Every match at one depth: each is a different array, so the order the
+            // Every match at one depth, unless this holder leaves it to the two-phase
+            // path below (`None`): each is a different array, so the order the
             // two-phase command inserts in (higher indexes first) changes nothing.
-            let results = redis_key.arr_insert_steps(&steps, &args, index, operand_depth)?;
-            return finish_multi_write(
-                manager,
-                &mut redis_key,
-                ctx,
-                "json.arrinsert",
-                results,
-                None,
-                |n: usize| RedisValue::Integer(n as i64),
-            );
+            if let Some(results) =
+                redis_key.arr_insert_steps(&steps, &args, index, operand_depth)?
+            {
+                return finish_multi_write(
+                    manager,
+                    &mut redis_key,
+                    ctx,
+                    "json.arrinsert",
+                    results,
+                    None,
+                    |n: usize| RedisValue::Integer(n as i64),
+                );
+            }
         }
         compiled = Some(query);
     }
@@ -3163,7 +3169,7 @@ fn json_arr_pop_impl<M: Manager>(
     index: i64,
     format_options: &ReplyFormatOptions,
 ) -> RedisResult {
-    let root = redis_key
+    redis_key
         .get_value()?
         .ok_or_else(RedisError::nonexistent_key)?;
 
@@ -3171,10 +3177,14 @@ fn json_arr_pop_impl<M: Manager>(
     if query.is_projection() {
         return Err(err_projection_readonly());
     }
-    if let Some(steps) = query.write_steps() {
-        // Every match at one depth: each is a different array, so the order the
-        // two-phase command pops in (higher indexes first) changes nothing.
-        let popped = redis_key.arr_pop_steps(&steps, index)?;
+    // Every match at one depth, unless this holder leaves it to the two-phase path
+    // below (`None`): each is a different array, so the order the two-phase command
+    // pops in (higher indexes first) changes nothing.
+    let popped = match query.write_steps() {
+        Some(steps) => redis_key.arr_pop_steps(&steps, index)?,
+        None => None,
+    };
+    if let Some(popped) = popped {
         let mut need_notify = false;
         let res = popped
             .into_iter()
@@ -3198,6 +3208,9 @@ fn json_arr_pop_impl<M: Manager>(
         return Ok(res.into());
     }
 
+    let root = redis_key
+        .get_value()?
+        .ok_or_else(RedisError::nonexistent_key)?;
     let paths = find_all_paths_compiled(query, root, |v| v.get_type() == SelectValueType::Array);
     let mut res = vec![RedisValue::Null; paths.len()];
     let mut need_notify = false;
@@ -3331,7 +3344,7 @@ fn json_arr_trim_impl<M: Manager>(
     start: i64,
     stop: i64,
 ) -> RedisResult {
-    let root = redis_key
+    redis_key
         .get_value()?
         .ok_or_else(RedisError::nonexistent_key)?;
 
@@ -3340,20 +3353,25 @@ fn json_arr_trim_impl<M: Manager>(
         return Err(err_projection_readonly());
     }
     if let Some(steps) = query.write_steps() {
-        // Every match at one depth: each is a different array, so the order the
-        // two-phase command trims in (higher indexes first) changes nothing.
-        let results = redis_key.arr_trim_steps(&steps, start, stop)?;
-        return finish_multi_write(
-            manager,
-            redis_key,
-            ctx,
-            "json.arrtrim",
-            results,
-            None,
-            |n: usize| RedisValue::Integer(n as i64),
-        );
+        // Every match at one depth, unless this holder leaves it to the two-phase path
+        // below (`None`): each is a different array, so the order the two-phase command
+        // trims in (higher indexes first) changes nothing.
+        if let Some(results) = redis_key.arr_trim_steps(&steps, start, stop)? {
+            return finish_multi_write(
+                manager,
+                redis_key,
+                ctx,
+                "json.arrtrim",
+                results,
+                None,
+                |n: usize| RedisValue::Integer(n as i64),
+            );
+        }
     }
 
+    let root = redis_key
+        .get_value()?
+        .ok_or_else(RedisError::nonexistent_key)?;
     let paths = find_all_paths_compiled(query, root, |v| v.get_type() == SelectValueType::Array);
     let mut res = vec![RedisValue::Null; paths.len()];
     let mut need_notify = false;
@@ -3665,12 +3683,17 @@ pub fn json_clear_command_impl<M: Manager>(
     if query.is_projection() {
         return Err(err_projection_readonly());
     }
-    let cleared = match query.write_steps() {
-        // Every match at one depth, none selected twice: clear where the walk finds it,
-        // in the order the two-phase command clears in. A union can select a position
-        // twice, and the two-phase command filters both before clearing either.
+    // Every match at one depth, none selected twice: clear where the walk finds it, in
+    // the order the two-phase command clears in, unless this holder leaves it to the
+    // two-phase path below (`None`). A union can select a position twice, and the
+    // two-phase command filters both before clearing either.
+    let walked = match query.write_steps() {
         Some(steps) if !has_union(&steps) => redis_key.clear_steps(&steps)?,
-        _ => {
+        _ => None,
+    };
+    let cleared = match walked {
+        Some(cleared) => cleared,
+        None => {
             let root = redis_key
                 .get_value()?
                 .ok_or_else(RedisError::nonexistent_key)?;

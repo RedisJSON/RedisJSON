@@ -1134,14 +1134,17 @@ impl<'a> WriteHolder<IValue, IValue> for IValueKeyHolderWrite<'a> {
         self.do_op(path, |v, _depth| clear_at(v))
     }
 
-    fn bool_toggle_steps(&mut self, steps: &[WriteStep<'_>]) -> RedisResult<Vec<Option<bool>>> {
+    fn bool_toggle_steps(
+        &mut self,
+        steps: &[WriteStep<'_>],
+    ) -> RedisResult<Option<Vec<Option<bool>>>> {
         let root = self.get_value()?.ok_or(RedisError::nonexistent_key())?;
-        bool_toggle_walk(root, steps)
+        bool_toggle_walk(root, steps).map(Some)
     }
 
-    fn clear_steps(&mut self, steps: &[WriteStep<'_>]) -> RedisResult<usize> {
+    fn clear_steps(&mut self, steps: &[WriteStep<'_>]) -> RedisResult<Option<usize>> {
         let root = self.get_value()?.ok_or(RedisError::nonexistent_key())?;
-        clear_walk(root, steps)
+        clear_walk(root, steps).map(Some)
     }
 
     fn arr_insert_steps(
@@ -1150,18 +1153,18 @@ impl<'a> WriteHolder<IValue, IValue> for IValueKeyHolderWrite<'a> {
         args: &[IValue],
         index: i64,
         operand_depth: usize,
-    ) -> RedisResult<Vec<Option<usize>>> {
+    ) -> RedisResult<Option<Vec<Option<usize>>>> {
         let root = self.get_value()?.ok_or(RedisError::nonexistent_key())?;
-        arr_insert_walk(root, steps, args, index, operand_depth)
+        arr_insert_walk(root, steps, args, index, operand_depth).map(Some)
     }
 
     fn arr_pop_steps(
         &mut self,
         steps: &[WriteStep<'_>],
         index: i64,
-    ) -> RedisResult<Vec<Option<Option<IValue>>>> {
+    ) -> RedisResult<Option<Vec<Option<Option<IValue>>>>> {
         let root = self.get_value()?.ok_or(RedisError::nonexistent_key())?;
-        arr_pop_walk(root, steps, index)
+        arr_pop_walk(root, steps, index).map(Some)
     }
 
     fn arr_trim_steps(
@@ -1169,9 +1172,9 @@ impl<'a> WriteHolder<IValue, IValue> for IValueKeyHolderWrite<'a> {
         steps: &[WriteStep<'_>],
         start: i64,
         stop: i64,
-    ) -> RedisResult<Vec<Option<usize>>> {
+    ) -> RedisResult<Option<Vec<Option<usize>>>> {
         let root = self.get_value()?.ok_or(RedisError::nonexistent_key())?;
-        arr_trim_walk(root, steps, start, stop)
+        arr_trim_walk(root, steps, start, stop).map(Some)
     }
 }
 
