@@ -2046,9 +2046,9 @@ def testStaticPathEdgeCases(env):
     r.expect('JSON.SET', 'doc', '$', json.dumps({"arr": [1, 2], "a": 1, " a": 2})).ok()
     r.expect('JSON.GET', 'doc', '$.arr[99999999999999999999]').equal('[]')
     r.expect('JSON.GET', 'doc', '$.arr[-99999999999999999999]').equal('[1]')
-    # The parser skips whitespace after an opening quote: `[" a"]` names the key `a`.
-    r.expect('JSON.GET', 'doc', '$[" a"]').equal('[1]')
-    r.expect('JSON.GET', 'doc', "$[' a']").equal('[1]')
+    # Quoted keys preserve the space after the opening quote.
+    r.expect('JSON.GET', 'doc', '$[" a"]').equal('[2]')
+    r.expect('JSON.GET', 'doc', "$[' a']").equal('[2]')
 
 def testRepeatedFilterPathsAcrossEviction(env):
     # Revisit early paths after admitting more distinct paths than the thread cache holds.
