@@ -351,9 +351,9 @@ fn lower_filter_operand(expr: Pair<'_, Rule>) -> Option<FastOperand> {
         Rule::boolean_true => Some(FastOperand::Const(FastConst::Bool(true))),
         Rule::boolean_false => Some(FastOperand::Const(FastConst::Bool(false))),
         Rule::null => Some(FastOperand::Const(FastConst::Null)),
-        Rule::string => Some(
-            FastOperand::Const(FastConst::Str(unescape_string_value(prim).into())),
-        ),
+        Rule::string => Some(FastOperand::Const(FastConst::Str(
+            unescape_string_value(prim).into(),
+        ))),
         // `$` operands, functions, array/object literals: interpreter.
         _ => None,
     }
