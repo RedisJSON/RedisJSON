@@ -1288,3 +1288,118 @@ def test_arrappend_failures_preserve_replica_and_aof():
         env.cmd('DEBUG', 'LOADAOF')
         for key, doc in expected.items():
             env.expect('JSON.GET', key).equal(doc)
+
+
+#: Documents for the one-walk comparison below: every target present (with an
+#: i64::MAX to overflow), some targets missing, and every match blocked.
+ONE_WALK_DOCS = (
+    {"a": {"b": "s", "n": 1, "arr": [1], "big": 9223372036854775807},
+     "o": {"x": {"b": "t", "n": 2.5, "arr": [], "big": 1},
+           "y": {"b": "u", "n": 3, "arr": ["z"], "big": 9223372036854775807}}},
+    {"a": {}, "o": {"x": {"b": "t", "n": 2, "arr": []}, "y": {}}},
+    {"a": 3, "o": {"x": 5, "y": [1]}},
+)
+#: Each path has a `[`, so the reference spelling below can pad it.
+ONE_WALK_PATHS = (
+    '$["a"].b', '$["a"].n', '$["a"].arr', '$["a"].big',
+    '$.o[*].b', '$.o[*].n', '$.o[*].arr', '$.o[*].big', '$.o["x","y"].n',
+    '$["a","a"]', '$["a","a"].n', '$["a","a"].new',
+    '$["a"].new.deep', '$.o[*].new.deep',
+    '.a["b"]', '.a["n"]', '.o[*]["arr"]', '.a["new"].deep',
+    # Deeper than the recursion limit once created.
+    '$["a"].' + '.'.join('d%d' % i for i in range(130)),
+)
+#: The seeded commands and their operands, including ones they reject: a
+#: non-string suffix, a non-number increment, an overflow, an over-deep array.
+ONE_WALK_COMMANDS = (
+    ('JSON.STRAPPEND', '"-x"'),
+    ('JSON.STRAPPEND', '5'),
+    ('JSON.ARRAPPEND', '"z"', '7'),
+    ('JSON.ARRAPPEND', '[' * 126 + ']' * 126),
+    ('JSON.NUMINCRBY', '1'),
+    ('JSON.NUMINCRBY', '"a"'),
+    ('JSON.NUMINCRBY', '9223372036854775807'),
+    # Only index zero seeds; a nonzero index never creates.
+    ('JSON.ARRINSERT', '0', '"z"', '7'),
+    ('JSON.ARRINSERT', '0', '[' * 126 + ']' * 126),
+    ('JSON.ARRINSERT', '-1', '"z"'),
+)
+
+
+def test_seeded_writes_in_one_walk_match_two_phase():
+    """With the config on, a seeded command on a cached same-depth path applies
+    its operation in one walk when no match needs anything created, and seeds
+    the two-phase way otherwise. Either way its reply, the resulting document and
+    its keyspace events must equal those of the first (uncached, two-phase)
+    evaluation. The reference pads the path after its first `[`, with a fresh
+    number of spaces each time, so it is neither cached nor a static path.
+    """
+    env = _env(True)
+    env.skipOnCluster()
+    con = env.getConnection()
+    con.execute_command('CONFIG', 'SET', 'notify-keyspace-events', 'KEA')
+    try:
+        with con.pubsub() as pubsub:
+            pubsub.psubscribe('__keyevent@0__:*')
+            env.assertEqual(pubsub.get_message(timeout=1)['type'], 'psubscribe')
+
+            def events():
+                # The marker's event comes after every event of the command before it.
+                con.execute_command('SET', 'mark{s}', '1')
+                received = []
+                while (msg := pubsub.get_message(timeout=5))['data'] != 'mark{s}':
+                    received.append(msg['channel'].split(':', 1)[1])
+                return received
+
+            def run(key, doc, cmd, path):
+                con.execute_command('JSON.SET', key, '$', json.dumps(doc))
+                events()
+                try:
+                    reply = con.execute_command(cmd[0], key, path, *cmd[1:])
+                except Exception as e:
+                    reply = 'error: ' + str(e)
+                return reply, con.execute_command('JSON.GET', key, '$'), events()
+
+            pad = 0
+            for doc in ONE_WALK_DOCS:
+                for path in ONE_WALK_PATHS:
+                    for cmd in ONE_WALK_COMMANDS:
+                        pad += 1
+                        spelled = path.replace('[', '[' + ' ' * pad, 1)
+                        expected = run('first{s}', doc, cmd, spelled)
+                        for _ in range(3):
+                            run('warm{s}', doc, cmd, path)
+                        got = run('cached{s}', doc, cmd, path)
+                        env.assertEqual(got, expected,
+                                        message=f'{cmd[0]} {path} {cmd[1:]} on {doc}')
+    finally:
+        con.execute_command('CONFIG', 'SET', 'notify-keyspace-events', '')
+        con.execute_command('DEL', 'mark{s}', 'first{s}', 'warm{s}', 'cached{s}')
+
+
+def test_seeded_writes_with_nothing_to_create():
+    """Pinned replies, with the config on, for seeded writes on cached paths whose
+    targets all exist (the one-walk case): the replies of the config off."""
+    env = _env(True)
+    doc = json.dumps({"a": {"n": 1, "s": "x", "l": []}, "b": {"n": 2, "s": "y", "l": [0]}})
+    for path, cmd, reply, after in (
+        ('$[*].n', ('JSON.NUMINCRBY', '1'), '[2,3]', '[2,3]'),
+        ('$["a","a"].n', ('JSON.NUMINCRBY', '1'), '[2,3]', '[3]'),
+        ('$[*].s', ('JSON.STRAPPEND', '"z"'), [2, 2], '["xz","yz"]'),
+        ('$[*].l', ('JSON.ARRAPPEND', '1'), [1, 2], '[[1],[0,1]]'),
+        ('$[*].l', ('JSON.ARRINSERT', '0', '1'), [1, 2], '[[1],[1,0]]'),
+        ('.a["s"]', ('JSON.STRAPPEND', '"z"'), 2, '["xz"]'),
+        ('$[*].s', ('JSON.STRAPPEND', '5'), ERR(''), '["x","y"]'),
+        ('$[*].n', ('JSON.NUMINCRBY', '"a"'), ERR(''), '[1,2]'),
+    ):
+        label = f'{cmd} {path}'
+        for _ in range(4):  # the last evaluation is of the cached path
+            env.cmd('DEL', KEY)
+            env.expect('JSON.SET', KEY, '$', doc).ok()
+            attempt = env.expect(cmd[0], KEY, path, *cmd[1:])
+        if isinstance(reply, Err):
+            attempt.raiseError().contains(reply.fragment)
+        else:
+            attempt.equal(reply)
+        target = (path if path.startswith('$') else '$' + path).replace('["a","a"]', '["a"]')
+        env.assertEqual(env.cmd('JSON.GET', KEY, target), after, message=label)

@@ -8,6 +8,7 @@
  */
 
 pub use ijson::FloatType;
+use json_path::json_path::WriteStep;
 use json_path::select_value::SelectValue;
 use json_path::{compile, json_path::Query};
 use redis_module::key::KeyFlags;
@@ -32,6 +33,14 @@ pub struct AddUpdateInfo {
 pub enum UpdateInfo {
     SUI(SetUpdateInfo),
     AUI(AddUpdateInfo),
+}
+
+/// The arithmetic of JSON.NUMINCRBY, JSON.NUMMULTBY and JSON.NUMPOWBY.
+#[derive(Debug, Clone, Copy)]
+pub enum NumOp {
+    Incr,
+    Mult,
+    Pow,
 }
 
 pub trait ReadHolder<V: SelectValue> {
@@ -76,6 +85,91 @@ pub trait WriteHolder<O: Clone, V: SelectValue> {
     ) -> RedisResult;
     fn arr_trim(&mut self, path: Vec<String>, start: i64, stop: i64) -> RedisResult<usize>;
     fn clear(&mut self, path: Vec<String>) -> RedisResult<usize>;
+
+    // Multi-target forms. Each applies its operation to every node `steps` selects, in
+    // match order, during one walk of the document, and replies per match: `None` for a
+    // match of a type the operation does not take. The operand is decoded at the first
+    // match that takes it. The first error stops the walk and is returned; earlier
+    // matches keep their change, as with the per-path methods called in a loop.
+    //
+    // A holder that does not implement one-walk writes keeps the default, `Ok(None)`:
+    // the command then runs its two-phase path (collect the matching paths, then call
+    // the per-path method on each), exactly as it does with auto-create enabled.
+
+    /// [`WriteHolder::str_append`] on every match.
+    fn str_append_steps(
+        &mut self,
+        _steps: &[WriteStep<'_>],
+        _val: &str,
+    ) -> RedisResult<Option<Vec<Option<usize>>>> {
+        Ok(None)
+    }
+    /// [`WriteHolder::arr_append`] on every match; `operand_depth` is checked once, at the
+    /// first array matched, since every match of `steps` has the same depth.
+    fn arr_append_steps(
+        &mut self,
+        _steps: &[WriteStep<'_>],
+        _args: &[O],
+        _operand_depth: usize,
+    ) -> RedisResult<Option<Vec<Option<usize>>>> {
+        Ok(None)
+    }
+    /// [`WriteHolder::incr_by`] (or `mult_by`, `pow_by`) on every number matched.
+    fn num_op_steps(
+        &mut self,
+        _steps: &[WriteStep<'_>],
+        _num: &str,
+        _op: NumOp,
+    ) -> RedisResult<Option<Vec<Option<Number>>>> {
+        Ok(None)
+    }
+
+    /// [`WriteHolder::bool_toggle`] on every boolean matched: the new value.
+    fn bool_toggle_steps(
+        &mut self,
+        _steps: &[WriteStep<'_>],
+    ) -> RedisResult<Option<Vec<Option<bool>>>> {
+        Ok(None)
+    }
+    /// [`WriteHolder::clear`] on every match that [`crate::commands::clear_takes`] (as
+    /// the match is when the walk reaches it): the number of matches cleared. A
+    /// typed-array element it takes is an error that stops the walk, as `clear` is. The
+    /// caller must not pass steps that can select one position twice (a union): the
+    /// two-phase command filters every match before it clears any.
+    fn clear_steps(&mut self, _steps: &[WriteStep<'_>]) -> RedisResult<Option<usize>> {
+        Ok(None)
+    }
+    /// [`WriteHolder::arr_insert_with_depth`] on every array matched. Every array is
+    /// checked (index, then depth, in match order) before any is changed, as the
+    /// two-phase command validates all its paths first.
+    fn arr_insert_steps(
+        &mut self,
+        _steps: &[WriteStep<'_>],
+        _args: &[O],
+        _index: i64,
+        _operand_depth: usize,
+    ) -> RedisResult<Option<Vec<Option<usize>>>> {
+        Ok(None)
+    }
+    /// [`WriteHolder::arr_pop`] on every array matched: `Some(popped)` per array
+    /// (`Some(None)` for an empty one), `None` for a match that is not an array.
+    fn arr_pop_steps(
+        &mut self,
+        _steps: &[WriteStep<'_>],
+        _index: i64,
+    ) -> RedisResult<Option<Vec<Option<Option<O>>>>> {
+        Ok(None)
+    }
+    /// [`WriteHolder::arr_trim`] on every array matched: the new length.
+    fn arr_trim_steps(
+        &mut self,
+        _steps: &[WriteStep<'_>],
+        _start: i64,
+        _stop: i64,
+    ) -> RedisResult<Option<Vec<Option<usize>>>> {
+        Ok(None)
+    }
+
     fn notify_keyspace_event(&mut self, ctx: &Context, command: &str) -> RedisResult<()>;
 }
 
@@ -172,4 +266,106 @@ pub fn err_bad_object() -> RedisError {
 
 pub fn err_bson_trailing_bytes() -> RedisError {
     RedisError::Str("ERR malformed BSON: unexpected bytes after the document")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ijson::IValue;
+
+    /// A holder that implements only the per-path methods, as a backend written before
+    /// the multi-target forms does. None of them is reached by the calls below.
+    struct PerPathOnly;
+
+    impl WriteHolder<IValue, IValue> for PerPathOnly {
+        fn delete(&mut self) -> RedisResult<()> {
+            unreachable!()
+        }
+        fn get_value(&mut self) -> RedisResult<Option<&mut IValue>> {
+            unreachable!()
+        }
+        fn set_value(&mut self, _: Vec<String>, _: IValue) -> RedisResult<bool> {
+            unreachable!()
+        }
+        fn merge_value(&mut self, _: Vec<String>, _: IValue) -> RedisResult<bool> {
+            unreachable!()
+        }
+        fn dict_add(&mut self, _: Vec<String>, _: &str, _: IValue) -> RedisResult<bool> {
+            unreachable!()
+        }
+        fn delete_path(&mut self, _: Vec<String>) -> RedisResult<bool> {
+            unreachable!()
+        }
+        fn incr_by(&mut self, _: Vec<String>, _: &str) -> RedisResult<Number> {
+            unreachable!()
+        }
+        fn mult_by(&mut self, _: Vec<String>, _: &str) -> RedisResult<Number> {
+            unreachable!()
+        }
+        fn pow_by(&mut self, _: Vec<String>, _: &str) -> RedisResult<Number> {
+            unreachable!()
+        }
+        fn bool_toggle(&mut self, _: Vec<String>) -> RedisResult<bool> {
+            unreachable!()
+        }
+        fn str_append(&mut self, _: Vec<String>, _: String) -> RedisResult<usize> {
+            unreachable!()
+        }
+        fn arr_append(&mut self, _: Vec<String>, _: Vec<IValue>, _: usize) -> RedisResult<usize> {
+            unreachable!()
+        }
+        fn arr_insert(&mut self, _: Vec<String>, _: &[IValue], _: i64) -> RedisResult<usize> {
+            unreachable!()
+        }
+        fn arr_insert_with_depth(
+            &mut self,
+            _: Vec<String>,
+            _: &[IValue],
+            _: i64,
+            _: usize,
+        ) -> RedisResult<usize> {
+            unreachable!()
+        }
+        fn arr_pop<C: FnOnce(Option<&IValue>) -> RedisResult>(
+            &mut self,
+            _: Vec<String>,
+            _: i64,
+            _: C,
+        ) -> RedisResult {
+            unreachable!()
+        }
+        fn arr_trim(&mut self, _: Vec<String>, _: i64, _: i64) -> RedisResult<usize> {
+            unreachable!()
+        }
+        fn clear(&mut self, _: Vec<String>) -> RedisResult<usize> {
+            unreachable!()
+        }
+        fn notify_keyspace_event(&mut self, _: &Context, _: &str) -> RedisResult<()> {
+            unreachable!()
+        }
+    }
+
+    /// The default multi-target methods touch nothing and report that they did not run,
+    /// so a command on such a holder takes its two-phase path.
+    #[test]
+    fn default_multi_target_writes_are_not_handled() {
+        let steps = [WriteStep::Key("a"), WriteStep::All];
+        let mut holder = PerPathOnly;
+        assert!(holder.str_append_steps(&steps, "\"x\"").unwrap().is_none());
+        assert!(holder
+            .arr_append_steps(&steps, &[IValue::NULL], 0)
+            .unwrap()
+            .is_none());
+        for op in [NumOp::Incr, NumOp::Mult, NumOp::Pow] {
+            assert!(holder.num_op_steps(&steps, "1", op).unwrap().is_none());
+        }
+        assert!(holder.bool_toggle_steps(&steps).unwrap().is_none());
+        assert!(holder.clear_steps(&steps).unwrap().is_none());
+        assert!(holder
+            .arr_insert_steps(&steps, &[IValue::NULL], 0, 0)
+            .unwrap()
+            .is_none());
+        assert!(holder.arr_pop_steps(&steps, -1).unwrap().is_none());
+        assert!(holder.arr_trim_steps(&steps, 0, -1).unwrap().is_none());
+    }
 }
