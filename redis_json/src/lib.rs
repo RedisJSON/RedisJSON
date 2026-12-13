@@ -404,6 +404,22 @@ macro_rules! redis_json_module_create {
             $(pre_command_function: $pre_command_function_expr,)?
         }
 
+        unsafe extern "C" fn json_expiration_cron(raw_ctx: *mut rawmod::RedisModuleCtx, _: rawmod::RedisModuleEvent, _: u64, data: *mut c_void) {
+            let ctx = &Context::new(raw_ctx);
+            // SAFETY: the CronLoop v1 subscription supplies RedisModuleCronLoopV1 for this call.
+            let hz = unsafe { (*data.cast::<rawmod::RedisModuleCronLoopV1>()).hz };
+            $crate::path_expiration::active::cycle(ctx, hz, |key| {
+                $($pre_command_function_expr(ctx, &Vec::new())?;)?
+                run_on_manager!(
+                    get_manage: {
+                        $( $condition => $manager_ident { $($field: $value),* } ),*
+                        _ => $default_manager
+                    },
+                    run: |mngr| $crate::path_expiration::sweep(&mngr, ctx, key),
+                )
+            });
+        }
+
         fn initialize(ctx: &Context, args: &[RedisString]) -> Status {
             $crate::setup_panic_handler();
 
@@ -422,7 +438,7 @@ macro_rules! redis_json_module_create {
                 return Status::Err;
             }
             ctx.log_notice("Initialized shared string cache, thread safe: true.");
-            if $crate::path_expiration::init(ctx) != Status::Ok || $crate::init_rdb_persistence(ctx) != Status::Ok {
+            if $crate::path_expiration::init(ctx, Some(json_expiration_cron)) != Status::Ok || $crate::init_rdb_persistence(ctx) != Status::Ok {
                 return Status::Err;
             }
             // Mirror Redis core's `hide-user-data-from-log` so our trace logs
@@ -456,6 +472,14 @@ macro_rules! redis_json_module_create {
             info: $info_func,
             configurations: [
                 i64: [[
+                    "json-active-expire-time-percent",
+                    &$crate::path_expiration::active::TIME_PERCENT,
+                    $crate::path_expiration::active::DEFAULT_TIME_PERCENT,
+                    0,
+                    $crate::path_expiration::active::MAX_TIME_PERCENT,
+                    ::redis_module::configuration::ConfigurationFlags::UNPREFIXED,
+                    None
+                ], [
                     "json-rdb-dictionary-max-memory-percent",
                     &$crate::RDB_DICTIONARY_MAX_MEMORY_PERCENT,
                     $crate::DEFAULT_RDB_DICTIONARY_MAX_MEMORY_PERCENT,

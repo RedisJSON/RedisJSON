@@ -8,6 +8,8 @@ use std::collections::{HashMap, HashSet};
 use std::ffi::{c_char, c_int, c_void};
 use std::sync::atomic::{AtomicI32, Ordering};
 
+pub mod active;
+
 pub(crate) const MAX_TIMESTAMP: u64 = (1 << 46) - 1;
 const VERSION: c_int = 1;
 static CLASS: AtomicI32 = AtomicI32::new(-1);
@@ -75,7 +77,7 @@ fn sweep_due(
     entries: &mut Entries,
     now: u64,
     mut delete: impl FnMut(&[String]) -> RedisResult<()>,
-) -> RedisResult<()> {
+) -> RedisResult<usize> {
     let mut processed = 0;
     let result = entries
         .iter()
@@ -86,15 +88,15 @@ fn sweep_due(
             Ok(())
         });
     entries.drain(..processed);
-    result
+    result.map(|()| processed)
 }
 
 fn with_entries<T>(
     ctx: &Context,
     key: &RedisString,
     id: c_int,
-    visit: impl FnOnce(Option<(&mut Entries, RedisKey)>) -> RedisResult<T>,
-) -> RedisResult<T> {
+    visit: impl FnOnce(Option<(&mut Entries, RedisKey)>) -> T,
+) -> T {
     if id < 0 {
         return visit(None);
     }
@@ -111,6 +113,18 @@ fn with_entries<T>(
     visit(entries.map(|entries| (entries, read_key)))
 }
 
+fn now_ms() -> u64 {
+    // SAFETY: the Redis clock API is initialized before the metadata class is registered.
+    unsafe { raw::RedisModule_CachedMicroseconds.unwrap()() as u64 / 1000 }
+}
+
+fn refresh_index(ctx: &Context, key: &RedisString) {
+    let next = with_entries(ctx, key, CLASS.load(Ordering::Relaxed), |metadata| {
+        metadata.and_then(|(entries, _)| entries.first().map(|e| e.deadline_ms))
+    });
+    active::set_next(ctx, key, next);
+}
+
 fn with_due_entries<T>(
     ctx: &Context,
     key: &RedisString,
@@ -121,8 +135,7 @@ fn with_due_entries<T>(
         let Some((entries, read_key)) = metadata else {
             return Ok(None);
         };
-        // SAFETY: the Redis clock API is initialized before the metadata class is registered.
-        let now = unsafe { raw::RedisModule_CachedMicroseconds.unwrap()() } as u64 / 1000;
+        let now = now_ms();
         if entries.first().is_none_or(|entry| entry.deadline_ms > now) {
             return Ok(None);
         }
@@ -149,7 +162,12 @@ pub(crate) fn delete_paths<M: Manager>(
                     .is_some_and(|doc| crate::manager::member_exists(doc, &path))
                 {
                     if holder.delete_path(path.clone())? {
+                        let old = entries[0].deadline_ms;
                         entries.retain(|entry| !entry.path.starts_with(&path));
+                        let next = entries.first().map(|e| e.deadline_ms);
+                        if next != Some(old) {
+                            active::set_next(ctx, key, next);
+                        }
                         deleted += 1;
                     }
                     continue;
@@ -178,41 +196,46 @@ fn literal_path(members: &[String]) -> String {
 
 const REPLAY: ContextFlags = ContextFlags::REPLICATED.union(ContextFlags::LOADING);
 
-pub fn sweep<M: Manager>(manager: &M, ctx: &Context, key: &RedisString) -> RedisResult<()> {
+pub fn sweep<M: Manager>(manager: &M, ctx: &Context, key: &RedisString) -> RedisResult<usize> {
     let id = CLASS.load(Ordering::Relaxed);
-    if id >= 0 && !ctx.get_flags().intersects(ContextFlags::SLAVE | REPLAY) {
-        with_due_entries(ctx, key, id, |entries, now, read_key| {
-            let mut holder = manager.open_key_write(ctx, key.safe_clone(ctx))?;
-            let mut deleted = HashSet::new();
-            let result = sweep_due(entries, now, |path| {
-                if holder.delete_member_path(path)? {
-                    deleted.insert(path.to_vec());
-                    let selector = ctx.create_string(literal_path(path));
-                    if raw::replicate(ctx.get_raw(), "JSON.DEL", &[key, &selector]) != Status::Ok {
-                        return Err(RedisError::Str(
-                            "ERR could not propagate JSON path deletion",
-                        ));
-                    }
-                }
-                Ok(())
-            });
-            if !deleted.is_empty() {
-                if holder
-                    .get_value()?
-                    .is_some_and(|v| v.is_empty() == Some(true))
-                {
-                    drop(read_key);
-                    holder.delete()?;
-                } else {
-                    entries.retain(|entry| {
-                        !(1..entry.path.len()).any(|n| deleted.contains(&entry.path[..n]))
-                    });
+    if id < 0 || ctx.get_flags().intersects(ContextFlags::SLAVE | REPLAY) {
+        return Ok(0);
+    }
+    let result = with_due_entries(ctx, key, id, |entries, now, read_key| {
+        let mut holder = manager.open_key_write(ctx, key.safe_clone(ctx))?;
+        let mut deleted = HashSet::new();
+        let result = sweep_due(entries, now, |path| {
+            if holder.delete_member_path(path)? {
+                deleted.insert(path.to_vec());
+                let selector =
+                    RedisString::create_from_slice(ctx.get_raw(), literal_path(path).as_bytes());
+                if raw::replicate(ctx.get_raw(), "JSON.DEL", &[key, &selector]) != Status::Ok {
+                    return Err(RedisError::Str(
+                        "ERR could not propagate JSON path deletion",
+                    ));
                 }
             }
-            result
-        })?;
+            Ok(())
+        });
+        if !deleted.is_empty() {
+            if holder
+                .get_value()?
+                .is_some_and(|v| v.is_empty() == Some(true))
+            {
+                drop(read_key);
+                holder.delete()?;
+            } else {
+                entries.retain(|entry| {
+                    !(1..entry.path.len()).any(|n| deleted.contains(&entry.path[..n]))
+                });
+            }
+        }
+        result
+    });
+    if !matches!(result, Ok(None)) {
+        refresh_index(ctx, key);
     }
-    Ok(())
+    Ok(result?.unwrap_or(0))
 }
 
 pub(crate) fn visible_object<M: Manager>(
@@ -312,10 +335,12 @@ pub(crate) fn apply(
     let mut fresh = Entries::new();
     // SAFETY: this class stores only boxed Entries; the command holds the Redis lock and sole mutable access.
     let entries = unsafe { (slot as *mut Entries).as_mut() }.unwrap_or(&mut fresh);
+    let old = entries.first().map(|e| e.deadline_ms);
     let replies = paths
         .into_iter()
         .map(|path| path.map_or(-2, |p| i64::from(set(entries, timestamp, p, cond))))
         .collect();
+    let next = entries.first().map(|e| e.deadline_ms);
     if !fresh.is_empty() {
         let ptr = Box::into_raw(Box::new(fresh));
         // SAFETY: Redis takes ownership on success; there are no outstanding borrows of the key.
@@ -328,6 +353,9 @@ pub(crate) fn apply(
                 "ERR could not attach path expiration metadata",
             ));
         }
+    }
+    if old != next {
+        active::set_next(ctx, key, next);
     }
     Ok(replies)
 }
@@ -363,6 +391,7 @@ unsafe extern "C" fn load(io: *mut raw::RedisModuleIO, slot: *mut u64, version: 
     if entries.is_empty() {
         return 0;
     }
+    // TODO(MOD-20230): Index the installed key after RDB load or RESTORE, when its name is known.
     // SAFETY: Redis supplies the out-slot and takes ownership on a return value of 1.
     unsafe { *slot = Box::into_raw(Box::new(entries)) as u64 };
     1
@@ -392,7 +421,7 @@ unsafe extern "C" fn copy(_: *mut raw::RedisModuleKeyOptCtx, slot: *mut u64) -> 
     1
 }
 
-pub fn init(ctx: &Context) -> Status {
+pub fn init(ctx: &Context, cron: raw::RedisModuleEventCallback) -> Status {
     // SAFETY: during module initialization Redis has populated the optional API table; it copies the config.
     unsafe {
         let Some(create) = raw::RedisModule_CreateKeyMetaClass else {
@@ -402,9 +431,11 @@ pub fn init(ctx: &Context) -> Status {
             version: raw::REDISMODULE_KEY_META_VERSION.into(),
             flags: 1 << raw::REDISMODULE_META_ALLOW_IGNORE,
             reset_value: 0,
+            // TODO(MOD-20230): Index COPY's destination; transfer the entry on RENAME or MOVE.
             copy: Some(copy),
             rename: None,
             move_: None,
+            // TODO(MOD-20230): Remove the entry on logical unlink/overwrite, not background free.
             unlink: None,
             free: Some(free),
             rdb_load: Some(load),
@@ -420,7 +451,12 @@ pub fn init(ctx: &Context) -> Status {
         }
         CLASS.store(id, Ordering::Relaxed);
     }
-    Status::Ok
+    // TODO(MOD-20230): Clear or exchange DB indexes on flush, swap and full resync.
+    let event = raw::RedisModuleEvent {
+        id: raw::REDISMODULE_EVENT_CRON_LOOP,
+        dataver: 1,
+    };
+    raw::subscribe_to_server_event(ctx.get_raw(), event, cron)
 }
 
 #[cfg(test)]

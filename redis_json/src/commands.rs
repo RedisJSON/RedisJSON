@@ -1469,6 +1469,7 @@ pub fn json_del_command_impl<M: Manager>(
             .unwrap_or(false);
         if is_empty || path == JSON_ROOT_PATH {
             redis_key.delete()?;
+            crate::path_expiration::active::set_next(ctx, &key, None);
         }
         redis_key.notify_keyspace_event(ctx, "json.del")?;
         manager.apply_changes(ctx);

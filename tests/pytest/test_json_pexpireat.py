@@ -1,3 +1,5 @@
+from time import monotonic, sleep
+
 from RLTest import Env
 
 from common import server_version_is_less_than
@@ -6,6 +8,11 @@ from docs_utils import _extract_docs_for_command, _kv_list_to_dict
 
 CMD = 'JSON.PEXPIREAT'
 FUTURE = 4102444800000
+TIME_PERCENT = 'json-active-expire-time-percent'
+
+
+def _lazy_only_env():
+    return Env(decodeResponses=True, moduleArgs=f'{TIME_PERCENT} 0')
 
 
 def test_json_pexpireat_compared_to_hash():
@@ -116,8 +123,82 @@ def test_json_del_does_not_confuse_array_indices_with_member_deadlines():
     env.expect(CMD, 'doc', FUTURE, 'XX', 'PATHS', 1, "$.a['0']").equal([1])
 
 
-def test_lazy_expiration_sweeps_due_siblings_and_keeps_future_deadlines():
+def _wait_for_active_deletion(env, conn, key):
+    end = monotonic() + 3
+    while conn.exists(key) and monotonic() < end:
+        sleep(0.02)
+    env.assertEqual(conn.exists(key), 0)
+
+
+def test_active_expiration_deletes_an_untouched_key():
     env = Env(decodeResponses=True)
+    env.skipOnVersionSmaller('8.6')
+    key = b'doc\x00\xff'
+    conn = env.getClusterConnectionIfNeeded()
+    env.expect('JSON.SET', key, '$', r'{"a":1,"b\u0000":2}').ok()
+    env.expect(CMD, key, FUTURE, 'PATHS', 1, '$.a').equal([1])
+    if env.useSlaves and not env.isCluster():
+        env.assertEqual(conn.execute_command('WAIT', 1, 10000), 1)
+        env.assertEqual(env.getSlaveConnection().exists(key), 1)
+    env.expect(CMD, key, 0, 'PATHS', 2, '$.a', "$['b\x00']").equal([1, 1])
+    _wait_for_active_deletion(env, conn, key)
+    if env.useSlaves and not env.isCluster():
+        _wait_for_active_deletion(env, env.getSlaveConnection(), key)
+    if env.useAof and not env.isCluster():
+        original = conn.config_get(TIME_PERCENT)[TIME_PERCENT]
+        conn.config_set(TIME_PERCENT, 0)
+        try:
+            env.expect('DEBUG', 'LOADAOF').ok()
+            env.expect('EXISTS', key).equal(0)
+        finally:
+            conn.config_set(TIME_PERCENT, original)
+
+
+def test_active_expiration_resumes_in_each_db():
+    env = _lazy_only_env()
+    if env.isCluster():
+        env.skip()
+    env.skipOnVersionSmaller('8.6')
+    with env.getConnection().client() as conn:
+        try:
+            for db in (0, 1):
+                conn.select(db)
+                conn.execute_command('JSON.SET', 'doc', '$', '{"a":1}')
+                env.assertEqual(conn.execute_command(CMD, 'doc', 0, 'PATHS', 1, '$.a'), [1])
+            sleep(0.3)
+            for db in (0, 1):
+                conn.select(db)
+                env.assertEqual(conn.exists('doc'), 1)
+            conn.config_set(TIME_PERCENT, 5)
+            for db in (0, 1):
+                conn.select(db)
+                _wait_for_active_deletion(env, conn, 'doc')
+        finally:
+            conn.select(0)
+            conn.config_set(TIME_PERCENT, 0)
+
+
+def test_active_expiration_does_not_delete_replica_local_deadlines():
+    env = Env(decodeResponses=True)
+    if not env.useSlaves or env.isCluster():
+        env.skip()
+    env.skipOnVersionSmaller('8.6')
+    primary, replica = env.getConnection(), env.getSlaveConnection()
+    primary.execute_command('JSON.SET', 'local', '$', '{"a":1}')
+    env.assertEqual(primary.execute_command('WAIT', 1, 10000), 1)
+    original = replica.config_get('replica-read-only')['replica-read-only']
+    replica.config_set('replica-read-only', 'no')
+    try:
+        env.assertEqual(replica.execute_command(CMD, 'local', 0, 'PATHS', 1, '$.a'), [1])
+        sleep(0.4)
+        env.assertEqual(replica.exists('local'), 1)
+        env.assertEqual(replica.execute_command('JSON.OBJLEN', 'local'), 1)
+    finally:
+        replica.config_set('replica-read-only', original)
+
+
+def test_lazy_expiration_sweeps_due_siblings_and_keeps_future_deadlines():
+    env = _lazy_only_env()
     env.skipOnVersionSmaller('8.6')
     env.expect('JSON.SET', 'doc', '$', '{"a":1,"b.c":2,"keep":3}').ok()
     env.expect(CMD, 'doc', FUTURE, 'PATHS', 1, '$.keep').equal([1])
@@ -129,7 +210,7 @@ def test_lazy_expiration_sweeps_due_siblings_and_keeps_future_deadlines():
 
 
 def test_lazy_expiration_deletes_key_only_when_sweep_empties_root():
-    env = Env(decodeResponses=True)
+    env = _lazy_only_env()
     env.skipOnVersionSmaller('8.6')
     env.expect('JSON.SET', 'doc', '$', '{"a":{"b":1}}').ok()
     env.expect(CMD, 'doc', 0, 'PATHS', 1, '$.a.b').equal([1])
@@ -145,7 +226,7 @@ def test_lazy_expiration_deletes_key_only_when_sweep_empties_root():
 
 
 def test_lazy_expiration_precedes_single_key_commands():
-    env = Env(decodeResponses=True)
+    env = _lazy_only_env()
     env.skipOnVersionSmaller('8.6')
     for command, reply in [
         (('JSON.SET', 'doc', '$.a', '2', 'NX'), 'OK'),
@@ -159,7 +240,7 @@ def test_lazy_expiration_precedes_single_key_commands():
 
 
 def test_lazy_expiration_skips_multikey_commands_and_only_deletes_object_members():
-    env = Env(decodeResponses=True)
+    env = _lazy_only_env()
     env.skipOnVersionSmaller('8.6')
     env.expect('JSON.SET', 'doc', '$', '{"a":{"0":0},"due":1}').ok()
     env.expect(CMD, 'doc', 0, 'PATHS', 2, "$.a['0']", '$.due').equal([1, 1])
@@ -209,7 +290,7 @@ def test_replica_reads_hide_expired_members_without_sweeping():
 
 
 def test_expiring_parent_forgets_future_descendant_deadline():
-    env = Env(decodeResponses=True)
+    env = _lazy_only_env()
     env.skipOnVersionSmaller('8.6')
     env.expect('JSON.SET', 'doc', '$', '{"a":{"b":1},"keep":0}').ok()
     env.expect(CMD, 'doc', FUTURE, 'PATHS', 1, '$.a.b').equal([1])
@@ -219,7 +300,7 @@ def test_expiring_parent_forgets_future_descendant_deadline():
 
 
 def test_lazy_deletion_replicates_only_actual_member_removals():
-    env = Env(decodeResponses=True)
+    env = _lazy_only_env()
     if not env.useSlaves or env.isCluster():
         env.skip()
     env.skipOnVersionSmaller('8.6')
@@ -245,7 +326,7 @@ def test_lazy_deletion_replicates_only_actual_member_removals():
 
 
 def test_lazy_deletion_aof_replay_preserves_order():
-    env = Env(decodeResponses=True)
+    env = _lazy_only_env()
     if not env.useAof or env.isCluster():
         env.skip()
     env.skipOnVersionSmaller('8.6')
