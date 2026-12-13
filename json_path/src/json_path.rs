@@ -531,9 +531,7 @@ fn build_literal(pair: Pair<Rule>) -> Value {
                 Value::Null
             }
         }
-        Rule::string => {
-            Value::String(unescape_string_value(pair).into_owned())
-        }
+        Rule::string => Value::String(unescape_string_value(pair).into_owned()),
         Rule::boolean_true => Value::Bool(true),
         Rule::boolean_false => Value::Bool(false),
         Rule::null => Value::Null,
@@ -2581,12 +2579,10 @@ impl<'i, UPTG: UserPathTrackerGenerator> PathCalculator<'i, UPTG> {
                 }
                 eval_function(name, args, &mut calc_data.caches.borrow_mut().regex)
             }
-            Rule::string => {
-                match unescape_string_value(term) {
-                    Cow::Borrowed(s) => TermEvaluationResult::Str(s),
-                    Cow::Owned(s) => TermEvaluationResult::String(s),
-                }
-            }
+            Rule::string => match unescape_string_value(term) {
+                Cow::Borrowed(s) => TermEvaluationResult::Str(s),
+                Cow::Owned(s) => TermEvaluationResult::String(s),
+            },
             Rule::from_current => match term.into_inner().next() {
                 Some(term) => {
                     let mut calc_data =
