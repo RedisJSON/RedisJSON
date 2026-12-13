@@ -80,8 +80,9 @@ use crate::commands::prepare_paths_for_updating;
 use crate::commands::prepare_typed_paths_for_updating;
 use crate::key_value::KeyValue;
 use crate::manager::{
-    compile_readonly, err_invalid_path, err_json, err_projection_readonly,
-    err_recursion_limit_exceeded, Manager, SetUpdateInfo, UpdateInfo, WriteHolder,
+    compile_readonly, err_copy_target_not_found, err_invalid_path, err_json,
+    err_projection_readonly, err_recursion_limit_exceeded, Manager, SetUpdateInfo, UpdateInfo,
+    WriteHolder,
 };
 use crate::redisjson::{Format, Path, SetOptions, JSON_ROOT_PATH};
 
@@ -311,7 +312,9 @@ pub(crate) fn prepare_copy<M: Manager>(
         match update {
             UpdateInfo::SUI(update) => {
                 // SET already pruned overlaps; skipping a parent must not restore its children.
-                let index = match_order[&update.path];
+                let index = *match_order
+                    .get(&update.path)
+                    .ok_or_else(err_copy_target_not_found)?;
                 let is_source = source_location
                     .is_some_and(|source| update.path.clone().to_string_path() == source);
                 if !is_source && seen.insert(index) {
@@ -331,7 +334,9 @@ pub(crate) fn prepare_copy<M: Manager>(
                 destination
                     .elements
                     .push(PTrackerElement::Key(update.key.clone()));
-                let index = match_order[&destination];
+                let index = *match_order
+                    .get(&destination)
+                    .ok_or_else(err_copy_target_not_found)?;
                 if !seen.insert(index) {
                     continue;
                 }
@@ -359,15 +364,17 @@ pub(crate) fn prepare_copy<M: Manager>(
             // Canonicalize duplicates to the first match; retain only indices.
             let mut seen = HashSet::new();
             for index in &mut destination_indices {
-                *index = match_order[&trackers[*index]];
+                *index = *match_order
+                    .get(&trackers[*index])
+                    .ok_or_else(err_copy_target_not_found)?;
             }
             destination_indices.retain(|index| seen.insert(*index));
-            CopyCreation {
+            Ok(CopyCreation {
                 addition,
                 destination_indices,
-            }
+            })
         })
-        .collect();
+        .collect::<RedisResult<Vec<_>>>()?;
     Ok(CopyPlan {
         trackers,
         replacement_indices,

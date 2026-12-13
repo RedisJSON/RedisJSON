@@ -206,3 +206,8 @@ pub fn err_copy_source_path() -> RedisError {
 pub fn err_copy_multiple_source_matches() -> RedisError {
     RedisError::Str("ERR source path must match exactly one value")
 }
+
+/// A prepared COPY target must belong to its original match list.
+pub fn err_copy_target_not_found() -> RedisError {
+    RedisError::Str("ERR internal JSON.COPY error: prepared target not found in matches")
+}
