@@ -41,7 +41,7 @@ use crate::commands::{
     json_arr_append_command_impl, json_arr_index_command_impl, json_arr_insert_command_impl,
     json_arr_len_command_impl, json_arr_pop_command_impl, json_arr_trim_command_impl,
     json_bool_toggle_command_impl, json_clear_command_impl, json_copy_command_impl,
-    json_debug_command_impl, json_del_command_impl, json_exist_command_impl, json_get_command_impl,
+    json_count_command_impl, json_debug_command_impl, json_del_command_impl, json_get_command_impl,
     json_merge_command_impl, json_mget_command_impl, json_mset_command_impl,
     json_num_incrby_command_impl, json_num_multby_command_impl, json_num_powby_command_impl,
     json_obj_keys_command_impl, json_obj_len_command_impl, json_path_command_impl,
@@ -243,9 +243,9 @@ macro_rules! redis_json_module_create {
             }
         );
 
-        json_exist_command!(
-            pub fn json_exist(ctx: &Context, args: Vec<RedisString>) -> RedisResult {
-                json_command!(json_exist_command_impl)(ctx, args)
+        json_count_command!(
+            pub fn json_count(ctx: &Context, args: Vec<RedisString>) -> RedisResult {
+                json_command!(json_count_command_impl)(ctx, args)
             }
         );
 
