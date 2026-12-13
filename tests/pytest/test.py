@@ -2274,6 +2274,49 @@ def testRepeatedMultiTargetWritesMatchFirstEvaluation(env):
             env.assertEqual(got, expected, message=f'{cmd[0]} {path} {cmd[1:]}')
 
 
+def testMultiTargetWritesPastTypedArrayElementsKeepStorage(env):
+    # A numeric array is stored packed (typed). A path that continues past one of its
+    # elements selects nothing, and the write must leave the array packed: the one-walk
+    # form must not convert it to an array of values on the way. JSON.DEBUG MEMORY tells
+    # the two apart (a packed [1,2,3] is smaller than the same array of values).
+    doc = {"t": [1, 2, 3], "f": [1.5, -2.5], "n": [[1, 2], [3, 4]], "h": [1, "s", [5, 6]]}
+    packed = ['$.t', '$.f', '$.n[*]', '$.h[2]']
+    paths = [
+        '$.t[*].x', '$.t[0].x', '$.t[0,1].x', '$.t[0:2].x', '$.t[-1][0]', '$.t[*][*]',
+        '$.f[*][0]', '$.n[*][*].x', '$.n[0][1].x', '$.n[*][0,1][*]', '$.h[*][*].x',
+        '$.h[2][::1].x', '$[*][*].x',
+    ]
+    commands = [
+        ('JSON.STRAPPEND', '"-x"'),
+        ('JSON.ARRAPPEND', '7'),
+        ('JSON.NUMMULTBY', '2'),
+        ('JSON.NUMINCRBY', '1'),
+    ]
+
+    def memory(key):
+        return [env.cmd('JSON.DEBUG', 'MEMORY', key, path) for path in packed]
+
+    env.expect('JSON.SET', 'fresh', '$', json.dumps(doc)).ok()
+    fresh = (env.cmd('JSON.GET', 'fresh', '$'), memory('fresh'))
+
+    def run(key, cmd, path):
+        env.expect('JSON.SET', key, '$', json.dumps(doc)).ok()
+        reply = env.cmd(cmd[0], key, path, *cmd[1:])
+        return reply, env.cmd('JSON.GET', key, '$'), memory(key)
+
+    pad = 0
+    for path in paths:
+        for cmd in commands:
+            pad += 1
+            spelled = path.replace('[', '[' + ' ' * pad, 1)
+            expected = run('first', cmd, spelled)
+            env.assertEqual(expected[1:], fresh, message=f'first {cmd[0]} {path}')
+            for _ in range(3):
+                run('warm', cmd, path)
+            got = run('cached', cmd, path)
+            env.assertEqual(got, expected, message=f'{cmd[0]} {path}')
+
+
 def testFilterFunctions(env):
     # Test RFC 9535 filter functions: length, count, value, match, search
     r = env
