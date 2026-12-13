@@ -52,11 +52,12 @@ pub trait WriteHolder<O: Clone, V: SelectValue> {
     fn merge_value(&mut self, path: Vec<String>, v: O) -> RedisResult<bool>;
     fn dict_add(&mut self, path: Vec<String>, key: &str, v: O) -> RedisResult<bool>;
     fn delete_path(&mut self, path: Vec<String>) -> RedisResult<bool>;
-    fn delete_member_path(&mut self, path: &[String]) -> RedisResult<()> {
+    fn delete_member_path(&mut self, path: &[String]) -> RedisResult<bool> {
         if self.get_value()?.is_some_and(|v| member_exists(v, path)) {
-            self.delete_path(path.to_vec())?;
+            self.delete_path(path.to_vec())
+        } else {
+            Ok(false)
         }
-        Ok(())
     }
     fn incr_by(&mut self, path: Vec<String>, num: &str) -> RedisResult<Number>;
     fn mult_by(&mut self, path: Vec<String>, num: &str) -> RedisResult<Number>;

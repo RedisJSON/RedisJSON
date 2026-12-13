@@ -469,11 +469,11 @@ impl<'a> WriteHolder<IValue, IValue> for IValueKeyHolderWrite<'a> {
         Ok(remove(path, root))
     }
 
-    fn delete_member_path(&mut self, path: &[String]) -> RedisResult<()> {
-        if let Some(root) = self.get_value()? {
-            remove_member_path(root, path);
-        }
-        Ok(())
+    fn delete_member_path(&mut self, path: &[String]) -> RedisResult<bool> {
+        Ok(self
+            .get_value()?
+            .and_then(|root| remove_member_path(root, path))
+            .is_some())
     }
 
     fn incr_by(&mut self, path: Vec<String>, num: &str) -> RedisResult<Number> {

@@ -161,6 +161,21 @@ pub(crate) fn delete_paths<M: Manager>(
     })
 }
 
+fn literal_path(members: &[String]) -> String {
+    let mut path = String::from("$");
+    for name in members {
+        path.push_str("['");
+        for ch in name.chars() {
+            if matches!(ch, '\\' | '\'') {
+                path.push('\\');
+            }
+            path.push(ch);
+        }
+        path.push_str("']");
+    }
+    path
+}
+
 const REPLAY: ContextFlags = ContextFlags::REPLICATED.union(ContextFlags::LOADING);
 
 pub fn sweep<M: Manager>(manager: &M, ctx: &Context, key: &RedisString) -> RedisResult<()> {
@@ -168,19 +183,33 @@ pub fn sweep<M: Manager>(manager: &M, ctx: &Context, key: &RedisString) -> Redis
     if id >= 0 && !ctx.get_flags().intersects(ContextFlags::SLAVE | REPLAY) {
         with_due_entries(ctx, key, id, |entries, now, read_key| {
             let mut holder = manager.open_key_write(ctx, key.safe_clone(ctx))?;
-            let was_nonempty = holder
-                .get_value()?
-                .is_some_and(|v| v.is_empty() == Some(false));
-            sweep_due(entries, now, |path| holder.delete_member_path(path))?;
-            if was_nonempty
-                && holder
+            let mut deleted = HashSet::new();
+            let result = sweep_due(entries, now, |path| {
+                if holder.delete_member_path(path)? {
+                    deleted.insert(path.to_vec());
+                    let selector = ctx.create_string(literal_path(path));
+                    if raw::replicate(ctx.get_raw(), "JSON.DEL", &[key, &selector]) != Status::Ok {
+                        return Err(RedisError::Str(
+                            "ERR could not propagate JSON path deletion",
+                        ));
+                    }
+                }
+                Ok(())
+            });
+            if !deleted.is_empty() {
+                if holder
                     .get_value()?
                     .is_some_and(|v| v.is_empty() == Some(true))
-            {
-                drop(read_key);
-                holder.delete()?;
+                {
+                    drop(read_key);
+                    holder.delete()?;
+                } else {
+                    entries.retain(|entry| {
+                        !(1..entry.path.len()).any(|n| deleted.contains(&entry.path[..n]))
+                    });
+                }
             }
-            Ok(())
+            result
         })?;
     }
     Ok(())

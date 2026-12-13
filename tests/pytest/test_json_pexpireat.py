@@ -208,6 +208,59 @@ def test_replica_reads_hide_expired_members_without_sweeping():
         replica.config_set('replica-read-only', original)
 
 
+def test_expiring_parent_forgets_future_descendant_deadline():
+    env = Env(decodeResponses=True)
+    env.skipOnVersionSmaller('8.6')
+    env.expect('JSON.SET', 'doc', '$', '{"a":{"b":1},"keep":0}').ok()
+    env.expect(CMD, 'doc', FUTURE, 'PATHS', 1, '$.a.b').equal([1])
+    env.expect(CMD, 'doc', 0, 'PATHS', 1, '$.a').equal([1])
+    env.expect('JSON.SET', 'doc', '$.a', '{"b":2}', 'NX').ok()
+    env.expect(CMD, 'doc', FUTURE, 'XX', 'PATHS', 1, '$.a.b').equal([0])
+
+
+def test_lazy_deletion_replicates_only_actual_member_removals():
+    env = Env(decodeResponses=True)
+    if not env.useSlaves or env.isCluster():
+        env.skip()
+    env.skipOnVersionSmaller('8.6')
+    primary, replica = env.getConnection(), env.getSlaveConnection()
+    key = 'expiry'
+    path = r"$['a.b\'c\\d']"
+    primary.execute_command('JSON.SET', key, '$', r'''{"a.b'c\\d":1,"stale":2}''')
+    env.assertEqual(primary.execute_command(CMD, key, 0, 'PATHS', 2, path, '$.stale'), [1, 1])
+    primary.execute_command('JSON.MSET', key, '$', r'''{"a.b'c\\d":1}''')
+    env.assertEqual(primary.execute_command('WAIT', 1, 10000), 1)
+    original = replica.config_get('replica-read-only')['replica-read-only']
+    replica.config_set('replica-read-only', 'no')
+    try:
+        replica.execute_command('JSON.SET', key, '$.stale', '3')
+        env.assertEqual(replica.execute_command(CMD, key, FUTURE, 'XX', 'PATHS', 2, path, '$.stale'), [1, 1])
+        env.assertEqual(primary.execute_command('JSON.GET', key), None)
+        env.assertEqual(primary.execute_command('WAIT', 1, 10000), 1)
+        env.assertEqual(replica.execute_command('JSON.GET', key), '{"stale":3}')
+        replica.execute_command('JSON.SET', key, path, '4')
+        env.assertEqual(replica.execute_command(CMD, key, FUTURE, 'XX', 'PATHS', 1, path), [0])
+    finally:
+        replica.config_set('replica-read-only', original)
+
+
+def test_lazy_deletion_aof_replay_preserves_order():
+    env = Env(decodeResponses=True)
+    if not env.useAof or env.isCluster():
+        env.skip()
+    env.skipOnVersionSmaller('8.6')
+    env.expect('JSON.SET', 'gone', '$', '{"last":1}').ok()
+    env.expect(CMD, 'gone', 0, 'PATHS', 1, '$.last').equal([1])
+    env.expect('JSON.GET', 'gone').equal(None)
+    env.expect('JSON.SET', 'doc', '$', '{"a.b":1,"a":{"b":2}}').ok()
+    env.expect(CMD, 'doc', 0, 'PATHS', 1, "$['a.b']").equal([1])
+    env.expect('JSON.SET', 'doc', "$['a.b']", '3', 'NX').ok()
+    env.expect('DEBUG', 'LOADAOF').ok()
+    env.expect('EXISTS', 'gone').equal(0)
+    env.expect('JSON.MGET', 'doc', "$['a.b']").equal(['[3]'])
+    env.expect('JSON.MGET', 'doc', '$.a.b').equal(['[2]'])
+
+
 def test_json_pexpireat_invalid_arguments():
     env = Env(decodeResponses=True)
     for timestamp in (-1, 70368744177664, '1.5', 'not-an-integer'):
