@@ -470,7 +470,8 @@ impl std::fmt::Display for Rule {
 
 fn unescape_string_value<'a>(pair: Pair<'a, Rule>) -> Cow<'a, str> {
     let s = pair.as_str();
-    let s = &s[1..s.len() - 1];
+    let s = s.strip_prefix(['\'', '"']).expect("opening quote");
+    let s = s.strip_suffix(['\'', '"']).expect("closing quote");
     match pair.as_rule() {
         Rule::string_value => Cow::Borrowed(s),
         Rule::string_value_escape_1 => Cow::Owned(s.replace("\\\\", "\\").replace("\\\"", "\"")),
