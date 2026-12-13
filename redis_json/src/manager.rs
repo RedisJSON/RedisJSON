@@ -9,7 +9,10 @@
 
 pub use ijson::FloatType;
 use json_path::select_value::SelectValue;
-use json_path::{compile, json_path::Query};
+use json_path::{
+    compile,
+    json_path::{PTracker, Query, UserPathTracker},
+};
 use redis_module::key::KeyFlags;
 use serde_json::Number;
 use std::borrow::Borrow;
@@ -20,18 +23,32 @@ use redis_module::{Context, RedisResult, RedisString};
 
 use crate::Format;
 
-pub struct SetUpdateInfo {
-    pub path: Vec<String>,
+pub struct SetUpdateInfo<P = Vec<String>> {
+    pub path: P,
 }
 
-pub struct AddUpdateInfo {
-    pub path: Vec<String>,
+pub struct AddUpdateInfo<P = Vec<String>> {
+    pub path: P,
     pub key: String,
 }
 
-pub enum UpdateInfo {
-    SUI(SetUpdateInfo),
-    AUI(AddUpdateInfo),
+pub enum UpdateInfo<P = Vec<String>> {
+    SUI(SetUpdateInfo<P>),
+    AUI(AddUpdateInfo<P>),
+}
+
+impl UpdateInfo<PTracker> {
+    pub(crate) fn into_concrete(self) -> UpdateInfo {
+        match self {
+            Self::SUI(update) => UpdateInfo::SUI(SetUpdateInfo {
+                path: update.path.to_string_path(),
+            }),
+            Self::AUI(update) => UpdateInfo::AUI(AddUpdateInfo {
+                path: update.path.to_string_path(),
+                key: update.key,
+            }),
+        }
+    }
 }
 
 pub trait ReadHolder<V: SelectValue> {
@@ -128,6 +145,10 @@ pub fn err_json(expected_value: &'static str) -> RedisError {
     ))
 }
 
+pub fn err_syntax() -> RedisError {
+    RedisError::Str("ERR syntax error")
+}
+
 pub fn err_invalid_path() -> RedisError {
     RedisError::Str("ERR Path does not exist")
 }
@@ -172,4 +193,21 @@ pub fn err_bad_object() -> RedisError {
 
 pub fn err_bson_trailing_bytes() -> RedisError {
     RedisError::Str("ERR malformed BSON: unexpected bytes after the document")
+}
+
+pub fn err_copy_source_key() -> RedisError {
+    RedisError::Str("ERR source key does not exist")
+}
+
+pub fn err_copy_source_path() -> RedisError {
+    RedisError::Str("ERR source path does not exist")
+}
+
+pub fn err_copy_multiple_source_matches() -> RedisError {
+    RedisError::Str("ERR source path must match exactly one value")
+}
+
+/// A prepared COPY target must belong to its original match list.
+pub fn err_copy_target_not_found() -> RedisError {
+    RedisError::Str("ERR internal JSON.COPY error: prepared target not found in matches")
 }
