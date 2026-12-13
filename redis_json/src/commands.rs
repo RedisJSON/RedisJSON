@@ -28,6 +28,7 @@ use std::borrow::Borrow;
 use std::cmp::Ordering;
 use std::collections::{BTreeSet, HashSet};
 use std::mem;
+use std::ops::ControlFlow;
 use std::str::FromStr;
 
 use json_path::{
@@ -519,7 +520,10 @@ pub fn json_copy_command_impl<M: Manager>(
     }
     let source_path = Path::new(source_path_arg.try_as_str()?);
     let destination_path = Path::new(destination_path_arg.try_as_str()?);
-    let source_query = compile_copy_path(&source_path)?;
+    let source_query = compile(source_path.get_path())?;
+    if source_query.is_projection() {
+        return Err(err_projection_readonly());
+    }
     let destination_query = compile_copy_path(&destination_path)?;
     let same_key = source_key == destination_key;
     // Detach the selected value and close the source handle before opening a
@@ -529,10 +533,18 @@ pub fn json_copy_command_impl<M: Manager>(
         let doc = source
             .get_value()?
             .ok_or_else(crate::manager::err_copy_source_key)?;
-        let selected = calc_once_with_paths(source_query, doc)
-            .into_iter()
-            .next()
-            .ok_or_else(crate::manager::err_copy_source_path)?;
+        let mut selected = None;
+        let selection = json_path::visit_once_with_paths(source_query, doc, |matched| {
+            if selected.is_some() {
+                return ControlFlow::Break(());
+            }
+            selected = Some(matched);
+            ControlFlow::Continue(())
+        });
+        if selection.is_break() {
+            return Err(crate::manager::err_copy_multiple_source_matches());
+        }
+        let selected = selected.ok_or_else(crate::manager::err_copy_source_path)?;
         (
             manager.clone_value(&selected.res),
             selected.path_tracker.unwrap().to_string_path(),

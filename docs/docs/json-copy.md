@@ -8,11 +8,16 @@ Copies one stored JSON value to one destination location. The source and
 destination may be in the same key or different keys. In Redis Cluster, both
 keys must belong to the same hash slot.
 
-Both paths are required and must identify a single explicit location. Object
+Both paths are required. The source may be a static path or a query, but must
+match exactly one stored value. Zero or multiple matches return an error before
+writing, even with NX or XX. Repeated matches of the same source location count
+as multiple matches. A whole object or array counts as one value.
+
+The destination currently must identify a single explicit location. Object
 members, array indices (including negative indices), the root `$`, and legacy
-paths are supported. Wildcards, recursive descent, filters, slices, multiple
-selectors and computed projections are rejected, even if they would match only
-one value.
+paths are supported. Destination wildcards, recursive descent, filters, slices
+and multiple selectors remain unsupported. Computed projections are rejected
+for both source and destination.
 
 The copied value replaces the entire destination value; objects are not merged.
 The source and destination may have different JSON types. Copying an array copies
@@ -61,8 +66,8 @@ JSON.COPY {user}:source $.shippingAddress {user}:destination $.backup NX
 => OK
 JSON.COPY {user}:source $.missing {user}:destination $.billingAddress
 => ERR source path does not exist
-JSON.COPY {user}:source $.* {user}:destination $.billingAddress
-=> ERR path must identify a single location
+JSON.COPY {user}:source $.shippingAddress.* {user}:destination $.billingAddress
+=> ERR source path must match exactly one value
 ```
 
 Successful writes emit a `json.copy` keyspace event. Search indexing requires a

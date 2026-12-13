@@ -91,7 +91,6 @@ def test_json_copy_errors_leave_destination_unchanged():
     env.expect('JSON.COPY', '{copy}:absent', '$', DST, '$.target').raiseError().contains('source key')
     env.expect('JSON.COPY', SRC, '$.missing', DST, '$.target', 'NX').raiseError().contains('source path')
     for path in ['$.*', '$..value', '$[0:1]', '$[0,0]', '$[?(@)]', '$.value + 1']:
-        env.expect('JSON.COPY', SRC, path, DST, '$.target').raiseError()
         env.expect('JSON.COPY', SRC, '$.value', DST, path).raiseError()
     env.expect('JSON.COPY', SRC, '$[', DST, '$').raiseError()
     env.expect('JSON.COPY', SRC, '$', DST).raiseError()
@@ -148,3 +147,49 @@ def test_json_copy_emits_only_copy_event_on_destination():
         env.expect('JSON.COPY', SRC, '$.value', DST, '$.target', 'NX').equal(None)
         env.expect('JSON.COPY', SRC, '$.missing', DST, '$.target').raiseError()
         env.assertEqual(events.get_message(timeout=0.1), None)
+
+
+def test_json_copy_source_queries():
+    for protocol in (2, 3):
+        env = Env(protocol=protocol, decodeResponses=True)
+        put(env, SRC, {'users': [{'id': 42, 'value': {'city': 'Haifa'}},
+                                {'id': 43, 'value': {'city': 'Paris'}}]})
+        put(env, DST, {'target': 'keep'})
+        for path in ['$.users[?(@.id == 42)].value', '$.users[0:1].value',
+                     '$.users[0].value.*', '$..users[?(@.id == 42)].value']:
+            env.expect('JSON.COPY', SRC, path, DST, '$.target').ok()
+            expected = 'Haifa' if path.endswith('.*') else {'city': 'Haifa'}
+            env.assertEqual(get(env, DST), {'target': expected})
+        # A whole container is one match, regardless of its number of elements.
+        env.expect('JSON.COPY', SRC, '$.users', DST, '$.target').ok()
+        env.assertEqual(get(env, DST)['target'], get(env, SRC)['users'])
+        # A query source is captured before an overlapping destination replaces it.
+        env.expect('JSON.COPY', SRC, '$.users[?(@.id == 42)].value', SRC, '$').ok()
+        env.assertEqual(get(env, SRC), {'city': 'Haifa'})
+        for value in [None, False, 0, '', [], {}]:
+            put(env, SRC, {'value': value})
+            env.expect('JSON.COPY', SRC, '$.*', DST, '$.target').ok()
+            env.assertEqual(get(env, DST), {'target': value})
+
+
+def test_json_copy_source_query_errors_before_writing():
+    env = Env(decodeResponses=True)
+    put(env, SRC, {'items': [1, 2, 3]})
+    put(env, DST, {'target': 'keep'})
+    env.cmd('PEXPIRE', DST, 60000)
+    deadline = env.cmd('PEXPIRETIME', DST)
+    for path, error in [
+        ('$.items[?(@ > 9)]', 'source path does not exist'),
+        ('$.items[*]', 'source path must match exactly one value'),
+        ('$.items[0:2]', 'source path must match exactly one value'),
+        ('$.items[0,0]', 'source path must match exactly one value'),
+        ('$.items[0] + 1', 'projection'),
+    ]:
+        for option in [[], ['NX'], ['XX']]:
+            env.expect('JSON.COPY', SRC, path, DST, '$.target', *option).raiseError().contains(error)
+            env.assertEqual(get(env, DST), {'target': 'keep'})
+            env.expect('PEXPIRETIME', DST).equal(deadline)
+            env.expect('JSON.COPY', SRC, path, '{copy}:absent', '$', *option).raiseError().contains(error)
+            env.expect('EXISTS', '{copy}:absent').equal(0)
+        env.expect('JSON.COPY', SRC, path, SRC, '$').raiseError().contains(error)
+        env.assertEqual(get(env, SRC), {'items': [1, 2, 3]})
