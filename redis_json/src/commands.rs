@@ -457,6 +457,155 @@ fn json_read_command_impl<M: Manager, const PATHS: bool>(
     Ok(value)
 }
 
+/// JSON.COPY source_key source_path destination_key destination_path [NX | XX]
+#[macro_export]
+macro_rules! json_copy_command {
+    ($item:item) => {
+        #[::redis_module_macros::command({
+            name: "json.copy",
+            flags: [Write, DenyOOM],
+            acl_categories: [Write, Single("json")],
+            arity: -5,
+            complexity: "O(M+N) where M is the replaced value size and N is the copied value size, plus path traversal",
+            summary: "Copy one JSON value to one destination location",
+            key_spec: [
+                { flags: [ReadOnly, Access], begin_search: Index({ index: 1 }),
+                  find_keys: Range({ last_key: 0, steps: 1, limit: 0 }) },
+                { flags: [ReadWrite, Update], begin_search: Index({ index: 3 }),
+                  find_keys: Range({ last_key: 0, steps: 1, limit: 0 }) }
+            ],
+            args: [
+                { name: "source_key", arg_type: Key, key_spec_index: 0 },
+                { name: "source_path", arg_type: String },
+                { name: "destination_key", arg_type: Key, key_spec_index: 1 },
+                { name: "destination_path", arg_type: String },
+                { name: "condition", arg_type: OneOf, flags: [Optional], subargs: [
+                    { name: "nx", arg_type: PureToken, token: "NX" },
+                    { name: "xx", arg_type: PureToken, token: "XX" }
+                ] }
+            ]
+        })]
+        $item
+    };
+}
+
+fn compile_copy_path<'a>(path: &'a Path<'_>) -> RedisResult<Query<'a>> {
+    let mut query = compile(path.get_path())?;
+    if query.is_projection() || !query.is_static() {
+        return Err(crate::manager::err_copy_single_location());
+    }
+    Ok(query)
+}
+
+pub fn json_copy_command_impl<M: Manager>(
+    manager: M,
+    ctx: &Context,
+    args: Vec<RedisString>,
+) -> RedisResult {
+    let mut args = args.into_iter().skip(1);
+    let source_key = args.next_arg()?;
+    let source_path_arg = args.next_arg()?;
+    let destination_key = args.next_arg()?;
+    let destination_path_arg = args.next_arg()?;
+    let option = match args.next() {
+        None => SetOptions::None,
+        Some(arg) if arg.try_as_str()?.eq_ignore_ascii_case("NX") => SetOptions::NotExists,
+        Some(arg) if arg.try_as_str()?.eq_ignore_ascii_case("XX") => SetOptions::AlreadyExists,
+        _ => return Err(RedisError::Str("ERR syntax error")),
+    };
+    if args.next().is_some() {
+        return Err(RedisError::Str("ERR syntax error"));
+    }
+    let source_path = Path::new(source_path_arg.try_as_str()?);
+    let destination_path = Path::new(destination_path_arg.try_as_str()?);
+    let source_query = compile_copy_path(&source_path)?;
+    let destination_query = compile_copy_path(&destination_path)?;
+    let same_key = source_key == destination_key;
+    // Detach the selected value and close the source handle before opening a
+    // writable handle: the destination may replace the source or an ancestor.
+    let (value, source_location) = {
+        let source = manager.open_key_read(ctx, &source_key)?;
+        let doc = source
+            .get_value()?
+            .ok_or_else(crate::manager::err_copy_source_key)?;
+        let selected = calc_once_with_paths(source_query, doc)
+            .into_iter()
+            .next()
+            .ok_or_else(crate::manager::err_copy_source_path)?;
+        (
+            manager.clone_value(&selected.res),
+            selected.path_tracker.unwrap().to_string_path(),
+        )
+    };
+    let mut destination = manager.open_key_write(ctx, destination_key)?;
+    let changed = match destination.get_value()? {
+        None if option == SetOptions::AlreadyExists => return Ok(RedisValue::Null),
+        None => {
+            let doc = prepare_new_document(&manager, &destination_path, value)?;
+            destination.set_value(Vec::new(), doc)?
+        }
+        Some(doc) => {
+            let existing = calc_once_with_paths(destination_query.clone(), doc)
+                .into_iter()
+                .next();
+            if (existing.is_some() && option == SetOptions::NotExists)
+                || (existing.is_none() && option == SetOptions::AlreadyExists)
+            {
+                return Ok(RedisValue::Null);
+            }
+            if let Some(selected) = existing {
+                let location = selected.path_tracker.unwrap().to_string_path();
+                if same_key && source_location == location {
+                    return REDIS_OK;
+                }
+                // set_value historically converts some errors to false. Validate
+                // depth here so COPY reports this failure before any mutation.
+                if location
+                    .len()
+                    .saturating_add(value.borrow().calculate_value_depth())
+                    >= json_path::select_value::MAX_DEPTH
+                {
+                    return Err(crate::manager::err_recursion_limit_exceeded());
+                }
+                destination.set_value(location, value)?
+            } else {
+                let PreparedSet {
+                    mut updates,
+                    additions,
+                    ..
+                } = prepare_set(&manager, doc, destination_query.clone(), &value, option)?;
+                let additions = additions?;
+                if updates.is_empty() && additions.is_empty() {
+                    return nothing_to_write(destination_query, doc);
+                }
+                // A static path prepares either one replacement/addition or one
+                // complete missing branch; there are no multi-target partial writes.
+                if let Some(update) = updates.pop() {
+                    match update {
+                        UpdateInfo::SUI(update) => destination.set_value(update.path, value)?,
+                        UpdateInfo::AUI(update) => {
+                            destination.dict_add(update.path, &update.key, value)?
+                        }
+                    }
+                } else {
+                    let created = attach_creations::<M>(&mut destination, Ok(additions));
+                    created.result?;
+                    created.any_created
+                }
+            }
+        }
+    };
+    if !changed {
+        return Ok(RedisValue::Null);
+    }
+    // shortcut: use the recognized write event until Search supports json.copy;
+    // switch both sides together to avoid silently leaving indexes stale.
+    let notified = destination.notify_keyspace_event(ctx, "json.set");
+    manager.apply_changes(ctx);
+    notified?;
+    REDIS_OK
+}
+
 ///
 /// JSON.SET <key> <path> <json> [NX | XX | FORMAT <format>]
 ///
