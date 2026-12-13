@@ -96,6 +96,13 @@ impl<'a, V: SelectValue> Serialize for Values<'a, V> {
     }
 }
 
+fn parse_optional_path<'a>(arg: Option<RedisString>) -> RedisResult<Path<'a>> {
+    match arg {
+        Some(arg) => Ok(Path::new(arg.try_as_str()?)),
+        None => Ok(Path::default()),
+    }
+}
+
 fn is_resp3(ctx: &Context) -> bool {
     ctx.get_flags()
         .contains(redis_module::ContextFlags::FLAGS_RESP3)
@@ -1772,10 +1779,7 @@ pub fn json_type_command_impl<M: Manager>(
 ) -> RedisResult {
     let mut args = args.into_iter().skip(1);
     let key = args.next_arg()?;
-    let path = match args.next() {
-        Some(arg) => Path::new(arg.try_as_str()?),
-        None => Path::default(),
-    };
+    let path = parse_optional_path(args.next())?;
 
     let key = manager.open_key_read(ctx, &key)?;
 
@@ -2404,10 +2408,7 @@ pub fn json_str_len_command_impl<M: Manager>(
 ) -> RedisResult {
     let mut args = args.into_iter().skip(1);
     let key = args.next_arg()?;
-    let path = match args.next() {
-        Some(arg) => Path::new(arg.try_as_str()?),
-        None => Path::default(),
-    };
+    let path = parse_optional_path(args.next())?;
 
     let key = manager.open_key_read(ctx, &key)?;
 
@@ -2929,10 +2930,7 @@ pub fn json_arr_len_command_impl<M: Manager>(
 ) -> RedisResult {
     let mut args = args.into_iter().skip(1);
     let key = args.next_arg()?;
-    let path = match args.next() {
-        Some(arg) => Path::new(arg.try_as_str()?),
-        None => Path::default(),
-    };
+    let path = parse_optional_path(args.next())?;
     let is_legacy = path.is_legacy();
     let key = manager.open_key_read(ctx, &key)?;
     let root = match key.get_value()? {
@@ -3375,10 +3373,7 @@ pub fn json_obj_keys_command_impl<M: Manager>(
 ) -> RedisResult {
     let mut args = args.into_iter().skip(1);
     let key = args.next_arg()?;
-    let path = match args.next() {
-        Some(arg) => Path::new(arg.try_as_str()?),
-        None => Path::default(),
-    };
+    let path = parse_optional_path(args.next())?;
 
     let mut key = manager.open_key_read(ctx, &key)?;
     if path.is_legacy() {
@@ -3480,10 +3475,7 @@ pub fn json_obj_len_command_impl<M: Manager>(
     let mut args = args.into_iter().skip(1);
     let key = args.next_arg()?;
 
-    let path = match args.next() {
-        Some(arg) => Path::new(arg.try_as_str()?),
-        None => Path::default(),
-    };
+    let path = parse_optional_path(args.next())?;
 
     let key = manager.open_key_read(ctx, &key)?;
     if path.is_legacy() {
@@ -3583,10 +3575,7 @@ pub fn json_clear_command_impl<M: Manager>(
 
     let key = args.next_arg()?;
 
-    let path = match args.next() {
-        Some(arg) => Path::new(arg.try_as_str()?),
-        None => Path::default(),
-    };
+    let path = parse_optional_path(args.next())?;
     let path = path.get_path();
 
     let mut redis_key = manager.open_key_write(ctx, key)?;
@@ -3682,10 +3671,7 @@ pub fn json_debug_command_impl<M: Manager>(
     match args.next_str()?.to_uppercase().as_str() {
         "MEMORY" => {
             let key = args.next_arg()?;
-            let path = match args.next() {
-                Some(arg) => Path::new(arg.try_as_str()?),
-                None => Path::default(),
-            };
+            let path = parse_optional_path(args.next())?;
 
             let key = manager.open_key_read(ctx, &key)?;
             if path.is_legacy() {
