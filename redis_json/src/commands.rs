@@ -1496,9 +1496,24 @@ pub fn prepare_paths_for_updating(paths: &mut Vec<Vec<String>>) {
 /// Keep the typed payload attached while applying the existing string-path rules.
 /// In particular, numeric object keys retain SET's historical mutation order.
 pub(crate) fn prepare_typed_paths_for_updating(paths: &mut Vec<json_path::json_path::PTracker>) {
+    use json_path::json_path::PTrackerElement;
+
+    if paths.len() < 2 {
+        return;
+    }
     let mut keyed: Vec<_> = mem::take(paths)
         .into_iter()
-        .map(|tracker| (tracker.clone().to_string_path(), tracker))
+        .map(|tracker| {
+            let path: Vec<String> = tracker
+                .elements
+                .iter()
+                .map(|element| match element {
+                    PTrackerElement::Key(key) => key.clone(),
+                    PTrackerElement::Index(index) => index.to_string(),
+                })
+                .collect();
+            (path, tracker)
+        })
         .collect();
     prune_update_paths(&mut keyed, |(path, _)| path.as_slice());
     *paths = keyed.into_iter().map(|(_, tracker)| tracker).collect();
