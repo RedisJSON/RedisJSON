@@ -739,6 +739,33 @@ def testDelCommand(env):
     r.assertEqual(r.execute_command('JSON.DEL', 'test', '.'), 1)
     r.assertIsNone(r.execute_command('JSON.GET', 'test'))
 
+def test_json_del_repeated_targets(env):
+    cases = [
+        ([1, 2, 3, 4], '$[0,0]', [2, 3, 4], 1),
+        ([1, 2, 3, 4], '$[1,1,1]', [1, 3, 4], 1),
+        ([1, 2, 3, 4], '$[0,-4]', [2, 3, 4], 1),
+        ([1, 2, 3, 4], '$[0,2,0]', [2, 4], 2),
+        ({'a': [1, 2, 3]}, '$.a[0,0]', {'a': [2, 3]}, 1),
+        ({'a': [1, 2], 'b': 3}, '$["a","a"]', {'b': 3}, 1),
+        ({'1': [1, 2, 3], '01': [4, 5, 6]}, '$["1","01","1"][0]',
+         {'1': [2, 3], '01': [5, 6]}, 2),
+    ]
+    for command in ('JSON.DEL', 'JSON.FORGET'):
+        for document, path, expected, deleted in cases:
+            env.expect('JSON.SET', 'k', '$', json.dumps(document)).ok()
+            env.expect(command, 'k', path).equal(deleted)
+            env.assertEqual(json.loads(env.cmd('JSON.GET', 'k')), expected)
+
+
+def test_json_set_repeated_numeric_named_targets(env):
+    for command in ('JSON.SET', 'JSON.MSET'):
+        env.expect('JSON.SET', 'k', '$',
+                   '{"1":[1,2,3],"01":[4,5,6]}').ok()
+        env.expect(command, 'k', '$["1","01","1"][0]', '9').ok()
+        env.assertEqual(json.loads(env.cmd('JSON.GET', 'k')),
+                        {'1': [9, 2, 3], '01': [9, 5, 6]})
+
+
 def testObjectCRUD(env):
     r = env
 
@@ -2019,9 +2046,9 @@ def testStaticPathEdgeCases(env):
     r.expect('JSON.SET', 'doc', '$', json.dumps({"arr": [1, 2], "a": 1, " a": 2})).ok()
     r.expect('JSON.GET', 'doc', '$.arr[99999999999999999999]').equal('[]')
     r.expect('JSON.GET', 'doc', '$.arr[-99999999999999999999]').equal('[1]')
-    # The parser skips whitespace after an opening quote: `[" a"]` names the key `a`.
-    r.expect('JSON.GET', 'doc', '$[" a"]').equal('[1]')
-    r.expect('JSON.GET', 'doc', "$[' a']").equal('[1]')
+    # Quoted keys preserve the space after the opening quote.
+    r.expect('JSON.GET', 'doc', '$[" a"]').equal('[2]')
+    r.expect('JSON.GET', 'doc', "$[' a']").equal('[2]')
 
 def testRepeatedFilterPathsAcrossEviction(env):
     # Revisit early paths after admitting more distinct paths than the thread cache holds.

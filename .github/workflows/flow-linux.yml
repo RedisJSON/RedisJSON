@@ -221,6 +221,12 @@ jobs:
             "${DOCKER_IMAGE}" \
             bash -c "cargo test && cargo test -p redis_json --features as-library && MODULE=\$(realpath ./target/release/rejson.so) RLTEST_ARGS='--no-progress' PARALLEL=1 \$(realpath ./tests/pytest/tests.sh) VG=${{ inputs.run_valgrind && '1' || '0' }}" 2>&1 | tee test_output.log
 
+      - name: Make test logs readable by the artifact uploader
+        if: failure()
+        run: |
+          # Container-created temporary AOF directories can be root-owned with mode 0700.
+          sudo find tests -type d -name logs -exec chmod -R a+rX {} +
+
       - name: Capture test results
         if: always()
         uses: ./.github/actions/capture-test-results

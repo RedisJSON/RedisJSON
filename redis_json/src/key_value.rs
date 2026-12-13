@@ -5,7 +5,7 @@ use std::io::Write;
 use std::ops::ControlFlow;
 
 use json_path::{
-    calc_once, calc_once_paths, calc_once_projection, compile,
+    calc_once, calc_once_projection, calc_once_with_paths, compile,
     json_path::{PTracker, PTrackerElement, Query},
     select_value::{is_equal, SelectValue, SelectValueType, ValueRef},
     visit_once_with_paths,
@@ -16,7 +16,7 @@ use serde_json::Value;
 
 use crate::{
     auto_create::validate_legacy_creation_path,
-    commands::{prepare_paths_for_updating, FoundIndex, ObjectLen, Values},
+    commands::{prepare_typed_paths_for_updating, FoundIndex, ObjectLen, Values},
     formatter::{RedisJsonFormatter, ReplyFormatOptions},
     manager::{
         compile_readonly, err_invalid_path, err_json, err_projection_readonly, AddUpdateInfo,
@@ -424,16 +424,23 @@ impl<'a, V: SelectValue + 'a> KeyValue<'a, V> {
         &self,
         query: Query,
         option: SetOptions,
-    ) -> RedisResult<Vec<UpdateInfo>> {
+        matches: Option<&mut Vec<PTracker>>,
+    ) -> RedisResult<Vec<UpdateInfo<PTracker>>> {
         if query.is_projection() {
             return Err(err_projection_readonly());
         }
         if option == SetOptions::NotExists {
             return Ok(Vec::new());
         }
-        let mut res = calc_once_paths(query, self.val.as_ref());
+        let mut res = calc_once_with_paths(query, self.val.as_ref())
+            .into_iter()
+            .map(|matched| matched.path_tracker.unwrap())
+            .collect::<Vec<_>>();
+        if let Some(matches) = matches {
+            matches.extend(res.iter().cloned());
+        }
         if option != SetOptions::MergeExisting {
-            prepare_paths_for_updating(&mut res);
+            prepare_typed_paths_for_updating(&mut res);
         }
         Ok(res
             .into_iter()
@@ -448,7 +455,20 @@ impl<'a, V: SelectValue + 'a> KeyValue<'a, V> {
         query: Query,
         option: SetOptions,
     ) -> RedisResult<Vec<UpdateInfo>> {
-        let updates = self.find_existing_targets(query.clone(), option)?;
+        Ok(self
+            .find_typed_paths(query, option, None)?
+            .into_iter()
+            .map(UpdateInfo::into_concrete)
+            .collect())
+    }
+
+    pub(crate) fn find_typed_paths(
+        &self,
+        query: Query,
+        option: SetOptions,
+        mut matches: Option<&mut Vec<PTracker>>,
+    ) -> RedisResult<Vec<UpdateInfo<PTracker>>> {
+        let updates = self.find_existing_targets(query.clone(), option, matches.as_deref_mut())?;
         if option == SetOptions::AlreadyExists || !updates.is_empty() {
             return Ok(updates);
         }
@@ -456,9 +476,15 @@ impl<'a, V: SelectValue + 'a> KeyValue<'a, V> {
         validate_legacy_creation_path(query.clone(), self.val.as_ref())?;
         let mut parent_query = query;
         Ok(if let Some(key) = parent_query.pop_last_object_key() {
-            calc_once_paths(parent_query, self.val.as_ref())
+            calc_once_with_paths(parent_query, self.val.as_ref())
                 .into_iter()
-                .map(|path| {
+                .map(|matched| {
+                    let path = matched.path_tracker.unwrap();
+                    if let Some(matches) = &mut matches {
+                        let mut destination = path.clone();
+                        destination.elements.push(PTrackerElement::Key(key.clone()));
+                        matches.push(destination);
+                    }
                     UpdateInfo::AUI(AddUpdateInfo {
                         path,
                         key: key.clone(),
@@ -508,13 +534,13 @@ impl<'a, V: SelectValue + 'a> KeyValue<'a, V> {
             let tracker = matched
                 .path_tracker
                 .expect("stored match has a path tracker");
-            paths.push(Value::String(Self::format_path(tracker)));
+            paths.push(Value::String(Self::format_path(&tracker)));
             ControlFlow::<()>::Continue(())
         });
         Ok(paths)
     }
 
-    fn format_path(tracker: PTracker) -> String {
+    pub(crate) fn format_path(tracker: &PTracker) -> String {
         let capacity = 1 + tracker
             .elements
             .iter()
@@ -525,11 +551,11 @@ impl<'a, V: SelectValue + 'a> KeyValue<'a, V> {
             .sum::<usize>();
         let mut path_bytes = Vec::with_capacity(capacity);
         path_bytes.push(b'$');
-        for element in tracker.elements {
+        for element in &tracker.elements {
             path_bytes.push(b'[');
             match element {
                 PTrackerElement::Key(key) => {
-                    Self::write_normalized_name(&mut path_bytes, &key);
+                    Self::write_normalized_name(&mut path_bytes, key);
                 }
                 PTrackerElement::Index(index) => {
                     write!(path_bytes, "{index}").expect("writing to a Vec cannot fail");
@@ -691,7 +717,7 @@ mod tests {
             SetOptions::MergeExisting,
         ] {
             let error = KeyValue::new(&doc)
-                .find_existing_targets(compile("$.a + 1").unwrap(), option)
+                .find_existing_targets(compile("$.a + 1").unwrap(), option, None)
                 .err()
                 .expect("projections must be rejected even for NX");
             assert_eq!(error.to_string(), err_projection_readonly().to_string());

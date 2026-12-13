@@ -31,6 +31,8 @@ READ_K = [['JSON.GET', 'k', '$'], ['JSON.TYPE', 'k', '$']]
 # over an overwrite of an existing key.
 ROWS = [
     ('json.set', None, ['JSON.SET', 'k', '$', '{"a":1,"arr":[1,2,3]}'], READ_K),
+    ('json.copy', BASE, ['JSON.COPY', 'k', '$.o', 'copy', '$', 'NX'],
+     READ_K + [['JSON.GET', 'copy', '$'], ['JSON.TYPE', 'copy', '$']]),
     # RFC 7386: a null value deletes the member, a new one is added.
     ('json.merge', BASE, ['JSON.MERGE', 'k', '$', '{"a":null,"new":5}'], READ_K),
     ('json.mset', None,
