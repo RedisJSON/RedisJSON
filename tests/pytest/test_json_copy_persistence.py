@@ -3,7 +3,7 @@ import shlex
 from pathlib import Path
 
 from RLTest import Env
-from test_json_copy import expect_copy
+from test_json_copy import expect_copy, copy_response, copy_rows
 from test_auto_create_paths import _turn_aof_on, _turn_aof_off, _wait_aof_rewrite
 from test_replication import _wait_link_up
 
@@ -34,14 +34,14 @@ def _exercise_copy(env, prefix, verify):
     env.expect('PTTL', created).equal(-1)
     verify(expected, deadline, destination)
 
-    rows = env.cmd('JSON.COPY', source, '$.value', created, '$.*')
+    rows = copy_rows(env, env.cmd('JSON.COPY', source, '$.value', created, '$.*'))
     env.assertEqual({path for path, _ in rows}, {"$['city']", "$['streets']"})
     env.assertTrue(all(json.loads(serialized) == value for _, serialized in rows))
     expected[created] = {'city': value, 'streets': value}
     verify(expected, deadline, destination)
 
-    env.expect('JSON.COPY', source, '$.value', destination, '$.target', 'NX').equal([])
-    env.expect('JSON.COPY', source, '$.value', destination, '$.missing', 'XX').equal([])
+    env.expect('JSON.COPY', source, '$.value', destination, '$.target', 'NX').equal(copy_response(env, []))
+    env.expect('JSON.COPY', source, '$.value', destination, '$.missing', 'XX').equal(copy_response(env, []))
     env.expect('JSON.COPY', source, '$.missing', destination, '$.target').raiseError().contains('source path')
     verify(expected, deadline, destination)
 
@@ -53,7 +53,7 @@ def _exercise_copy(env, prefix, verify):
     verify(expected, deadline, destination)
     expect_copy(env, destination, '$.target', destination, '$')
     expected[destination] = value
-    env.expect('JSON.COPY', destination, '$', destination, '$', 'XX').equal([])
+    env.expect('JSON.COPY', destination, '$', destination, '$', 'XX').equal(copy_response(env, []))
     verify(expected, deadline, destination)
 
     # Replay must use the source at copy time, not its later state or existence.

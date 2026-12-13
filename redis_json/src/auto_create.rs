@@ -391,7 +391,7 @@ pub(crate) fn apply_copy<O: Clone + Borrow<V>, V: SelectValue>(
     destination: &mut impl WriteHolder<O, V>,
     plan: CopyPlan<O>,
     value: &O,
-) -> RedisResult<(Vec<RedisValue>, bool)> {
+) -> RedisResult<(Vec<(String, RedisValue)>, bool)> {
     let serialized = serde_json::to_string(value.borrow())?;
     let reply_count = plan.replacement_indices.len()
         + plan
@@ -463,15 +463,15 @@ pub(crate) fn apply_copy<O: Clone + Borrow<V>, V: SelectValue>(
     ))
 }
 
-pub(crate) fn copy_reply(path: String, value: String, written: bool) -> RedisValue {
-    RedisValue::Array(vec![
-        RedisValue::BulkString(path),
+pub(crate) fn copy_reply(path: String, value: String, written: bool) -> (String, RedisValue) {
+    (
+        path,
         if written {
             RedisValue::BulkString(value)
         } else {
             RedisValue::Null
         },
-    ])
+    )
 }
 
 /// Keep dynamic selectors in the prefix; only plain object fields can be invented.
@@ -1363,7 +1363,7 @@ mod tests {
             ("$['new']['y']", RedisValue::Null),
         ]
         .into_iter()
-        .map(|(path, value)| RedisValue::Array(vec![RedisValue::BulkString(path.into()), value]))
+        .map(|(path, value)| (path.into(), value))
         .collect();
         assert_eq!(replies, expected);
     }

@@ -492,6 +492,16 @@ macro_rules! json_copy_command {
     };
 }
 
+// Redis emits a native map for RESP3 and alternating keys/values for RESP2.
+fn reply_copy_map(ctx: &Context, replies: Vec<(String, RedisValue)>) -> RedisResult {
+    redis_module::raw::reply_with_map(ctx.ctx, replies.len() as _);
+    for (path, value) in replies {
+        ctx.reply(Ok(RedisValue::BulkString(path)));
+        ctx.reply(Ok(value));
+    }
+    Ok(RedisValue::NoReply)
+}
+
 pub fn json_copy_command_impl<M: Manager>(
     manager: M,
     ctx: &Context,
@@ -549,7 +559,7 @@ pub fn json_copy_command_impl<M: Manager>(
     };
     let mut destination = manager.open_key_write(ctx, destination_key)?;
     let (replies, any_written) = match destination.get_value()? {
-        None if option == SetOptions::AlreadyExists => return Ok(RedisValue::Array(Vec::new())),
+        None if option == SetOptions::AlreadyExists => return reply_copy_map(ctx, Vec::new()),
         None => {
             let doc = prepare_new_document(&manager, &destination_path, value)?;
             let selected = calc_once_with_paths(destination_query, doc.borrow())
@@ -563,7 +573,7 @@ pub fn json_copy_command_impl<M: Manager>(
         }
         Some(_) if destination_path == JSON_ROOT_PATH && option == SetOptions::NotExists => {
             // SET handles root NX before its path preparation as well.
-            return Ok(RedisValue::Array(Vec::new()));
+            return reply_copy_map(ctx, Vec::new());
         }
         Some(doc) => {
             if destination_query.is_static()
@@ -589,7 +599,7 @@ pub fn json_copy_command_impl<M: Manager>(
         manager.apply_changes(ctx);
         notified?;
     }
-    Ok(RedisValue::Array(replies))
+    reply_copy_map(ctx, replies)
 }
 
 ///

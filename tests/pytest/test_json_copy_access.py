@@ -1,3 +1,4 @@
+from test_json_copy import copy_response
 import json
 from unittest import TestCase
 
@@ -36,7 +37,7 @@ def test_json_copy_requires_source_read_and_destination_write(env):
         admin.execute_command('ACL', 'SETUSER', username, 'reset', 'on', '>copy-password',
                               '+json.copy', '%R~' + source, '%W~' + destination)
         env.expect('AUTH', username, 'copy-password').true()
-        env.expect('JSON.COPY', source, '$.value', destination, '$.target').equal([["$['target']", '{"city":"Haifa"}']])
+        env.expect('JSON.COPY', source, '$.value', destination, '$.target').equal(copy_response(env, [["$['target']", '{"city":"Haifa"}']]))
         env.assertEqual(json.loads(admin.execute_command('JSON.GET', destination)),
                         {'target': {'city': 'Haifa'}})
         # The copy grant does not grant direct reads of the destination or writes
@@ -74,7 +75,7 @@ def test_json_copy_same_key_requires_both_permissions(env):
         admin.execute_command('ACL', 'SETUSER', username, 'reset', 'on', '>copy-password',
                               '+json.copy', '%R~' + key, '%W~' + key)
         env.expect('AUTH', username, 'copy-password').true()
-        env.expect('JSON.COPY', key, '$.source', key, '$.target').equal([["$['target']", '42']])
+        env.expect('JSON.COPY', key, '$.source', key, '$.target').equal(copy_response(env, [["$['target']", '42']]))
         env.assertEqual(json.loads(admin.execute_command('JSON.GET', key)),
                         {'source': 42, 'target': 42})
     finally:
@@ -92,13 +93,13 @@ def test_json_copy_cluster_same_slot(env):
     node.execute_command('DEL', destination)
     env.assertEqual(node.execute_command('CLUSTER', 'KEYSLOT', source),
                     node.execute_command('CLUSTER', 'KEYSLOT', destination))
-    env.assertEqual(node.execute_command('JSON.COPY', source, '$.value', destination, '$', 'NX'), [['$', '{"city":"Haifa"}']])
+    env.assertEqual(node.execute_command('JSON.COPY', source, '$.value', destination, '$', 'NX'), copy_response(env, [['$', '{"city":"Haifa"}']]))
     env.assertEqual(json.loads(node.execute_command('JSON.GET', destination)), {'city': 'Haifa'})
-    env.assertEqual(node.execute_command('JSON.COPY', source, '$.value', destination, '$', 'NX'), [])
+    env.assertEqual(node.execute_command('JSON.COPY', source, '$.value', destination, '$', 'NX'), copy_response(env, []))
     node.execute_command('JSON.SET', source, '$.value.city', '"Paris"')
-    env.assertEqual(node.execute_command('JSON.COPY', source, '$.value', destination, '$', 'XX'), [['$', '{"city":"Paris"}']])
+    env.assertEqual(node.execute_command('JSON.COPY', source, '$.value', destination, '$', 'XX'), copy_response(env, [['$', '{"city":"Paris"}']]))
     env.assertEqual(json.loads(node.execute_command('JSON.GET', destination)), {'city': 'Paris'})
-    env.assertEqual(node.execute_command('JSON.COPY', destination, '$.city', destination, '$.backup'), [["$['backup']", '"Paris"']])
+    env.assertEqual(node.execute_command('JSON.COPY', destination, '$.city', destination, '$.backup'), copy_response(env, [["$['backup']", '"Paris"']]))
     env.assertEqual(json.loads(node.execute_command('JSON.GET', destination)),
                     {'city': 'Paris', 'backup': 'Paris'})
 
