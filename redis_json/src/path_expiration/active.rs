@@ -1,7 +1,7 @@
-use redis_module::{raw, Context, ContextFlags, RedisGILGuard, RedisResult, RedisString};
+use redis_module::{raw, Context, ContextFlags, RedisResult, RedisString};
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicI64, Ordering};
-use std::sync::LazyLock;
+use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 pub const DEFAULT_TIME_PERCENT: i64 = 5;
@@ -35,6 +35,26 @@ impl Index {
         }
     }
 
+    fn flush(&mut self, db: i32) {
+        if db == -1 {
+            self.dbs.clear();
+        } else {
+            self.dbs.remove(&db);
+        }
+    }
+
+    fn swap(&mut self, a: i32, b: i32) {
+        if a != b {
+            let first = self.dbs.remove(&a);
+            if let Some(keys) = self.dbs.remove(&b) {
+                self.dbs.insert(a, keys);
+            }
+            if let Some(keys) = first {
+                self.dbs.insert(b, keys);
+            }
+        }
+    }
+
     fn visit_db(&mut self, now: u64) -> Option<(i32, Option<Vec<u8>>)> {
         let (&db, keys) = self
             .dbs
@@ -50,19 +70,27 @@ impl Index {
     }
 }
 
-static INDEX: LazyLock<RedisGILGuard<Index>> = LazyLock::new(RedisGILGuard::default);
+pub(super) mod lifecycle;
 
-pub(crate) fn set_next(ctx: &Context, key: &RedisString, next: Option<u64>) {
+fn index() -> MutexGuard<'static, Index> {
+    static INDEX: Mutex<Index> = Mutex::new(Index {
+        dbs: BTreeMap::new(),
+        next_db: 0,
+    });
+    INDEX.lock().unwrap()
+}
+
+pub(super) fn set_next(ctx: &Context, key: &RedisString, next: Option<u64>) {
     // SAFETY: the live Redis context has a selected DB.
     let db = unsafe { raw::RedisModule_GetSelectedDb.unwrap()(ctx.get_raw()) };
-    INDEX.lock(ctx).set(db, key.as_slice(), next);
+    index().set(db, key.as_slice(), next);
 }
 
 pub fn cycle(ctx: &Context, hz: i32, sweep: impl Fn(&RedisString) -> RedisResult<usize>) {
     let percent = TIME_PERCENT
         .load(Ordering::Relaxed)
         .clamp(0, MAX_TIME_PERCENT);
-    if percent == 0 || hz <= 0 || INDEX.lock(ctx).dbs.is_empty() {
+    if percent == 0 || hz <= 0 || index().dbs.is_empty() {
         return;
     }
     let flags = ctx.get_flags();
@@ -81,12 +109,12 @@ pub fn cycle(ctx: &Context, hz: i32, sweep: impl Fn(&RedisString) -> RedisResult
         if iteration % 16 == 0 && start.elapsed() >= time_budget {
             break;
         }
-        let Some((db, key)) = INDEX.lock(ctx).visit_db(now) else {
+        let Some((db, key)) = index().visit_db(now) else {
             break;
         };
         let Some(key) = key else {
             idle_dbs += 1;
-            if idle_dbs >= INDEX.lock(ctx).dbs.len() {
+            if idle_dbs >= index().dbs.len() {
                 break;
             }
             continue;
@@ -128,6 +156,23 @@ pub fn cycle(ctx: &Context, hz: i32, sweep: impl Fn(&RedisString) -> RedisResult
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn swapping_and_flushing_updates_only_the_named_dbs() {
+        let mut index = Index::default();
+        index.set(0, b"a", Some(10));
+        index.set(1, b"b", Some(20));
+        index.swap(0, 1);
+        assert_eq!(index.dbs[&0][0].1, b"b");
+        index.swap(1, 2);
+        index.swap(2, 2);
+        assert!(!index.dbs.contains_key(&1));
+        index.flush(0);
+        assert_eq!(index.dbs.len(), 1);
+        assert_eq!(index.dbs[&2][0].1, b"a");
+        index.flush(-1);
+        assert!(index.dbs.is_empty());
+    }
 
     #[test]
     fn reschedules_and_visits_only_indexed_dbs_in_rotation() {

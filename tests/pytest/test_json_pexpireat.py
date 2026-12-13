@@ -2,7 +2,7 @@ from time import monotonic, sleep
 
 from RLTest import Env
 
-from common import server_version_is_less_than
+from common import TimeLimit, server_version_is_less_than
 from docs_utils import _extract_docs_for_command, _kv_list_to_dict
 
 
@@ -128,6 +128,179 @@ def _wait_for_active_deletion(env, conn, key):
     while conn.exists(key) and monotonic() < end:
         sleep(0.02)
     env.assertEqual(conn.exists(key), 0)
+
+
+def _schedule(env, conn, key, deadline=0):
+    env.assertOk(conn.execute_command('JSON.SET', key, '$', '{"a":1}'))
+    env.assertEqual(conn.execute_command(CMD, key, deadline, 'PATHS', 1, '$.a'), [1])
+
+
+def test_active_expiration_follows_rename_copy_and_restore():
+    env = _lazy_only_env()
+    env.skipOnVersionSmaller('8.6')
+    conn = env.getClusterConnectionIfNeeded()
+    src, copy, restored, renamed, keep = [b'{jpe}\x00' + bytes([c]) for c in range(250, 255)]
+    _schedule(env, conn, src)
+    for dest in (copy, restored, renamed, keep):
+        _schedule(env, conn, dest, FUTURE)
+    env.expect('RENAMENX', src, keep).equal(0)
+    env.expect('COPY', src, keep).equal(0)
+    payload = env.cmd('DUMP', src, NEVER_DECODE=True)
+    env.expect('RESTORE', keep, 0, payload).raiseError().contains('BUSYKEY')
+    failed = b'{jpe}:failed'
+    _schedule(env, conn, failed)
+    env.expect('RESTORE', failed, 0, b'bad', 'REPLACE').raiseError()
+    env.expect('COPY', src, copy, 'REPLACE').equal(1)
+    env.expect('RESTORE', restored, 0, payload, 'REPLACE').ok()
+    env.expect('RENAME', src, renamed).equal(True)
+    env.expect('JSON.SET', src, '$', '{"a":1}').ok()
+    try:
+        env.expect('CONFIG', 'SET', TIME_PERCENT, 5).ok()
+        for dest in (copy, restored, renamed, failed):
+            _wait_for_active_deletion(env, conn, dest)
+        env.expect('EXISTS', src, keep).equal(2)
+    finally:
+        env.cmd('CONFIG', 'SET', TIME_PERCENT, 0)
+
+
+def test_active_expiration_follows_move_swap_and_flushdb():
+    env = _lazy_only_env()
+    env.skipOnVersionSmaller('8.6')
+    if env.isCluster():
+        env.skip()
+    with env.getConnection().client() as conn:
+        try:
+            _schedule(env, conn, 'move')
+            _schedule(env, conn, 'copy')
+            env.assertEqual(conn.execute_command('MOVE', 'move', 1), 1)
+            env.assertEqual(conn.execute_command('COPY', 'copy', 'copy', 'DB', 1), 1)
+            conn.flushdb(asynchronous=True)
+            conn.select(2)
+            _schedule(env, conn, 'swap')
+            conn.execute_command('SWAPDB', 1, 2)
+            conn.execute_command('SWAPDB', 2, 2)
+            env.assertEqual(conn.exists('move', 'copy'), 2)
+            conn.select(1)
+            env.assertEqual(conn.exists('swap'), 1)
+            conn.config_set(TIME_PERCENT, 5)
+            _wait_for_active_deletion(env, conn, 'swap')
+            conn.select(2)
+            for key in ('move', 'copy'):
+                _wait_for_active_deletion(env, conn, key)
+        finally:
+            conn.config_set(TIME_PERCENT, 0)
+            conn.select(0)
+
+
+def test_active_expiration_does_not_follow_unlinked_keys_into_replacements():
+    env = _lazy_only_env()
+    env.skipOnVersionSmaller('8.6')
+    conn = env.getClusterConnectionIfNeeded()
+    keys = ['{jpe}:del', '{jpe}:unlink', '{jpe}:expire', '{jpe}:overwrite']
+    for key in keys:
+        _schedule(env, conn, key)
+    env.expect('DEL', keys[0]).equal(1)
+    env.expect('UNLINK', keys[1]).equal(1)
+    conn.pexpire(keys[2], 1)
+    _wait_for_active_deletion(env, conn, keys[2])
+    conn.set(keys[3], 'replacement')
+    for key in keys[:3]:
+        env.expect('JSON.SET', key, '$', '{"a":2}').ok()
+    _schedule(env, conn, '{jpe}:due')
+    try:
+        env.expect('CONFIG', 'SET', TIME_PERCENT, 5).ok()
+        _wait_for_active_deletion(env, conn, '{jpe}:due')
+        env.assertEqual(conn.exists(*keys), len(keys))
+        env.assertEqual(conn.get(keys[3]), 'replacement')
+    finally:
+        env.cmd('CONFIG', 'SET', TIME_PERCENT, 0)
+
+
+def test_active_expiration_after_eviction_and_key_reuse():
+    env = _lazy_only_env()
+    env.skipOnVersionSmaller('8.6')
+    if env.isCluster() or env.useSlaves:
+        env.skip()
+    conn = env.getConnection()
+    key = 'evicted'
+    _schedule(env, conn, key, FUTURE)
+    conn.pexpire(key, 60000)
+    cap = conn.config_get('maxmemory')['maxmemory']
+    policy = conn.config_get('maxmemory-policy')['maxmemory-policy']
+    evicted = conn.info('stats')['evicted_keys']
+    try:
+        conn.config_set('maxmemory-policy', 'volatile-ttl')
+        conn.config_set('maxmemory', 1)
+        _wait_for_active_deletion(env, conn, key)
+        env.assertGreater(conn.info('stats')['evicted_keys'], evicted)
+    finally:
+        conn.config_set('maxmemory', cap)
+        conn.config_set('maxmemory-policy', policy)
+    _schedule(env, conn, key)
+    try:
+        conn.config_set(TIME_PERCENT, 5)
+        _wait_for_active_deletion(env, conn, key)
+    finally:
+        conn.config_set(TIME_PERCENT, 0)
+
+
+def test_active_expiration_rebuilds_from_rdb():
+    env = _lazy_only_env()
+    env.skipOnVersionSmaller('8.6')
+    if env.isCluster() or env.useSlaves:
+        env.skip()
+    conn = env.getConnection()
+    key = b'doc\x00\xff'
+    _schedule(env, conn, key)
+    env.expect('SAVE').equal(True)
+    env.cmd('JSON.DEL', key)
+    env.expect('EXISTS', key).equal(0)
+    env.expect('DEBUG', 'RELOAD', 'NOSAVE').ok()
+    env.expect('EXISTS', key).equal(1)
+    try:
+        conn.config_set(TIME_PERCENT, 5)
+        _wait_for_active_deletion(env, conn, key)
+    finally:
+        conn.config_set(TIME_PERCENT, 0)
+
+
+def test_active_expiration_after_full_resync_and_promotion():
+    env = _lazy_only_env()
+    env.skipOnVersionSmaller('8.6')
+    if not env.useSlaves or env.isCluster():
+        env.skip()
+    primary, replica = env.getConnection(), env.getSlaveConnection()
+    port = primary.info('server')['tcp_port']
+    delay = primary.config_get('repl-diskless-sync-delay')['repl-diskless-sync-delay']
+    read_only = replica.config_get('replica-read-only')['replica-read-only']
+    try:
+        primary.config_set('repl-diskless-sync-delay', 0)
+        replica.execute_command('REPLICAOF', 'NO', 'ONE')
+        _schedule(env, replica, 'old-dataset')
+        _schedule(env, primary, 'snapshot')
+        primary.execute_command('DEBUG', 'CHANGE-REPL-ID')
+        full_syncs = primary.info('stats')['sync_full']
+        replica.execute_command('REPLICAOF', '127.0.0.1', port)
+        with TimeLimit(30):
+            while (primary.info('stats')['sync_full'] == full_syncs or
+                   replica.info('replication')['master_link_status'] != 'up'):
+                sleep(0.05)
+        env.assertEqual(replica.exists('old-dataset'), 0)
+        replica.config_set('replica-read-only', 'no')
+        _schedule(env, replica, 'local')
+        replica.config_set('replica-read-only', 'yes')
+        replica.config_set(TIME_PERCENT, 5)
+        sleep(0.3)
+        env.assertEqual(replica.exists('snapshot', 'local'), 2)
+        replica.execute_command('REPLICAOF', 'NO', 'ONE')
+        for key in ('snapshot', 'local'):
+            _wait_for_active_deletion(env, replica, key)
+        env.assertEqual(primary.exists('snapshot'), 1)
+    finally:
+        replica.config_set('replica-read-only', read_only)
+        replica.config_set(TIME_PERCENT, 0)
+        replica.execute_command('REPLICAOF', '127.0.0.1', port)
+        primary.config_set('repl-diskless-sync-delay', delay)
 
 
 def test_active_expiration_deletes_an_untouched_key():

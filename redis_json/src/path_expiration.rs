@@ -118,11 +118,14 @@ fn now_ms() -> u64 {
     unsafe { raw::RedisModule_CachedMicroseconds.unwrap()() as u64 / 1000 }
 }
 
-fn refresh_index(ctx: &Context, key: &RedisString) {
-    let next = with_entries(ctx, key, CLASS.load(Ordering::Relaxed), |metadata| {
+fn next_deadline(ctx: &Context, key: &RedisString) -> Option<u64> {
+    with_entries(ctx, key, CLASS.load(Ordering::Relaxed), |metadata| {
         metadata.and_then(|(entries, _)| entries.first().map(|e| e.deadline_ms))
-    });
-    active::set_next(ctx, key, next);
+    })
+}
+
+fn refresh_index(ctx: &Context, key: &RedisString) {
+    active::set_next(ctx, key, next_deadline(ctx, key));
 }
 
 fn with_due_entries<T>(
@@ -391,7 +394,6 @@ unsafe extern "C" fn load(io: *mut raw::RedisModuleIO, slot: *mut u64, version: 
     if entries.is_empty() {
         return 0;
     }
-    // TODO(MOD-20230): Index the installed key after RDB load or RESTORE, when its name is known.
     // SAFETY: Redis supplies the out-slot and takes ownership on a return value of 1.
     unsafe { *slot = Box::into_raw(Box::new(entries)) as u64 };
     1
@@ -415,12 +417,6 @@ unsafe extern "C" fn free(_: *const c_char, slot: u64) {
     drop(unsafe { Box::from_raw(slot as *mut Entries) });
 }
 
-unsafe extern "C" fn copy(_: *mut raw::RedisModuleKeyOptCtx, slot: *mut u64) -> c_int {
-    // SAFETY: the callback receives a temporary copy of the source slot; the destination needs its own box.
-    unsafe { *slot = Box::into_raw(Box::new((*(*slot as *const Entries)).clone())) as u64 };
-    1
-}
-
 pub fn init(ctx: &Context, cron: raw::RedisModuleEventCallback) -> Status {
     // SAFETY: during module initialization Redis has populated the optional API table; it copies the config.
     unsafe {
@@ -431,12 +427,10 @@ pub fn init(ctx: &Context, cron: raw::RedisModuleEventCallback) -> Status {
             version: raw::REDISMODULE_KEY_META_VERSION.into(),
             flags: 1 << raw::REDISMODULE_META_ALLOW_IGNORE,
             reset_value: 0,
-            // TODO(MOD-20230): Index COPY's destination; transfer the entry on RENAME or MOVE.
-            copy: Some(copy),
-            rename: None,
-            move_: None,
-            // TODO(MOD-20230): Remove the entry on logical unlink/overwrite, not background free.
-            unlink: None,
+            copy: Some(active::lifecycle::copy),
+            rename: Some(active::lifecycle::transfer),
+            move_: Some(active::lifecycle::transfer),
+            unlink: Some(active::lifecycle::unlink),
             free: Some(free),
             rdb_load: Some(load),
             rdb_save: Some(save),
@@ -451,12 +445,7 @@ pub fn init(ctx: &Context, cron: raw::RedisModuleEventCallback) -> Status {
         }
         CLASS.store(id, Ordering::Relaxed);
     }
-    // TODO(MOD-20230): Clear or exchange DB indexes on flush, swap and full resync.
-    let event = raw::RedisModuleEvent {
-        id: raw::REDISMODULE_EVENT_CRON_LOOP,
-        dataver: 1,
-    };
-    raw::subscribe_to_server_event(ctx.get_raw(), event, cron)
+    active::lifecycle::subscribe(ctx, cron)
 }
 
 #[cfg(test)]
