@@ -5,10 +5,27 @@ import tempfile
 import unittest
 
 from benchmark_jobs import merge_results
-from compare_local import check_unknown_command, run_pairs, summary
+from compare_local import UnknownCommandError, check_commands, run_pairs, summary
 
 
 class MissingCommandTests(unittest.TestCase):
+    def test_command_info_for_both_benchmark_tools(self):
+        configs = [
+            {"clientconfig": [{"tool": "redis-benchmark"},
+                              {"parameters": [{"command": "JSON.COUNT doc '$.*'"}]}]},
+            {"clientconfig": {"tool": "memtier_benchmark",
+                              "arguments": "--command 'JSON.COUNT doc $' --command='GET key'"}},
+        ]
+        for config, expected in zip(configs, [["JSON.COUNT"], ["JSON.COUNT", "GET"]]):
+            with self.subTest(config=config):
+                def command_info(names):
+                    self.assertEqual(names, expected)
+                    return [None] + [[name] for name in names[1:]]
+                with self.assertRaises(UnknownCommandError):
+                    check_commands(config, command_info)
+                with self.assertRaises(ValueError):
+                    check_commands(config, lambda names: "NOPERM")
+
     def run_comparison(self, missing=(), broken=()):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -21,9 +38,9 @@ class MissingCommandTests(unittest.TestCase):
             def run(spec, module, directory):
                 calls.append(directory.name)
                 directory.mkdir(parents=True)
-                log = "ERR unknown command 'JSON.COUNT'" if directory.name in missing else 'OK'
-                (directory / 'runner.log').write_text(log)
-                check_unknown_command(directory)
+                config = {"clientconfig": {"tool": "memtier_benchmark",
+                                           "arguments": "--command 'JSON.COUNT doc $'"}}
+                check_commands(config, lambda names: [None] if directory.name in missing else [["json.count"]])
                 if directory.name in broken:
                     raise RuntimeError('Connection failed')
                 return {'ops_per_sec': 100}

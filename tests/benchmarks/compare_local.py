@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import shlex
 import signal
 import socket
 from statistics import median
@@ -44,13 +45,31 @@ class UnknownCommandError(RuntimeError):
     """The benchmark used a command unavailable in this module."""
 
 
-def check_unknown_command(directory):
-    # memtier can report throughput even when every request returned an error.
-    with (directory / "runner.log").open(errors="replace") as log:
-        for line in log:
-            match = re.search(r"ERR unknown command[^,\r\n]*", line)
-            if match:
-                raise UnknownCommandError(match[0])
+def check_commands(config, command_info):
+    client = config.get("clientconfig", {})
+    if isinstance(client, list):
+        client = {key: value for entry in client for key, value in entry.items()}
+    commands = []
+    if client.get("tool") == "memtier_benchmark":
+        args = iter(shlex.split(client.get("arguments", "")))
+        for arg in args:
+            if arg == "--command":
+                commands.append(next(args))
+            elif arg.startswith("--command="):
+                commands.append(arg.split("=", 1)[1])
+    else:
+        for entry in client.get("parameters", []):
+            if "command" in entry:
+                commands.append(entry["command"])
+    names = list(dict.fromkeys(shlex.split(command)[0] for command in commands))
+    if not names:
+        return
+    replies = command_info(names)
+    if not isinstance(replies, list) or len(replies) != len(names):
+        raise ValueError("Unexpected COMMAND INFO response")
+    missing = [name for name, reply in zip(names, replies) if reply is None]
+    if missing:
+        raise UnknownCommandError("Commands unavailable: " + ", ".join(missing))
 
 
 class LocalResetError(RuntimeError):
@@ -161,11 +180,11 @@ def run_one(spec, module, directory, datasets, redis_binary, runner, timeout):
                     os.killpg(process.pid, signal.SIGKILL)
                     process.wait()
                     raise
-        check_unknown_command(directory)
-        if code:
-            raise RuntimeError(f"Benchmark exited {code}; see {directory / 'runner.log'}")
         if not owns_server(connection, db_root):
             raise RuntimeError("Benchmark did not leave its own Redis instance running")
+        check_commands(config, lambda names: connection.execute_command("COMMAND INFO", *names))
+        if code:
+            raise RuntimeError(f"Benchmark exited {code}; see {directory / 'runner.log'}")
         measurements = {}
         raw_results = list(directory.glob("*.json"))
         if len(raw_results) != 1:
