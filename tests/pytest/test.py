@@ -2291,6 +2291,12 @@ def testMultiTargetWritesPastTypedArrayElementsKeepStorage(env):
         ('JSON.ARRAPPEND', '7'),
         ('JSON.NUMMULTBY', '2'),
         ('JSON.NUMINCRBY', '1'),
+        ('JSON.TOGGLE',),
+        ('JSON.CLEAR',),
+        ('JSON.ARRINSERT', '0', '9'),
+        ('JSON.ARRPOP',),
+        ('JSON.ARRPOP', '0'),
+        ('JSON.ARRTRIM', '0', '1'),
     ]
 
     def memory(key):
