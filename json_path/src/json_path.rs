@@ -561,6 +561,8 @@ impl std::fmt::Display for Rule {
 
 fn unescape_string_value<'a>(pair: Pair<'a, Rule>) -> Cow<'a, str> {
     let s = pair.as_str();
+    let s = s.strip_prefix(['\'', '"']).expect("opening quote");
+    let s = s.strip_suffix(['\'', '"']).expect("closing quote");
     match pair.as_rule() {
         Rule::string_value => Cow::Borrowed(s),
         Rule::string_value_escape_1 => Cow::Owned(s.replace("\\\\", "\\").replace("\\\"", "\"")),
@@ -1760,7 +1762,7 @@ impl UserPathTrackerGenerator for DummyTrackerGenerator {
 }
 
 #[allow(dead_code)]
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum PTrackerElement {
     Key(String),
     Index(usize),
@@ -1768,7 +1770,7 @@ pub enum PTrackerElement {
 
 #[allow(dead_code)]
 /* An actual representation of a path that the user gets as a result. */
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct PTracker {
     pub elements: Vec<PTrackerElement>,
 }
@@ -4139,7 +4141,7 @@ mod json_path_compiler_tests {
     #[test]
     fn static_scanner_leaves_a_leading_space_key_to_pest() {
         use super::{scan_static_path, DummyTrackerGenerator, PathCalculator};
-        // pest skips whitespace after the opening quote, so `[" a"]` names the key `a`.
+        // Quoted keys preserve leading spaces when handled by pest.
         for path in [r#"$[" a"]"#, "$[' a']"] {
             assert_eq!(scan_static_path(path), None, "{path}");
             let doc = serde_json::json!({"a": 1, " a": 2});
@@ -4150,7 +4152,7 @@ mod json_path_compiler_tests {
                 .iter()
                 .map(|v| v.inner_cloned())
                 .collect();
-            assert_eq!(values, vec![serde_json::json!(1)], "{path}");
+            assert_eq!(values, vec![serde_json::json!(2)], "{path}");
         }
     }
 

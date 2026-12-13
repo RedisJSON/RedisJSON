@@ -62,6 +62,10 @@ def test_keyspace_set(env):
         env.assertEqual(0, r.execute_command('JSON.EXIST', 'missing_key', '$'))
         env.assertEqual(None, pubsub.get_message(timeout=1))
 
+        env.assertEqual('["$[\'foo\']"]', r.execute_command('JSON.PATH', 'test_key', '$.foo'))
+        env.assertEqual(None, r.execute_command('JSON.PATH', 'missing_key', '$'))
+        env.assertEqual(None, pubsub.get_message(timeout=1))
+
         env.assertEqual(['["gogototo"]', None], r.execute_command('JSON.MGET', 'test_key', 'test_key1{test_key}', '$.foo'))
         env.assertEqual(None, pubsub.get_message(timeout=1))       
 
