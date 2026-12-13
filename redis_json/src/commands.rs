@@ -467,6 +467,7 @@ macro_rules! json_copy_command {
             acl_categories: [Write, Single("json")],
             arity: -5,
             complexity: "O(M+N) where M is the replaced value size and N is the copied value size, plus path traversal",
+            since: "99.99.99",
             summary: "Copy one JSON value to one destination location",
             key_spec: [
                 { flags: [ReadOnly, Access], begin_search: Index({ index: 1 }),

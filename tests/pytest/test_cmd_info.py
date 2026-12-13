@@ -1,5 +1,5 @@
 from docs_utils import *
-from docs_utils import _kv_list_to_dict
+from docs_utils import _kv_list_to_dict, _extract_docs_for_command
 
 
 class testCommandDocsAndHelp:
@@ -103,6 +103,41 @@ class testCommandDocsAndHelp:
             since="2.0.0",
             group="module",
         )
+
+    def test_command_docs_json_copy(self):
+        env = self.env
+        if server_version_is_less_than("7.0.0"):
+            env.skip()
+        docs = _extract_docs_for_command(env.cmd('COMMAND DOCS JSON.COPY'), 'json.copy')
+        env.assertEqual(docs['summary'], 'Copy one JSON value to one destination location')
+        env.assertEqual(docs['complexity'],
+                        'O(M+N) where M is the replaced value size and N is the copied value size, plus path traversal')
+        env.assertEqual(docs['since'], '99.99.99')
+        env.assertEqual(docs['group'], 'module')
+        args = [_kv_list_to_dict(arg) for arg in docs['arguments']]
+        env.assertEqual([(arg['name'], arg['type']) for arg in args], [
+            ('source_key', 'key'), ('source_path', 'string'),
+            ('destination_key', 'key'), ('destination_path', 'string'),
+            ('condition', 'oneof'),
+        ])
+        env.assertEqual(args[0]['key_spec_index'], 0)
+        env.assertEqual(args[2]['key_spec_index'], 1)
+        env.assertEqual(args[4]['flags'], ['optional'])
+        options = [_kv_list_to_dict(arg) for arg in args[4]['arguments']]
+        env.assertEqual([(arg['name'], arg['type'], arg['token']) for arg in options],
+                        [('nx', 'pure-token', 'NX'), ('xx', 'pure-token', 'XX')])
+        info = env.cmd('COMMAND INFO JSON.COPY')[0]
+        env.assertEqual(info[1], -5)
+        env.assertEqual(len(info[8]), 2)
+        for spec, position in zip(info[8], (1, 3)):
+            spec = _kv_list_to_dict(spec)
+            begin = _kv_list_to_dict(spec['begin_search'])
+            env.assertEqual(begin['type'], 'index')
+            env.assertEqual(_kv_list_to_dict(begin['spec']), {'index': position})
+            find = _kv_list_to_dict(spec['find_keys'])
+            env.assertEqual(find['type'], 'range')
+            env.assertEqual(_kv_list_to_dict(find['spec']),
+                            {'lastkey': 0, 'keystep': 1, 'limit': 0})
 
     def test_command_docs_json_debug(self):
         env = self.env

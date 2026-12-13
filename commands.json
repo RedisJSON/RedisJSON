@@ -1,4 +1,45 @@
 {
+  "JSON.COPY": {
+    "summary": "Copy one JSON value to one destination location",
+    "complexity": "O(M+N) where M is the replaced value size and N is the copied value size, plus path traversal",
+    "arguments": [
+      {
+        "name": "source_key",
+        "type": "key"
+      },
+      {
+        "name": "source_path",
+        "type": "string"
+      },
+      {
+        "name": "destination_key",
+        "type": "key"
+      },
+      {
+        "name": "destination_path",
+        "type": "string"
+      },
+      {
+        "name": "condition",
+        "type": "oneof",
+        "arguments": [
+          {
+            "name": "nx",
+            "type": "pure-token",
+            "token": "NX"
+          },
+          {
+            "name": "xx",
+            "type": "pure-token",
+            "token": "XX"
+          }
+        ],
+        "optional": true
+      }
+    ],
+    "since": "99.99.99",
+    "group": "json"
+  },
   "JSON.DEL": {
     "summary": "Deletes a value",
     "complexity": "O(N) when path is evaluated to a single value where N is the size of the deleted value, O(N) when path is evaluated to multiple values, where N is the size of the key",
