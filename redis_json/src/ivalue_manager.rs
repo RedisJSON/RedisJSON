@@ -859,6 +859,14 @@ impl<'a> Manager for RedisIValueJsonKeyManager<'a> {
         value.clone()
     }
 
+    fn clone_without_members(&self, value: &IValue, paths: &[&[String]]) -> RedisResult<IValue> {
+        let mut visible = value.clone();
+        for path in paths {
+            remove_member_path(&mut visible, path);
+        }
+        Ok(visible)
+    }
+
     fn create_object(&self, fields: Vec<(String, IValue)>) -> RedisResult<IValue> {
         let mut object =
             IObject::with_capacity(fields.len()).map_err(|e| RedisError::String(e.to_string()))?;

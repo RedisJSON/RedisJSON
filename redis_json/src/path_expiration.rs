@@ -1,7 +1,10 @@
-use crate::manager::{Manager, WriteHolder};
+use crate::manager::{Manager, ReadHolder, WriteHolder};
 use json_path::select_value::SelectValue;
-use redis_module::{key::RedisKey, raw, Context, RedisError, RedisResult, RedisString, Status};
-use std::collections::HashSet;
+use redis_module::{
+    key::RedisKey, raw, Context, ContextFlags, RedisError, RedisResult, RedisString, Status,
+};
+use std::borrow::Borrow;
+use std::collections::{HashMap, HashSet};
 use std::ffi::{c_char, c_int, c_void};
 use std::sync::atomic::{AtomicI32, Ordering};
 
@@ -86,11 +89,12 @@ fn sweep_due(
     result
 }
 
-pub fn sweep<M: Manager>(manager: &M, ctx: &Context, key: &RedisString) -> RedisResult<()> {
-    let id = CLASS.load(Ordering::Relaxed);
-    if id < 0 {
-        return Ok(());
-    }
+fn with_due_entries<T>(
+    ctx: &Context,
+    key: &RedisString,
+    id: c_int,
+    visit: impl FnOnce(&mut Entries, u64, RedisKey) -> RedisResult<T>,
+) -> RedisResult<Option<T>> {
     let mode = raw::KeyMode::READ
         | raw::KeyMode::from_bits_retain(raw::REDISMODULE_OPEN_KEY_NOEFFECTS as c_int);
     let handle = raw::open_key(ctx.get_raw(), key.inner, mode);
@@ -101,27 +105,107 @@ pub fn sweep<M: Manager>(manager: &M, ctx: &Context, key: &RedisString) -> Redis
     unsafe { raw::RedisModule_GetKeyMeta.unwrap()(id, handle, &mut slot) };
     // SAFETY: this class owns the boxed Entries; the command runs under the Redis lock.
     let Some(entries) = (unsafe { (slot as *mut Entries).as_mut() }) else {
-        return Ok(());
+        return Ok(None);
     };
     // SAFETY: the Redis clock API is initialized before the metadata class is registered.
     let now = unsafe { raw::RedisModule_CachedMicroseconds.unwrap()() } as u64 / 1000;
     if entries.first().is_none_or(|entry| entry.deadline_ms > now) {
-        return Ok(());
+        return Ok(None);
     }
-    let mut holder = manager.open_key_write(ctx, key.safe_clone(ctx))?;
-    let was_nonempty = holder
-        .get_value()?
-        .is_some_and(|v| v.is_empty() == Some(false));
-    sweep_due(entries, now, |path| holder.delete_member_path(path))?;
-    if was_nonempty
-        && holder
-            .get_value()?
-            .is_some_and(|v| v.is_empty() == Some(true))
-    {
-        drop(read_key);
-        holder.delete()?;
+    visit(entries, now, read_key).map(Some)
+}
+
+const REPLAY: ContextFlags = ContextFlags::REPLICATED.union(ContextFlags::LOADING);
+
+pub fn sweep<M: Manager>(manager: &M, ctx: &Context, key: &RedisString) -> RedisResult<()> {
+    let id = CLASS.load(Ordering::Relaxed);
+    if id >= 0 && !ctx.get_flags().intersects(ContextFlags::SLAVE | REPLAY) {
+        with_due_entries(ctx, key, id, |entries, now, read_key| {
+            let mut holder = manager.open_key_write(ctx, key.safe_clone(ctx))?;
+            let was_nonempty = holder
+                .get_value()?
+                .is_some_and(|v| v.is_empty() == Some(false));
+            sweep_due(entries, now, |path| holder.delete_member_path(path))?;
+            if was_nonempty
+                && holder
+                    .get_value()?
+                    .is_some_and(|v| v.is_empty() == Some(true))
+            {
+                drop(read_key);
+                holder.delete()?;
+            }
+            Ok(())
+        })?;
     }
     Ok(())
+}
+
+pub(crate) fn visible_object<M: Manager>(
+    manager: &M,
+    doc: &M::V,
+    paths: &[&[String]],
+) -> RedisResult<M::O> {
+    let Some(items) = doc.items() else {
+        return Ok(manager.clone_value(doc));
+    };
+    let mut branches: HashMap<&str, Vec<&[String]>> = HashMap::new();
+    for path in paths {
+        if let Some((name, rest)) = path.split_first() {
+            branches.entry(name).or_default().push(rest);
+        }
+    }
+    let mut fields = Vec::with_capacity(doc.len().unwrap_or_default());
+    for (name, value) in items {
+        let child = match branches.get(name) {
+            Some(tails) if tails.iter().any(|tail| tail.is_empty()) => continue,
+            Some(tails) => visible_object(manager, value.as_ref(), tails)?,
+            None => manager.clone_value(value.as_ref()),
+        };
+        fields.push((name.to_owned(), child));
+    }
+    manager.create_object(fields)
+}
+
+enum VisibleRead<M: Manager> {
+    Stored(M::ReadHolder),
+    Filtered(M::O),
+}
+
+impl<M: Manager> ReadHolder<M::V> for VisibleRead<M> {
+    fn get_value(&self) -> RedisResult<Option<&M::V>> {
+        match self {
+            Self::Stored(holder) => holder.get_value(),
+            Self::Filtered(doc) => Ok(Some(doc.borrow())),
+        }
+    }
+}
+
+pub(crate) fn open_visible<M: Manager>(
+    manager: &M,
+    ctx: &Context,
+    key: &RedisString,
+) -> RedisResult<impl ReadHolder<M::V>> {
+    let stored = manager.open_key_read(ctx, key)?;
+    let id = CLASS.load(Ordering::Relaxed);
+    if id < 0 {
+        return Ok(VisibleRead::Stored(stored));
+    }
+    let flags = ctx.get_flags();
+    if flags.contains(ContextFlags::SLAVE) && !flags.intersects(REPLAY) {
+        if let Some(doc) = stored.get_value()? {
+            if let Some(filtered) = with_due_entries(ctx, key, id, |entries, now, _| {
+                let paths = entries
+                    .iter()
+                    .take_while(|e| e.deadline_ms <= now)
+                    .map(|e| e.path.as_slice())
+                    .collect::<Vec<_>>();
+                manager.clone_without_members(doc, &paths)
+            })? {
+                return Ok(VisibleRead::<M>::Filtered(filtered));
+            }
+        }
+    }
+    Ok(VisibleRead::Stored(stored))
 }
 
 pub(crate) fn apply(

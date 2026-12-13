@@ -125,6 +125,13 @@ pub trait Manager {
     /// Copy a JSON value into detached storage, preserving its value representation.
     fn clone_value(&self, value: &Self::V) -> Self::O;
 
+    fn clone_without_members(&self, value: &Self::V, paths: &[&[String]]) -> RedisResult<Self::O>
+    where
+        Self: Sized,
+    {
+        crate::path_expiration::visible_object(self, value, paths)
+    }
+
     /// Construct an object from unique fields, in the supplied order, taking ownership
     /// of their values. On failure, release any values already consumed.
     /// Implementations must not mutate stored documents or emit replication effects.

@@ -140,6 +140,46 @@ def test_lazy_expiration_skips_multikey_commands_and_only_deletes_object_members
     env.expect('JSON.GET', 'doc').equal('{"a":[2]}')
 
 
+def test_replica_reads_hide_expired_members_without_sweeping():
+    env = Env(decodeResponses=True)
+    if not env.useSlaves or env.isCluster():
+        env.skip()
+    env.skipOnVersionSmaller('8.6')
+    primary = env.getConnection()
+    replica = env.getSlaveConnection()
+    key = 'replica-expiry'
+    primary.execute_command('JSON.SET', key, '$', '{"obj":{"a.b":1,"keep":2}}')
+    env.assertEqual(primary.execute_command('WAIT', 1, 10000), 1)
+    original = replica.config_get('replica-read-only')['replica-read-only']
+    replica.config_set('replica-read-only', 'no')
+    try:
+        env.assertEqual(replica.execute_command(CMD, key, 0, 'PATHS', 1, "$.obj['a.b']"), [1])
+        payload = replica.execute_command('DUMP', key, NEVER_DECODE=True)
+        for read_only in ('no', 'yes'):
+            replica.config_set('replica-read-only', read_only)
+            env.assertEqual(replica.execute_command('JSON.GET', key), '{"obj":{"keep":2}}')
+            env.assertEqual(replica.execute_command('JSON.GET', key, "$.obj['a.b']"), '[]')
+            env.assertEqual(replica.execute_command('JSON.GET', key, '$.obj.*'), '[2]')
+            env.assertEqual(replica.execute_command('JSON.MGET', key, "$.obj['a.b']"), ['[]'])
+            env.assertEqual(replica.execute_command('JSON.EXIST', key, "$.obj['a.b']"), 0)
+            env.assertEqual(replica.execute_command('JSON.OBJKEYS', key, '.obj'), ['keep'])
+            env.assertEqual(replica.execute_command('JSON.OBJLEN', key, '.obj'), 2)
+            env.assertEqual(replica.execute_command('DUMP', key, NEVER_DECODE=True), payload)
+        replica.config_set('replica-read-only', 'no')
+        env.assertEqual(replica.execute_command(CMD, key, 0, 'PATHS', 1, '$.obj'), [1])
+        env.assertEqual(replica.execute_command('JSON.GET', key), '{}')
+        env.assertEqual(replica.execute_command('JSON.OBJLEN', key), 1)
+        env.assertEqual(replica.exists(key), 1)
+        env.assertEqual(replica.execute_command(CMD, key, FUTURE, 'XX', 'PATHS', 1, '$.obj'), [1])
+        env.assertEqual(primary.execute_command('JSON.GET', key, "$.obj['a.b']"), '[1]')
+        primary.execute_command('JSON.NUMINCRBY', key, "$.obj['a.b']", 3)
+        primary.execute_command(CMD, key, FUTURE, 'PATHS', 1, "$.obj['a.b']")
+        env.assertEqual(primary.execute_command('WAIT', 1, 10000), 1)
+        env.assertEqual(replica.execute_command('JSON.GET', key, "$.obj['a.b']"), '[4]')
+    finally:
+        replica.config_set('replica-read-only', original)
+
+
 def test_json_pexpireat_invalid_arguments():
     env = Env(decodeResponses=True)
     for timestamp in (-1, 70368744177664, '1.5', 'not-an-integer'):

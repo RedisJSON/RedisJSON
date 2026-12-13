@@ -19,6 +19,7 @@ use crate::manager::{
     err_invalid_path, err_invalid_path_or, err_projection_readonly, Manager, ReadHolder,
     UpdateInfo, WriteHolder, ERR_RECURSION_LIMIT_EXCEEDED,
 };
+use crate::path_expiration::open_visible;
 use crate::redisjson::{Format, Path, ReplyFormat, SetOptions, JSON_ROOT_PATH};
 use ijson::FloatType;
 use json_path::select_value::{SelectValue, SelectValueType, ValueRef};
@@ -258,7 +259,7 @@ pub fn json_exist_command_impl<M: Manager>(
     if query.is_projection() {
         return Err(err_projection_readonly());
     }
-    let key = manager.open_key_read(ctx, &key)?;
+    let key = open_visible(&manager, ctx, &key)?;
     let exists = match key.get_value()? {
         Some(value) => json_path::exists(query, value),
         None => false,
@@ -439,7 +440,7 @@ pub fn json_get_command_impl<M: Manager>(
         paths.push(Path::default());
     }
 
-    let key = manager.open_key_read(ctx, &key)?;
+    let key = open_visible(&manager, ctx, &key)?;
     let value = match key.get_value()? {
         Some(doc) => KeyValue::new(doc).to_json(paths, &format_options)?,
         None => RedisValue::Null,
@@ -1542,21 +1543,19 @@ pub fn json_mget_command_impl<M: Manager>(
         let results: RedisResult<Vec<_>> = keys
             .iter()
             .map(|key| {
-                manager
-                    .open_key_read(ctx, key)
-                    .map_or(Ok(RedisValue::Null), |json_key| {
-                        json_key.get_value().map_or(Ok(RedisValue::Null), |value| {
-                            value.map_or(Ok(RedisValue::Null), |doc| {
-                                let key_value = KeyValue::new(doc);
-                                let res = if !path.is_legacy() {
-                                    key_value.to_string_multi(path.get_path(), &format_options)
-                                } else {
-                                    key_value.to_string_single(path.get_path(), &format_options)
-                                };
-                                Ok(res.map_or(RedisValue::Null, |v| v.into()))
-                            })
+                open_visible(&manager, ctx, key).map_or(Ok(RedisValue::Null), |json_key| {
+                    json_key.get_value().map_or(Ok(RedisValue::Null), |value| {
+                        value.map_or(Ok(RedisValue::Null), |doc| {
+                            let key_value = KeyValue::new(doc);
+                            let res = if !path.is_legacy() {
+                                key_value.to_string_multi(path.get_path(), &format_options)
+                            } else {
+                                key_value.to_string_single(path.get_path(), &format_options)
+                            };
+                            Ok(res.map_or(RedisValue::Null, |v| v.into()))
                         })
                     })
+                })
             })
             .collect();
 
@@ -1612,7 +1611,7 @@ pub fn json_type_command_impl<M: Manager>(
     let key = args.next_arg()?;
     let path = args.next_str().map(Path::new).unwrap_or_default();
 
-    let key = manager.open_key_read(ctx, &key)?;
+    let key = open_visible(&manager, ctx, &key)?;
 
     let value = if path.is_legacy() {
         json_type_legacy::<M>(&key, path.get_path())?
@@ -1628,7 +1627,7 @@ pub fn json_type_command_impl<M: Manager>(
     }
 }
 
-pub fn json_type_impl<M: Manager>(redis_key: &M::ReadHolder, path: &str) -> RedisResult {
+pub fn json_type_impl<M: Manager>(redis_key: &impl ReadHolder<M::V>, path: &str) -> RedisResult {
     let root = redis_key.get_value()?;
     let value = match root {
         Some(root) => KeyValue::new(root)
@@ -1642,7 +1641,7 @@ pub fn json_type_impl<M: Manager>(redis_key: &M::ReadHolder, path: &str) -> Redi
     Ok(value)
 }
 
-fn json_type_legacy<M: Manager>(redis_key: &M::ReadHolder, path: &str) -> RedisResult {
+fn json_type_legacy<M: Manager>(redis_key: &impl ReadHolder<M::V>, path: &str) -> RedisResult {
     // A legacy path that normalizes to a projection (e.g. `a + 1` -> `$.a + 1`) addresses no
     // node; reject it explicitly instead of letting the lenient `map_or(Null)` swallow the
     // projection error into a silent nil.
@@ -2241,7 +2240,7 @@ pub fn json_str_len_command_impl<M: Manager>(
     let key = args.next_arg()?;
     let path = args.next_str().map(Path::new).unwrap_or_default();
 
-    let key = manager.open_key_read(ctx, &key)?;
+    let key = open_visible(&manager, ctx, &key)?;
 
     if path.is_legacy() {
         json_str_len_legacy::<M>(&key, path.get_path())
@@ -2251,7 +2250,7 @@ pub fn json_str_len_command_impl<M: Manager>(
 }
 
 fn json_str_len_impl<M: Manager>(
-    redis_key: &M::ReadHolder,
+    redis_key: &impl ReadHolder<M::V>,
     ctx: &Context,
     path: &str,
 ) -> RedisResult {
@@ -2273,7 +2272,7 @@ fn json_str_len_impl<M: Manager>(
     Ok(res.into())
 }
 
-fn json_str_len_legacy<M: Manager>(redis_key: &M::ReadHolder, path: &str) -> RedisResult {
+fn json_str_len_legacy<M: Manager>(redis_key: &impl ReadHolder<M::V>, path: &str) -> RedisResult {
     match redis_key.get_value()? {
         Some(doc) => Ok(RedisValue::Integer(KeyValue::new(doc).str_len(path)? as i64)),
         None => Ok(RedisValue::Null),
@@ -2522,7 +2521,7 @@ pub fn json_arr_index_command_impl<M: Manager>(
 
     args.done()?; // TODO: Add to other functions as well to terminate args list
 
-    let key = manager.open_key_read(ctx, &key)?;
+    let key = open_visible(&manager, ctx, &key)?;
 
     let json_value: Value = serde_json::from_str(value)?;
 
@@ -2763,7 +2762,7 @@ pub fn json_arr_len_command_impl<M: Manager>(
     let key = args.next_arg()?;
     let path = args.next_str().map(Path::new).unwrap_or_default();
     let is_legacy = path.is_legacy();
-    let key = manager.open_key_read(ctx, &key)?;
+    let key = open_visible(&manager, ctx, &key)?;
     let root = match key.get_value()? {
         Some(k) => k,
         None if is_legacy => {
@@ -3206,15 +3205,15 @@ pub fn json_obj_keys_command_impl<M: Manager>(
     let key = args.next_arg()?;
     let path = args.next_str().map(Path::new).unwrap_or_default();
 
-    let mut key = manager.open_key_read(ctx, &key)?;
+    let key = open_visible(&manager, ctx, &key)?;
     if path.is_legacy() {
-        json_obj_keys_legacy::<M>(&mut key, path.get_path())
+        json_obj_keys_legacy::<M>(&key, path.get_path())
     } else {
-        json_obj_keys_impl::<M>(&mut key, path.get_path())
+        json_obj_keys_impl::<M>(&key, path.get_path())
     }
 }
 
-fn json_obj_keys_impl<M: Manager>(redis_key: &mut M::ReadHolder, path: &str) -> RedisResult {
+fn json_obj_keys_impl<M: Manager>(redis_key: &impl ReadHolder<M::V>, path: &str) -> RedisResult {
     let root = redis_key
         .get_value()?
         .ok_or_else(RedisError::nonexistent_key)?;
@@ -3233,7 +3232,7 @@ fn json_obj_keys_impl<M: Manager>(redis_key: &mut M::ReadHolder, path: &str) -> 
     Ok(res)
 }
 
-fn json_obj_keys_legacy<M: Manager>(redis_key: &mut M::ReadHolder, path: &str) -> RedisResult {
+fn json_obj_keys_legacy<M: Manager>(redis_key: &impl ReadHolder<M::V>, path: &str) -> RedisResult {
     // Reject a legacy-normalized projection rather than swallowing the error to nil (see
     // `json_type_legacy`).
     if compile(path).is_ok_and(|q| q.is_projection()) {
@@ -3593,7 +3592,7 @@ pub fn json_resp_command_impl<M: Manager>(
         Some(s) => Path::new(s.try_as_str()?),
     };
 
-    let key = manager.open_key_read(ctx, &key)?;
+    let key = open_visible(&manager, ctx, &key)?;
     key.get_value()?.map_or(Ok(RedisValue::Null), |doc| {
         KeyValue::new(doc).resp_serialize(path)
     })
