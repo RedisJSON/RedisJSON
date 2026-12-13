@@ -1,4 +1,5 @@
 import json
+import shlex
 from pathlib import Path
 
 from RLTest import Env
@@ -103,8 +104,16 @@ def test_json_copy_aof_replay_and_rewrite(env):
 
             # The rewrite puts the first batch in the RDB preamble. Only the five
             # successful copies in the second batch belong in the incremental AOF.
-            aof_dir = Path(env.cmd('CONFIG', 'GET', 'dir')[1])
-            incremental = list(aof_dir.rglob('*.incr.aof'))
+            # CI workers share dir, but each server has its own AOF manifest.
+            aof_dir = (Path(env.cmd('CONFIG', 'GET', 'dir')[1]) /
+                       env.cmd('CONFIG', 'GET', 'appenddirname')[1])
+            manifest = aof_dir / (env.cmd('CONFIG', 'GET', 'appendfilename')[1] + '.manifest')
+            incremental = []
+            for line in manifest.read_text().splitlines():
+                tokens = shlex.split(line)
+                fields = dict(zip(tokens[::2], tokens[1::2]))
+                if fields.get('type') == 'i':
+                    incremental.append(aof_dir / fields['file'])
             env.assertTrue(bool(incremental), message='incremental AOF not found')
             copies = sum(path.read_bytes().upper().count(b'JSON.COPY') for path in incremental)
             env.assertEqual(copies, 5, message='missing, duplicate or skipped copies propagated')
