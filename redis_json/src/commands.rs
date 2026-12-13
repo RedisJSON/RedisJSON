@@ -556,7 +556,7 @@ pub fn json_copy_command_impl<M: Manager>(
                 .into_iter()
                 .next()
                 .ok_or_else(err_invalid_path)?;
-            let reply_path = KeyValue::<M::V>::format_path(selected.path_tracker.unwrap());
+            let reply_path = KeyValue::<M::V>::format_path(selected.path_tracker.as_ref().unwrap());
             let serialized = serde_json::to_string(selected.res.as_ref())?;
             let written = destination.set_value(Vec::new(), doc)?;
             (vec![copy_reply(reply_path, serialized, written)], written)

@@ -534,13 +534,13 @@ impl<'a, V: SelectValue + 'a> KeyValue<'a, V> {
             let tracker = matched
                 .path_tracker
                 .expect("stored match has a path tracker");
-            paths.push(Value::String(Self::format_path(tracker)));
+            paths.push(Value::String(Self::format_path(&tracker)));
             ControlFlow::<()>::Continue(())
         });
         Ok(paths)
     }
 
-    pub(crate) fn format_path(tracker: PTracker) -> String {
+    pub(crate) fn format_path(tracker: &PTracker) -> String {
         let capacity = 1 + tracker
             .elements
             .iter()
@@ -551,11 +551,11 @@ impl<'a, V: SelectValue + 'a> KeyValue<'a, V> {
             .sum::<usize>();
         let mut path_bytes = Vec::with_capacity(capacity);
         path_bytes.push(b'$');
-        for element in tracker.elements {
+        for element in &tracker.elements {
             path_bytes.push(b'[');
             match element {
                 PTrackerElement::Key(key) => {
-                    Self::write_normalized_name(&mut path_bytes, &key);
+                    Self::write_normalized_name(&mut path_bytes, key);
                 }
                 PTrackerElement::Index(index) => {
                     write!(path_bytes, "{index}").expect("writing to a Vec cannot fail");
