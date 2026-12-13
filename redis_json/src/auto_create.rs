@@ -300,11 +300,9 @@ pub(crate) fn prepare_copy<M: Manager>(
     {
         validate_legacy_creation_path(query, doc)?;
     }
-    let mut match_order = HashMap::new();
+    let mut match_order: HashMap<&PTracker, usize> = HashMap::new();
     for (index, tracker) in trackers.iter().enumerate() {
-        match_order
-            .entry(tracker.clone().to_string_path())
-            .or_insert(index);
+        match_order.entry(tracker).or_insert(index);
     }
     let mut additions = prepared.additions?;
     let mut replacement_indices = Vec::new();
@@ -313,9 +311,10 @@ pub(crate) fn prepare_copy<M: Manager>(
         match update {
             UpdateInfo::SUI(update) => {
                 // SET already pruned overlaps; skipping a parent must not restore its children.
-                let path = update.path.clone().to_string_path();
-                let index = match_order[&path];
-                if Some(path.as_slice()) != source_location && seen.insert(path) {
+                let index = match_order[&update.path];
+                let is_source = source_location
+                    .is_some_and(|source| update.path.clone().to_string_path() == source);
+                if !is_source && seen.insert(index) {
                     replacement_indices.push(index);
                 }
             }
@@ -328,14 +327,17 @@ pub(crate) fn prepare_copy<M: Manager>(
                 {
                     continue;
                 }
-                let mut destination = parent_path.clone();
-                destination.push(update.key.clone());
-                if !seen.insert(destination.clone()) {
+                let mut destination = update.path;
+                destination
+                    .elements
+                    .push(PTrackerElement::Key(update.key.clone()));
+                let index = match_order[&destination];
+                if !seen.insert(index) {
                     continue;
                 }
-                check_depth::<M::V>(value.borrow(), destination.len())?;
+                check_depth::<M::V>(value.borrow(), destination.elements.len())?;
                 additions.push(Addition {
-                    destination_indices: vec![match_order[&destination]],
+                    destination_indices: vec![index],
                     parent: parent_path,
                     key: update.key,
                     value: value.clone(),
@@ -357,7 +359,7 @@ pub(crate) fn prepare_copy<M: Manager>(
             // Canonicalize duplicates to the first match; retain only indices.
             let mut seen = HashSet::new();
             for index in &mut destination_indices {
-                *index = match_order[&trackers[*index].clone().to_string_path()];
+                *index = match_order[&trackers[*index]];
             }
             destination_indices.retain(|index| seen.insert(*index));
             CopyCreation {
