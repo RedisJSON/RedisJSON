@@ -96,6 +96,13 @@ impl<'a, V: SelectValue> Serialize for Values<'a, V> {
     }
 }
 
+fn parse_optional_path<'a>(arg: Option<RedisString>) -> RedisResult<Path<'a>> {
+    match arg {
+        Some(arg) => Ok(Path::new(arg.try_as_str()?)),
+        None => Ok(Path::default()),
+    }
+}
+
 fn is_resp3(ctx: &Context) -> bool {
     ctx.get_flags()
         .contains(redis_module::ContextFlags::FLAGS_RESP3)
@@ -403,7 +410,8 @@ fn json_read_command_impl<M: Manager, const PATHS: bool>(
 
     let mut format_options = ReplyFormatOptions::new(is_resp3(ctx), ReplyFormat::STRING);
 
-    while let Ok(arg) = args.next_str() {
+    while let Some(arg) = args.next() {
+        let arg = arg.try_as_str()?;
         match arg {
             // fast way to consider arg a path by using the max length of all possible subcommands
             // See #390 for the comparison of this function with/without this optimization
@@ -1771,7 +1779,7 @@ pub fn json_type_command_impl<M: Manager>(
 ) -> RedisResult {
     let mut args = args.into_iter().skip(1);
     let key = args.next_arg()?;
-    let path = args.next_str().map(Path::new).unwrap_or_default();
+    let path = parse_optional_path(args.next())?;
 
     let key = manager.open_key_read(ctx, &key)?;
 
@@ -2400,7 +2408,7 @@ pub fn json_str_len_command_impl<M: Manager>(
 ) -> RedisResult {
     let mut args = args.into_iter().skip(1);
     let key = args.next_arg()?;
-    let path = args.next_str().map(Path::new).unwrap_or_default();
+    let path = parse_optional_path(args.next())?;
 
     let key = manager.open_key_read(ctx, &key)?;
 
@@ -2922,7 +2930,7 @@ pub fn json_arr_len_command_impl<M: Manager>(
 ) -> RedisResult {
     let mut args = args.into_iter().skip(1);
     let key = args.next_arg()?;
-    let path = args.next_str().map(Path::new).unwrap_or_default();
+    let path = parse_optional_path(args.next())?;
     let is_legacy = path.is_legacy();
     let key = manager.open_key_read(ctx, &key)?;
     let root = match key.get_value()? {
@@ -3064,8 +3072,8 @@ pub fn json_arr_pop_command_impl<M: Manager>(
 
     let path = if let Some(arg) = args.next() {
         if arg.try_as_str()?.eq_ignore_ascii_case(CMD_ARG_FORMAT) {
-            if let Ok(next) = args.next_str() {
-                format_options.format = ReplyFormat::from_str(next)?;
+            if let Some(next) = args.next() {
+                format_options.format = ReplyFormat::from_str(next.try_as_str()?)?;
                 if format_options.format == ReplyFormat::STRING {
                     // ARRPOP FORMAT STRING is not supported
                     return Err(RedisError::Str("ERR wrong reply format"));
@@ -3365,7 +3373,7 @@ pub fn json_obj_keys_command_impl<M: Manager>(
 ) -> RedisResult {
     let mut args = args.into_iter().skip(1);
     let key = args.next_arg()?;
-    let path = args.next_str().map(Path::new).unwrap_or_default();
+    let path = parse_optional_path(args.next())?;
 
     let mut key = manager.open_key_read(ctx, &key)?;
     if path.is_legacy() {
@@ -3467,7 +3475,7 @@ pub fn json_obj_len_command_impl<M: Manager>(
     let mut args = args.into_iter().skip(1);
     let key = args.next_arg()?;
 
-    let path = args.next_str().map(Path::new).unwrap_or_default();
+    let path = parse_optional_path(args.next())?;
 
     let key = manager.open_key_read(ctx, &key)?;
     if path.is_legacy() {
@@ -3567,7 +3575,7 @@ pub fn json_clear_command_impl<M: Manager>(
 
     let key = args.next_arg()?;
 
-    let path = args.next_str().map(Path::new).unwrap_or_default();
+    let path = parse_optional_path(args.next())?;
     let path = path.get_path();
 
     let mut redis_key = manager.open_key_write(ctx, key)?;
@@ -3663,7 +3671,7 @@ pub fn json_debug_command_impl<M: Manager>(
     match args.next_str()?.to_uppercase().as_str() {
         "MEMORY" => {
             let key = args.next_arg()?;
-            let path = args.next_str().map(Path::new).unwrap_or_default();
+            let path = parse_optional_path(args.next())?;
 
             let key = manager.open_key_read(ctx, &key)?;
             if path.is_legacy() {
