@@ -14,7 +14,7 @@ import time
 from redis.client import parse_info
 import yaml
 
-from compare_local import escape_dataset_unicode, run_pairs, throughput
+from compare_local import check_unknown_command, escape_dataset_unicode, run_pairs, throughput
 
 
 class RemoteResetError(RuntimeError):
@@ -161,6 +161,7 @@ def run_one(spec, module, directory, datasets, inventory, key, remote_config):
                                            stderr=subprocess.STDOUT, timeout=1800)
             except subprocess.TimeoutExpired as error:
                 raise RemoteResetError('Remote client timed out; stopping before another workload') from error
+        check_unknown_command(directory)
         if completed.returncode:
             raise RuntimeError(f'Benchmark exited {completed.returncode}; see {directory / "runner.log"}')
         server, loaded, checksum = remote_commands(inventory, key, [
