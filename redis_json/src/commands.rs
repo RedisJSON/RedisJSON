@@ -543,6 +543,7 @@ pub fn json_copy_command_impl<M: Manager>(
         let selected = selected.ok_or_else(crate::manager::err_copy_source_path)?;
         (
             manager.clone_value(&selected.res),
+            // visit_once_with_paths enables path tracking for every match, including the root.
             selected.path_tracker.unwrap().to_string_path(),
         )
     };
