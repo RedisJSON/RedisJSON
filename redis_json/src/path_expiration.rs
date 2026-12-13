@@ -89,12 +89,15 @@ fn sweep_due(
     result
 }
 
-fn with_due_entries<T>(
+fn with_entries<T>(
     ctx: &Context,
     key: &RedisString,
     id: c_int,
-    visit: impl FnOnce(&mut Entries, u64, RedisKey) -> RedisResult<T>,
-) -> RedisResult<Option<T>> {
+    visit: impl FnOnce(Option<(&mut Entries, RedisKey)>) -> RedisResult<T>,
+) -> RedisResult<T> {
+    if id < 0 {
+        return visit(None);
+    }
     let mode = raw::KeyMode::READ
         | raw::KeyMode::from_bits_retain(raw::REDISMODULE_OPEN_KEY_NOEFFECTS as c_int);
     let handle = raw::open_key(ctx.get_raw(), key.inner, mode);
@@ -104,15 +107,58 @@ fn with_due_entries<T>(
     // SAFETY: GetKeyMeta accepts null handles and leaves slot zero when the class is absent.
     unsafe { raw::RedisModule_GetKeyMeta.unwrap()(id, handle, &mut slot) };
     // SAFETY: this class owns the boxed Entries; the command runs under the Redis lock.
-    let Some(entries) = (unsafe { (slot as *mut Entries).as_mut() }) else {
-        return Ok(None);
-    };
-    // SAFETY: the Redis clock API is initialized before the metadata class is registered.
-    let now = unsafe { raw::RedisModule_CachedMicroseconds.unwrap()() } as u64 / 1000;
-    if entries.first().is_none_or(|entry| entry.deadline_ms > now) {
-        return Ok(None);
+    let entries = unsafe { (slot as *mut Entries).as_mut() };
+    visit(entries.map(|entries| (entries, read_key)))
+}
+
+fn with_due_entries<T>(
+    ctx: &Context,
+    key: &RedisString,
+    id: c_int,
+    visit: impl FnOnce(&mut Entries, u64, RedisKey) -> RedisResult<T>,
+) -> RedisResult<Option<T>> {
+    with_entries(ctx, key, id, |metadata| {
+        let Some((entries, read_key)) = metadata else {
+            return Ok(None);
+        };
+        // SAFETY: the Redis clock API is initialized before the metadata class is registered.
+        let now = unsafe { raw::RedisModule_CachedMicroseconds.unwrap()() } as u64 / 1000;
+        if entries.first().is_none_or(|entry| entry.deadline_ms > now) {
+            return Ok(None);
+        }
+        visit(entries, now, read_key).map(Some)
+    })
+}
+
+pub(crate) fn delete_paths<M: Manager>(
+    ctx: &Context,
+    key: &RedisString,
+    holder: &mut M::WriteHolder,
+    paths: Vec<MemberPath>,
+) -> RedisResult<i64> {
+    if paths.is_empty() {
+        return Ok(0);
     }
-    visit(entries, now, read_key).map(Some)
+    with_entries(ctx, key, CLASS.load(Ordering::Relaxed), |mut metadata| {
+        let mut deleted = 0;
+        for path in paths {
+            if let Some((entries, _)) = metadata.as_mut().filter(|(entries, _)| !entries.is_empty())
+            {
+                if holder
+                    .get_value()?
+                    .is_some_and(|doc| crate::manager::member_exists(doc, &path))
+                {
+                    if holder.delete_path(path.clone())? {
+                        entries.retain(|entry| !entry.path.starts_with(&path));
+                        deleted += 1;
+                    }
+                    continue;
+                }
+            }
+            deleted += i64::from(holder.delete_path(path)?);
+        }
+        Ok(deleted)
+    })
 }
 
 const REPLAY: ContextFlags = ContextFlags::REPLICATED.union(ContextFlags::LOADING);

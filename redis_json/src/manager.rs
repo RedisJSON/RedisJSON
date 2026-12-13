@@ -37,6 +37,14 @@ pub trait ReadHolder<V: SelectValue> {
     fn get_value(&self) -> RedisResult<Option<&V>>;
 }
 
+pub(crate) fn member_exists<V: SelectValue>(value: &V, path: &[String]) -> bool {
+    path.split_first().is_some_and(|(name, rest)| {
+        value
+            .get_key(name)
+            .is_some_and(|child| rest.is_empty() || member_exists(child.as_ref(), rest))
+    })
+}
+
 pub trait WriteHolder<O: Clone, V: SelectValue> {
     fn delete(&mut self) -> RedisResult<()>;
     fn get_value(&mut self) -> RedisResult<Option<&mut V>>;
@@ -45,13 +53,6 @@ pub trait WriteHolder<O: Clone, V: SelectValue> {
     fn dict_add(&mut self, path: Vec<String>, key: &str, v: O) -> RedisResult<bool>;
     fn delete_path(&mut self, path: Vec<String>) -> RedisResult<bool>;
     fn delete_member_path(&mut self, path: &[String]) -> RedisResult<()> {
-        fn member_exists<V: SelectValue>(value: &V, path: &[String]) -> bool {
-            path.split_first().is_some_and(|(name, rest)| {
-                value
-                    .get_key(name)
-                    .is_some_and(|child| rest.is_empty() || member_exists(child.as_ref(), rest))
-            })
-        }
         if self.get_value()?.is_some_and(|v| member_exists(v, path)) {
             self.delete_path(path.to_vec())?;
         }

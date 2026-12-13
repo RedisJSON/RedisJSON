@@ -88,6 +88,34 @@ def test_json_pexpireat_native_metadata_format():
     env.expect(CMD, dest, FUTURE + 10, 'GT', 'PATHS', 2, '$.a.b', "$['a.b']").equal([1, 0])
 
 
+def test_json_del_forgets_only_deadlines_in_deleted_subtrees():
+    env = Env(decodeResponses=True)
+    env.skipOnVersionSmaller('8.6')
+    env.expect('JSON.SET', 'doc', '$', '{"a":{"b":{"c":1},"d":2},"a.b":3}').ok()
+    paths = ['$.a', '$.a.b', '$.a.b.c', '$.a.d', "$['a.b']"]
+    env.expect(CMD, 'doc', FUTURE, 'PATHS', len(paths), *paths).equal([1] * len(paths))
+    env.expect('JSON.DEL', 'doc', '$.a.missing').equal(0)
+    env.expect('JSON.DEL', 'doc', '$.a.*').equal(2)
+    env.expect('JSON.SET', 'doc', '$.a.b', '{"c":4}').ok()
+    env.expect('JSON.SET', 'doc', '$.a.d', '5').ok()
+    env.expect(CMD, 'doc', FUTURE, 'XX', 'PATHS', len(paths), *paths).equal([1, 0, 0, 0, 1])
+    env.expect('JSON.FORGET', 'doc', "$['a.b']").equal(1)
+    env.expect('JSON.SET', 'doc', "$['a.b']", '6').ok()
+    env.expect(CMD, 'doc', FUTURE, 'NX', 'PATHS', 1, "$['a.b']").equal([1])
+
+
+def test_json_del_does_not_confuse_array_indices_with_member_deadlines():
+    env = Env(decodeResponses=True)
+    env.skipOnVersionSmaller('8.6')
+    env.expect('JSON.SET', 'doc', '$', '{"a":{"0":1}}').ok()
+    env.expect(CMD, 'doc', FUTURE, 'PATHS', 1, "$.a['0']").equal([1])
+    env.expect('JSON.SET', 'doc', '$.a', '[2]').ok()
+    env.expect('JSON.DEL', 'doc', "$.a['0']").equal(0)
+    env.expect('JSON.DEL', 'doc', '$.a[0]').equal(1)
+    env.expect('JSON.SET', 'doc', '$.a', '{"0":3}').ok()
+    env.expect(CMD, 'doc', FUTURE, 'XX', 'PATHS', 1, "$.a['0']").equal([1])
+
+
 def test_lazy_expiration_sweeps_due_siblings_and_keeps_future_deadlines():
     env = Env(decodeResponses=True)
     env.skipOnVersionSmaller('8.6')
