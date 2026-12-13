@@ -380,3 +380,40 @@ def test_json_copy_static_intermediate_indexes_and_dynamic_targets():
             env.assertEqual(get(env, DST), {'items': [{'x': 42}, 1]})
     finally:
         env.cmd('CONFIG', 'SET', 'json-auto-create-deep-paths', old_auto)
+
+
+def test_json_copy_typed_reply_paths():
+    for protocol in (2, 3):
+        env = Env(protocol=protocol, decodeResponses=True)
+        old_auto = env.getConnection().config_get('json-auto-create-deep-paths')['json-auto-create-deep-paths']
+        try:
+            put(env, SRC, {'value': [10, 20]})
+            for enabled in ['no', 'yes']:
+                env.cmd('CONFIG', 'SET', 'json-auto-create-deep-paths', enabled)
+                for options in [[], ['XX']]:
+                    for before, path, expected in [
+                        ({'arr': [1, 2]}, '$.arr[-1]', "$['arr'][1]"),
+                        ({'arr': {'0': 1}}, "$.arr['0']", "$['arr']['0']"),
+                    ]:
+                        put(env, DST, before)
+                        env.expect('JSON.COPY', SRC, '$.value', DST, path, *options).equal([
+                            [expected, '[10,20]']])
+                        env.assertEqual(json.loads(env.cmd('JSON.PATH', DST, path)), [expected])
+                for options in [[], ['NX']]:
+                    for before, path, expected in [
+                        ({'arr': [{}]}, "$.arr[0]['0']", "$['arr'][0]['0']"),
+                        ({'arr': {'0': {}}}, "$.arr['0']['a,b']", "$['arr']['0']['a,b']"),
+                    ]:
+                        put(env, DST, before)
+                        env.expect('JSON.COPY', SRC, '$.value', DST, path, *options).equal([
+                            [expected, '[10,20]']])
+                        env.assertEqual(json.loads(env.cmd('JSON.PATH', DST, path)), [expected])
+                        env.assertEqual(json.loads(env.cmd('JSON.GET', DST, path)), [[10, 20]])
+            # Missing levels, including a numeric object key, are appended as Keys.
+            put(env, DST, {'arr': [{}, {}]})
+            rows = env.cmd('JSON.COPY', SRC, '$.value', DST, "$.arr[*].new['0']")
+            env.assertEqual({row[0] for row in rows}, {
+                "$['arr'][0]['new']['0']", "$['arr'][1]['new']['0']"})
+            env.assertTrue(all(row[1] == '[10,20]' for row in rows))
+        finally:
+            env.cmd('CONFIG', 'SET', 'json-auto-create-deep-paths', old_auto)

@@ -9,7 +9,10 @@
 
 pub use ijson::FloatType;
 use json_path::select_value::SelectValue;
-use json_path::{compile, json_path::Query};
+use json_path::{
+    compile,
+    json_path::{PTracker, Query, UserPathTracker},
+};
 use redis_module::key::KeyFlags;
 use serde_json::Number;
 use std::borrow::Borrow;
@@ -20,18 +23,32 @@ use redis_module::{Context, RedisResult, RedisString};
 
 use crate::Format;
 
-pub struct SetUpdateInfo {
-    pub path: Vec<String>,
+pub struct SetUpdateInfo<P = Vec<String>> {
+    pub path: P,
 }
 
-pub struct AddUpdateInfo {
-    pub path: Vec<String>,
+pub struct AddUpdateInfo<P = Vec<String>> {
+    pub path: P,
     pub key: String,
 }
 
-pub enum UpdateInfo {
-    SUI(SetUpdateInfo),
-    AUI(AddUpdateInfo),
+pub enum UpdateInfo<P = Vec<String>> {
+    SUI(SetUpdateInfo<P>),
+    AUI(AddUpdateInfo<P>),
+}
+
+impl UpdateInfo<PTracker> {
+    pub(crate) fn into_concrete(self) -> UpdateInfo {
+        match self {
+            Self::SUI(update) => UpdateInfo::SUI(SetUpdateInfo {
+                path: update.path.to_string_path(),
+            }),
+            Self::AUI(update) => UpdateInfo::AUI(AddUpdateInfo {
+                path: update.path.to_string_path(),
+                key: update.key,
+            }),
+        }
+    }
 }
 
 pub trait ReadHolder<V: SelectValue> {
