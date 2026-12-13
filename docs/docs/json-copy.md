@@ -4,7 +4,7 @@
 JSON.COPY source_key source_path destination_key destination_path [NX | XX]
 ```
 
-Copies one stored JSON value to one destination location. The source and
+Copies one stored JSON value to matching destination locations. The source and
 destination may be in the same key or different keys. In Redis Cluster, both
 keys must belong to the same hash slot.
 
@@ -13,62 +13,84 @@ match exactly one stored value. Zero or multiple matches return an error before
 writing, even with NX or XX. Repeated matches of the same source location count
 as multiple matches. A whole object or array counts as one value.
 
-The destination currently must identify a single explicit location. Object
-members, array indices (including negative indices), the root `$`, and legacy
-paths are supported. Destination wildcards, recursive descent, filters, slices
-and multiple selectors remain unsupported. Computed projections are rejected
-for both source and destination.
+The destination accepts writable `JSON.SET` paths, including wildcards, recursive
+descent, filters, slices, multiple selectors and legacy paths. Computed
+projections are rejected for both source and destination.
 
-The copied value replaces the entire destination value; objects are not merged.
-The source and destination may have different JSON types. Copying an array copies
-the whole array; targeting an array index replaces that element. Copying within
-the same document uses the source value as it was before the write, including
-when the paths overlap.
+The copied value replaces each selected destination value; objects are not
+merged. Source and destination may have different JSON types. The source is
+captured once before any writes, including when source and destination overlap.
 
-`NX` writes only when the destination does not exist. `XX` writes only when it
-exists. These options are mutually exclusive. JSON null and empty objects or
-arrays count as existing. The source key and path must exist even when the
-condition would skip the write.
+Destination overlap pruning follows `JSON.SET`: selected existing ancestors
+suppress their descendants. After this pruning, copying a location onto itself
+in the same key is skipped and duplicate destinations are removed. Skipping an
+ancestor does not restore its discarded descendants or missing branches.
+
+`NX` writes only to missing destinations. `XX` writes only to existing
+destinations. The options are mutually exclusive. JSON null and empty containers
+count as existing. The source must resolve successfully even if a condition
+would skip every write.
 
 Missing destinations follow `JSON.SET` creation rules, including the
-`json-auto-create-deep-paths` setting. With that setting disabled, intermediate
-objects are not created and a new key can only be created at the root. Keep this
-setting consistent between the primary and replicas.
+`json-auto-create-deep-paths` setting and its restrictions on dynamic paths.
+With that setting disabled, intermediate objects are not created and a new key
+can only be created at the root. Keep this setting consistent between the
+primary and replicas.
 
-An existing destination key retains its TTL. A newly created destination key has
-no TTL; the source TTL is not copied.
+Static destination paths reject non-object field parents and out-of-range
+intermediate array indices before preparing writes, in both auto-create modes.
+`XX` skips absent destinations without this parent validation.
+
+An existing destination key retains its TTL. A new destination key has no TTL;
+the source TTL is not copied.
 
 ## Response
 
-Returns simple string `OK` on success, including copying a location onto itself.
-Returns null when the `NX`/`XX` condition prevents the write, or when the existing
-`JSON.SET` path-creation rules yield no writable destination.
+Both RESP2 and RESP3 return an array of `[path, value]` pairs:
 
-Missing source keys or paths, non-JSON keys, invalid or unsupported paths, invalid
-options, out-of-range destination array indices and excessive nesting return
-errors. Existing `JSON.SET` value-assignment behavior also applies.
+- `path` is a bulk string normalized exactly like `JSON.PATH`.
+- For a successful write, `value` is a bulk string containing the JSON value,
+  serialized like an individual value in `JSON.GET`, without a query-result array.
+- For a failed assignment, `value` is RESP null. Execution continues to the other
+  planned destinations. A successful JSON null is the string `"null"` instead.
+
+Skipped conditions, self-copies, duplicates and discarded descendants do not
+produce entries. If no writes are attempted, the result is `[]`. Reply order is
+not guaranteed. A single new branch can contain several logical destinations;
+each gets a tuple describing its value in the prepared branch.
+
+All paths, nesting limits, new branches and reply serialization are prepared
+before the first write. Preparation errors leave the destination unchanged.
+This does not provide rollback for failures during assignment: existing SET
+assignment behavior, including packed-array mutation before an error, remains.
+A failed branch attachment produces null for every destination in that branch.
+
+The full value is returned for every successful destination. Copying a value of
+size N to K destinations entails O(K*N) copying and reply cost, in addition to
+path traversal, planning and the size of replaced values.
 
 ## Examples
 
 ```text
-JSON.SET {user}:source $ '{"shippingAddress":{"city":"Haifa"}}'
-JSON.SET {user}:destination $ '{"billingAddress":{}}'
-JSON.COPY {user}:source $.shippingAddress {user}:destination $.billingAddress
-=> OK
-JSON.GET {user}:destination $
-=> [{"billingAddress":{"city":"Haifa"}}]
+JSON.SET {user}:source $ '{"address":{"city":"Haifa"}}'
+JSON.SET {user}:destination $ '{"shipping":{},"billing":{}}'
+JSON.COPY {user}:source $.address {user}:destination $.*
+=> [["$['shipping']", "{\"city\":\"Haifa\"}"],
+    ["$['billing']", "{\"city\":\"Haifa\"}"]]
 
-JSON.COPY {user}:source $.shippingAddress {user}:destination $.billingAddress NX
-=> null
-JSON.COPY {user}:source $.shippingAddress {user}:destination $.billingAddress XX
-=> OK
-JSON.COPY {user}:source $.shippingAddress {user}:destination $.backup NX
-=> OK
-JSON.COPY {user}:source $.missing {user}:destination $.billingAddress
+JSON.COPY {user}:source $.address {user}:destination $.billing NX
+=> []
+JSON.COPY {user}:source $.address {user}:destination $.backup NX
+=> [["$['backup']", "{\"city\":\"Haifa\"}"]]
+JSON.COPY {user}:source $.missing {user}:destination $.billing
 => ERR source path does not exist
-JSON.COPY {user}:source $.shippingAddress.* {user}:destination $.billingAddress
-=> ERR source path must match exactly one value
+
+JSON.SET doc $ '{"a":{"child":1,"x":2}}'
+JSON.COPY doc $.a doc "$..['a','child','child']"
+=> []
 ```
 
-Successful writes emit a `json.copy` keyspace event. Search indexing requires a
-Search version that recognizes this event.
+Commands that attempt writes emit one `json.copy` event on the destination and
+are propagated once, including assignment failures that may have partially
+changed it. Commands skipped entirely emit no event. Search indexing requires
+a Search version that recognizes `json.copy`.

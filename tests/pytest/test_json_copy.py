@@ -14,18 +14,26 @@ def get(env, key):
     return json.loads(env.cmd('JSON.GET', key))
 
 
+def expect_copy(env, source, source_path, destination, destination_path, *options):
+    expected = json.loads(env.cmd('JSON.GET', source, source_path))[0]
+    reply = env.cmd('JSON.COPY', source, source_path, destination, destination_path, *options)
+    env.assertEqual(len(reply), 1)
+    env.assertEqual(reply[0][0], json.loads(env.cmd('JSON.PATH', destination, destination_path))[0])
+    env.assertEqual(json.loads(reply[0][1]), expected)
+
+
 def test_json_copy_values_and_conditions():
     for protocol in (2, 3):
         env = Env(protocol=protocol, decodeResponses=True)
         for value in [None, False, 0, 'hello', {}, [], {'city': 'Haifa'}, [1, 2]]:
             put(env, SRC, {'value': value})
             put(env, DST, {'keep': 1, 'target': {}})
-            env.expect('JSON.COPY', SRC, '$.value', DST, '$.target', 'NX').equal(None)
+            env.expect('JSON.COPY', SRC, '$.value', DST, '$.target', 'NX').equal([])
             env.assertEqual(get(env, DST), {'keep': 1, 'target': {}})
-            env.expect('JSON.COPY', SRC, '$.value', DST, '$.target', 'XX').ok()
+            expect_copy(env, SRC, '$.value', DST, '$.target', 'XX')
             env.assertEqual(get(env, DST), {'keep': 1, 'target': value})
-            env.expect('JSON.COPY', SRC, '$.value', DST, '$.missing', 'XX').equal(None)
-            env.expect('JSON.COPY', SRC, '$.value', DST, '$.missing', 'nx').ok()
+            env.expect('JSON.COPY', SRC, '$.value', DST, '$.missing', 'XX').equal([])
+            expect_copy(env, SRC, '$.value', DST, '$.missing', 'nx')
             env.assertEqual(get(env, SRC), {'value': value})
             env.assertEqual(get(env, DST)['missing'], value)
         env.expect('JSON.SET', SRC, '$.value[0]', '99').ok()
@@ -35,12 +43,12 @@ def test_json_copy_values_and_conditions():
 def test_json_copy_same_key_and_overlap():
     env = Env(decodeResponses=True)
     put(env, SRC, {'a': {'x': 1}})
-    env.expect('JSON.COPY', SRC, '$.a', SRC, '$.a.backup').ok()
+    expect_copy(env, SRC, '$.a', SRC, '$.a.backup')
     env.assertEqual(get(env, SRC), {'a': {'x': 1, 'backup': {'x': 1}}})
-    env.expect('JSON.COPY', SRC, '$.a.backup', SRC, '$').ok()
+    expect_copy(env, SRC, '$.a.backup', SRC, '$')
     env.assertEqual(get(env, SRC), {'x': 1})
-    env.expect('JSON.COPY', SRC, '$.x', SRC, "$['x']", 'XX').ok()
-    env.expect('JSON.COPY', SRC, '$.x', SRC, '.x', 'NX').equal(None)
+    env.expect('JSON.COPY', SRC, '$.x', SRC, "$['x']", 'XX').equal([])
+    env.expect('JSON.COPY', SRC, '$.x', SRC, '.x', 'NX').equal([])
     env.assertEqual(get(env, SRC), {'x': 1})
 
 
@@ -48,9 +56,9 @@ def test_json_copy_array_elements_and_literal_keys():
     env = Env(decodeResponses=True)
     put(env, SRC, {'values': [10, 20, 30], '*': {'city': 'Haifa'}})
     put(env, DST, {'items': [1, 2, 3]})
-    env.expect('JSON.COPY', SRC, '$.values[-1]', DST, '$.items[0]').ok()
+    expect_copy(env, SRC, '$.values[-1]', DST, '$.items[0]')
     env.assertEqual(get(env, DST), {'items': [30, 2, 3]})
-    env.expect('JSON.COPY', SRC, "$['*']", DST, '$.items[1]').ok()
+    expect_copy(env, SRC, "$['*']", DST, '$.items[1]')
     env.assertEqual(get(env, DST), {'items': [30, {'city': 'Haifa'}, 3]})
     before = get(env, DST)
     env.expect('JSON.COPY', SRC, '$', DST, '$.items[9]').raiseError().contains('index out of range')
@@ -61,24 +69,29 @@ def test_json_copy_creation_and_ttl():
     env = Env(decodeResponses=True)
     put(env, SRC, {'value': 42})
     env.cmd('PEXPIRE', SRC, 60000)
-    env.expect('JSON.COPY', SRC, '$', DST, '$', 'XX').equal(None)
+    env.expect('JSON.COPY', SRC, '$', DST, '$', 'XX').equal([])
     env.expect('EXISTS', DST).equal(0)
-    env.expect('JSON.COPY', SRC, '$', DST, '$', 'NX').ok()
+    expect_copy(env, SRC, '$', DST, '$', 'NX')
     env.expect('PTTL', DST).equal(-1)
+    for auto_create in ['no', 'yes']:
+        env.cmd('CONFIG', 'SET', 'json-auto-create-deep-paths', auto_create)
+        for path in ['$', '.']:
+            env.expect('JSON.COPY', SRC, '$', DST, path, 'NX').equal([])
+        env.assertEqual(get(env, DST), {'value': 42})
     env.cmd('PEXPIRE', DST, 60000)
     deadline = env.cmd('PEXPIRETIME', DST)
-    env.expect('JSON.COPY', SRC, '$.value', DST, '$').ok()
+    expect_copy(env, SRC, '$.value', DST, '$')
     env.expect('PEXPIRETIME', DST).equal(deadline)
     env.assertEqual(get(env, DST), 42)
     put(env, DST, {})
     env.cmd('CONFIG', 'SET', 'json-auto-create-deep-paths', 'no')
-    env.expect('JSON.COPY', SRC, '$.value', DST, '$.a.b').equal(None)
+    env.expect('JSON.COPY', SRC, '$.value', DST, '$.a.b').equal([])
     env.assertEqual(get(env, DST), {})
     env.cmd('DEL', DST)
     env.expect('JSON.COPY', SRC, '$.value', DST, '$.a.b').raiseError().contains('root')
     env.expect('EXISTS', DST).equal(0)
     env.cmd('CONFIG', 'SET', 'json-auto-create-deep-paths', 'yes')
-    env.expect('JSON.COPY', SRC, '$.value', DST, '$.a.b').ok()
+    expect_copy(env, SRC, '$.value', DST, '$.a.b')
     env.assertEqual(get(env, DST), {'a': {'b': 42}})
 
 
@@ -90,7 +103,7 @@ def test_json_copy_errors_leave_destination_unchanged():
     deadline = env.cmd('PEXPIRETIME', DST)
     env.expect('JSON.COPY', '{copy}:absent', '$', DST, '$.target').raiseError().contains('source key')
     env.expect('JSON.COPY', SRC, '$.missing', DST, '$.target', 'NX').raiseError().contains('source path')
-    for path in ['$.*', '$..value', '$[0:1]', '$[0,0]', '$[?(@)]', '$.value + 1']:
+    for path in ['$.value + 1', '$[']:
         env.expect('JSON.COPY', SRC, '$.value', DST, path).raiseError()
     env.expect('JSON.COPY', SRC, '$[', DST, '$').raiseError()
     env.expect('JSON.COPY', SRC, '$', DST).raiseError()
@@ -138,13 +151,13 @@ def test_json_copy_emits_only_copy_event_on_destination():
         events.subscribe('__keyevent@0__:json.copy', '__keyevent@0__:json.set')
         for _ in range(2):
             events.get_message(timeout=1)
-        env.expect('JSON.COPY', SRC, '$.value', DST, '$.target').ok()
+        expect_copy(env, SRC, '$.value', DST, '$.target')
         message = events.get_message(timeout=1)
         env.assertTrue(message is not None)
         env.assertEqual(message['channel'], '__keyevent@0__:json.copy')
         env.assertEqual(message['data'], DST)
         env.assertEqual(events.get_message(timeout=0.1), None)
-        env.expect('JSON.COPY', SRC, '$.value', DST, '$.target', 'NX').equal(None)
+        env.expect('JSON.COPY', SRC, '$.value', DST, '$.target', 'NX').equal([])
         env.expect('JSON.COPY', SRC, '$.missing', DST, '$.target').raiseError()
         env.assertEqual(events.get_message(timeout=0.1), None)
 
@@ -157,18 +170,18 @@ def test_json_copy_source_queries():
         put(env, DST, {'target': 'keep'})
         for path in ['$.users[?(@.id == 42)].value', '$.users[0:1].value',
                      '$.users[0].value.*', '$..users[?(@.id == 42)].value']:
-            env.expect('JSON.COPY', SRC, path, DST, '$.target').ok()
+            expect_copy(env, SRC, path, DST, '$.target')
             expected = 'Haifa' if path.endswith('.*') else {'city': 'Haifa'}
             env.assertEqual(get(env, DST), {'target': expected})
         # A whole container is one match, regardless of its number of elements.
-        env.expect('JSON.COPY', SRC, '$.users', DST, '$.target').ok()
+        expect_copy(env, SRC, '$.users', DST, '$.target')
         env.assertEqual(get(env, DST)['target'], get(env, SRC)['users'])
         # A query source is captured before an overlapping destination replaces it.
-        env.expect('JSON.COPY', SRC, '$.users[?(@.id == 42)].value', SRC, '$').ok()
+        expect_copy(env, SRC, '$.users[?(@.id == 42)].value', SRC, '$')
         env.assertEqual(get(env, SRC), {'city': 'Haifa'})
         for value in [None, False, 0, '', [], {}]:
             put(env, SRC, {'value': value})
-            env.expect('JSON.COPY', SRC, '$.*', DST, '$.target').ok()
+            expect_copy(env, SRC, '$.*', DST, '$.target')
             env.assertEqual(get(env, DST), {'target': value})
 
 
@@ -193,3 +206,153 @@ def test_json_copy_source_query_errors_before_writing():
             env.expect('EXISTS', '{copy}:absent').equal(0)
         env.expect('JSON.COPY', SRC, path, SRC, '$').raiseError().contains(error)
         env.assertEqual(get(env, SRC), {'items': [1, 2, 3]})
+
+
+def test_json_copy_multiple_destinations_and_paths():
+    for protocol in (2, 3):
+        env = Env(protocol=protocol, decodeResponses=True)
+        put(env, SRC, {'value': {'city': 'Haifa'}})
+        initial = {'items': [{'active': True, 'v': 0}, {'active': False, 'v': 1},
+                             {'active': True, 'v': 2}], '0': {'v': 3}}
+        for path in ['$.items[*].v', '$.items[0:2].v',
+                     '$.items[?(@.active == true)].v', '$..v', '$.items[0,0,2].v']:
+            put(env, DST, initial)
+            expected_paths = set(json.loads(env.cmd('JSON.PATH', DST, path)))
+            reply = env.cmd('JSON.COPY', SRC, '$.value', DST, path)
+            env.assertEqual(len(reply), len(expected_paths))
+            env.assertEqual({row[0] for row in reply}, expected_paths)
+            for target, value in reply:
+                env.assertEqual(json.loads(value), {'city': 'Haifa'})
+                env.assertEqual(json.loads(env.cmd('JSON.GET', DST, target)), [{'city': 'Haifa'}])
+        special = "a'\\\n"
+        put(env, DST, {special: 1, '0': 2})
+        expected_paths = json.loads(env.cmd('JSON.PATH', DST, '$.*'))
+        reply = env.cmd('JSON.COPY', SRC, '$.value', DST, '$.*')
+        env.assertEqual({row[0] for row in reply}, set(expected_paths))
+
+
+def test_json_copy_multi_conditions_and_overlaps():
+    env = Env(decodeResponses=True)
+    put(env, SRC, {'value': None})
+    env.cmd('CONFIG', 'SET', 'json-auto-create-deep-paths', 'yes')
+    put(env, DST, {'items': [{'v': 1}, {}]})
+    env.expect('JSON.COPY', SRC, '$.value', DST, '$.items[*].v', 'NX').equal([
+        ["$['items'][1]['v']", 'null']])
+    reply = env.cmd('JSON.COPY', SRC, '$.value', DST, '$.items[*].v', 'XX')
+    env.assertEqual({row[0] for row in reply}, {"$['items'][0]['v']", "$['items'][1]['v']"})
+    env.assertTrue(all(row[1] == 'null' for row in reply))
+    env.expect('JSON.COPY', SRC, '$.value', DST, '$.items[?(@.v == 99)].v', 'XX').equal([])
+    put(env, SRC, {'a': {'child': 1, 'x': 2}, 'b': 0})
+    env.expect('JSON.COPY', SRC, '$.a', SRC, "$..['a','child','child']").equal([])
+    env.assertEqual(get(env, SRC), {'a': {'child': 1, 'x': 2}, 'b': 0})
+    env.expect('JSON.COPY', SRC, '$.a', SRC, "$['a','b','b']").equal([
+        ["$['b']", '{"child":1,"x":2}']])
+    put(env, DST, {'a': {'child': 0}})
+    env.expect('JSON.COPY', SRC, '$.a', DST, "$..['a','child','child']").equal([
+        ["$['a']", '{"child":1,"x":2}']])
+
+
+def test_json_copy_creation_tuples_describe_combined_branches():
+    env = Env(decodeResponses=True)
+    env.cmd('CONFIG', 'SET', 'json-auto-create-deep-paths', 'yes')
+    put(env, SRC, {})
+    put(env, DST, {'a': {}})
+    rows = env.cmd('JSON.COPY', SRC, '$', DST, '$..a.a')
+    env.assertEqual({path: json.loads(value) for path, value in rows}, {
+        "$['a']['a']": {'a': {}}, "$['a']['a']['a']": {}})
+    for path, value in rows:
+        env.assertEqual(json.loads(env.cmd('JSON.GET', DST, path)), [json.loads(value)])
+    put(env, DST, {'items': [{}, {}]})
+    rows = env.cmd('JSON.COPY', SRC, '$', DST, '$.items[*].a.b')
+    env.assertEqual({path: json.loads(value) for path, value in rows}, {
+        "$['items'][0]['a']['b']": {}, "$['items'][1]['a']['b']": {}})
+
+
+def test_json_copy_validates_all_destinations_before_first_write():
+    env = Env(decodeResponses=True)
+    value, deep = 1, {'target': 0}
+    for _ in range(100):
+        value = {'x': value}
+    for _ in range(30):
+        deep = {'child': deep}
+    put(env, SRC, value)
+    before = {'shallow': {'target': 0}, 'deep': deep}
+    for auto_create in ['no', 'yes']:
+        env.cmd('CONFIG', 'SET', 'json-auto-create-deep-paths', auto_create)
+        put(env, DST, before)
+        env.cmd('PEXPIRE', DST, 60000)
+        deadline = env.cmd('PEXPIRETIME', DST)
+        env.expect('JSON.COPY', SRC, '$', DST, '$..target').raiseError().contains('recursion limit')
+        env.assertEqual(get(env, DST), before)
+        env.expect('PEXPIRETIME', DST).equal(deadline)
+
+
+def test_json_copy_snapshot_and_packed_array_destinations():
+    env = Env(decodeResponses=True)
+    before = {'a': 1, 'b': 2}
+    put(env, SRC, before)
+    rows = env.cmd('JSON.COPY', SRC, '$', SRC, '$.*')
+    env.assertEqual(len(rows), 2)
+    env.assertTrue(all(json.loads(value) == before for _, value in rows))
+    env.assertEqual(get(env, SRC), {'a': before, 'b': before})
+    for value in [{'x': 1}, None, 1.1]:
+        put(env, SRC, value)
+        put(env, DST, [1, 2, 3])
+        rows = env.cmd('JSON.COPY', SRC, '$', DST, '$[*]')
+        env.assertEqual({path for path, _ in rows}, {'$[0]', '$[1]', '$[2]'})
+        env.assertTrue(all(json.loads(serialized) == value for _, serialized in rows))
+        env.assertEqual(get(env, DST), [value, value, value])
+
+
+def test_json_copy_static_parent_validation_before_writes():
+    env = Env(decodeResponses=True)
+    old_auto = env.cmd('CONFIG', 'GET', 'json-auto-create-deep-paths')[1]
+    old_events = env.cmd('CONFIG', 'GET', 'notify-keyspace-events')[1]
+    put(env, SRC, {'value': 42})
+    try:
+        env.cmd('CONFIG', 'SET', 'notify-keyspace-events', 'KEd')
+        with env.getConnection().pubsub() as events:
+            events.subscribe('__keyevent@0__:json.copy')
+            events.get_message(timeout=1)
+            for enabled in ['no', 'yes']:
+                env.cmd('CONFIG', 'SET', 'json-auto-create-deep-paths', enabled)
+                cases = [({'a': value}, '$.a.x') for value in [1, None, False, 'text', [1, 2]]]
+                cases += [({'arr': [1, 2, 3]}, path) for path in ['$.arr[0].x', '$.arr[-1].x']]
+                for before, path in cases:
+                    put(env, DST, before)
+                    for options in [[], ['NX']]:
+                        env.expect('JSON.COPY', SRC, '$.value', DST, path, *options).raiseError().contains(
+                            'WRONGTYPE wrong type of path value - expected object')
+                        env.assertEqual(get(env, DST), before)
+                    env.expect('JSON.COPY', SRC, '$.value', DST, path, 'XX').equal([])
+                    env.assertEqual(get(env, DST), before)
+                env.assertEqual(events.get_message(timeout=0.1), None)
+    finally:
+        env.cmd('CONFIG', 'SET', 'json-auto-create-deep-paths', old_auto)
+        env.cmd('CONFIG', 'SET', 'notify-keyspace-events', old_events)
+
+
+def test_json_copy_static_intermediate_indexes_and_dynamic_targets():
+    env = Env(decodeResponses=True)
+    old_auto = env.cmd('CONFIG', 'GET', 'json-auto-create-deep-paths')[1]
+    put(env, SRC, {'value': 42})
+    before = [{'a': [1, 2]}, {'a': 2}]
+    try:
+        for enabled in ['no', 'yes']:
+            env.cmd('CONFIG', 'SET', 'json-auto-create-deep-paths', enabled)
+            put(env, DST, before)
+            for path in ['$[5].a', '$[5].a[0]', '$[0].a[5].b']:
+                for options in [[], ['NX']]:
+                    env.expect('JSON.COPY', SRC, '$.value', DST, path, *options).raiseError().contains(
+                        'array index out of range')
+                    env.assertEqual(get(env, DST), before)
+                env.expect('JSON.COPY', SRC, '$.value', DST, path, 'XX').equal([])
+            expect_copy(env, SRC, '$.value', DST, '$[-1].a')
+            # The new static-path validation must not reject a dynamic query
+            # just because another candidate has a scalar parent.
+            put(env, DST, {'items': [{'x': 0}, 1]})
+            env.expect('JSON.COPY', SRC, '$.value', DST, '$.items[*].x').equal([
+                ["$['items'][0]['x']", '42']])
+            env.assertEqual(get(env, DST), {'items': [{'x': 42}, 1]})
+    finally:
+        env.cmd('CONFIG', 'SET', 'json-auto-create-deep-paths', old_auto)

@@ -109,9 +109,9 @@ class testCommandDocsAndHelp:
         if server_version_is_less_than("7.0.0"):
             env.skip()
         docs = _extract_docs_for_command(env.cmd('COMMAND DOCS JSON.COPY'), 'json.copy')
-        env.assertEqual(docs['summary'], 'Copy one JSON value to one destination location')
+        env.assertEqual(docs['summary'], 'Copy one JSON value to matching destination locations')
         env.assertEqual(docs['complexity'],
-                        'O(M+N) where M is the replaced value size and N is the copied value size, plus path traversal')
+                        'O(M+K*N) where M is the total replaced value size, N is the copied value size and K is the number of destinations, plus path traversal')
         env.assertEqual(docs['since'], '99.99.99')
         env.assertEqual(docs['group'], 'module')
         args = [_kv_list_to_dict(arg) for arg in docs['arguments']]

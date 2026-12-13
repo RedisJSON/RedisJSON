@@ -1,7 +1,7 @@
 {
   "JSON.COPY": {
-    "summary": "Copy one JSON value to one destination location",
-    "complexity": "O(M+N) where M is the replaced value size and N is the copied value size, plus path traversal",
+    "summary": "Copy one JSON value to matching destination locations",
+    "complexity": "O(M+K*N) where M is the total replaced value size, N is the copied value size and K is the number of destinations, plus path traversal",
     "arguments": [
       {
         "name": "source_key",

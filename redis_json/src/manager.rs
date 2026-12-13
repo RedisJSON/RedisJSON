@@ -182,10 +182,6 @@ pub fn err_copy_source_path() -> RedisError {
     RedisError::Str("ERR source path does not exist")
 }
 
-pub fn err_copy_single_location() -> RedisError {
-    RedisError::Str("ERR path must identify a single location")
-}
-
 pub fn err_copy_multiple_source_matches() -> RedisError {
     RedisError::Str("ERR source path must match exactly one value")
 }
