@@ -887,6 +887,22 @@ def testClear(env):
     # Key doesn't exist
     r.expect('JSON.CLEAR', 'not_test_key', '$').raiseError()
 
+def test_clear_nested_matches_counts_only_outermost_paths(env):
+    for document, path, expected in [
+        ('{"a":{"b":{"c":1}},"n":5}', '$..*', '{"a":{},"n":0}'),
+        ('[[1,[2]],3]', '$..[*]', '[[],0]'),
+    ]:
+        env.expect('JSON.SET', 'doc', '$', document).ok()
+        env.expect('JSON.CLEAR', 'doc', path).equal(2)
+        env.expect('JSON.GET', 'doc').equal(expected)
+        if env.useSlaves and not env.isCluster():
+            env.expect('WAIT', 1, 10000).equal(1)
+            env.assertEqual(env.getSlaveConnection().execute_command('JSON.GET', 'doc'), expected)
+        if env.useAof and not env.isCluster():
+            env.expect('DEBUG', 'LOADAOF').ok()
+            env.expect('JSON.GET', 'doc').equal(expected)
+
+
 def testClearScalar(env):
     """Test JSON.CLEAR command for scalars"""
 
