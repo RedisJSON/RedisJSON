@@ -335,7 +335,27 @@ fn bool_toggle_walk(root: &mut IValue, steps: &[WriteStep<'_>]) -> RedisResult<V
 }
 
 /// [`WriteHolder::clear_steps`] below `root`.
-fn clear_walk(root: &mut IValue, steps: &[WriteStep<'_>]) -> RedisResult<usize> {
+/// `None` leaves the command to the two-phase path.
+fn clear_walk(root: &mut IValue, steps: &[WriteStep<'_>]) -> RedisResult<Option<usize>> {
+    // CLEAR on a typed-array element it takes is an error that stops the command part
+    // way. The two-phase command clears in its own order (higher indexes first), so
+    // it would stop at a different match and leave a different partial result: leave
+    // such a path to it. Only a last step that selects array elements can reach one.
+    if matches!(
+        steps.last(),
+        Some(WriteStep::All | WriteStep::Indexes(_) | WriteStep::Range { .. })
+    ) {
+        let found = visit_steps_mut(root, steps, 0, &mut |v, _depth| {
+            if !matches!(v, PathValue::IValue(_)) && takes(&v, crate::commands::clear_takes) {
+                ControlFlow::Break(crate::manager::err_bad_object())
+            } else {
+                ControlFlow::Continue(())
+            }
+        });
+        if found.is_break() {
+            return Ok(None);
+        }
+    }
     let mut cleared = 0;
     let flow = visit_steps_mut(root, steps, 0, &mut |v, _depth| {
         if !takes(&v, crate::commands::clear_takes) {
@@ -350,7 +370,7 @@ fn clear_walk(root: &mut IValue, steps: &[WriteStep<'_>]) -> RedisResult<usize> 
         }
     });
     match flow {
-        ControlFlow::Continue(()) => Ok(cleared),
+        ControlFlow::Continue(()) => Ok(Some(cleared)),
         ControlFlow::Break(e) => Err(e),
     }
 }
@@ -1144,7 +1164,7 @@ impl<'a> WriteHolder<IValue, IValue> for IValueKeyHolderWrite<'a> {
 
     fn clear_steps(&mut self, steps: &[WriteStep<'_>]) -> RedisResult<Option<usize>> {
         let root = self.get_value()?.ok_or(RedisError::nonexistent_key())?;
-        clear_walk(root, steps).map(Some)
+        clear_walk(root, steps)
     }
 
     fn arr_insert_steps(
@@ -1652,8 +1672,21 @@ mod tests {
                     let expected = found.into_iter().try_fold(0, |acc, (_, p)| {
                         update(p, &mut two, |v, _| clear_at(v)).map(|n| acc + n)
                     });
-                    same("CLEAR replies", &expected, &clear_walk(&mut one, steps));
-                    same("CLEAR documents", &two, &one);
+                    match clear_walk(&mut one, steps) {
+                        // Left to the two-phase command: only for a path that fails
+                        // on a typed-array element, and before changing anything.
+                        Ok(None) => {
+                            assert!(
+                                expected.is_err(),
+                                "{path}: CLEAR fell back without an error"
+                            );
+                            same("CLEAR fallback document", &base, &one);
+                        }
+                        got => {
+                            same("CLEAR replies", &expected, &got.map(Option::unwrap));
+                            same("CLEAR documents", &two, &one);
+                        }
+                    }
                 }
 
                 // ARRINSERT

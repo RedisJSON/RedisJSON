@@ -2187,6 +2187,11 @@ def testMultiTargetWritesInOneWalk(env):
     # A position a union selects twice is cleared, and counted, once.
     env.assertEqual(run('JSON.CLEAR', "$['a','b','a']"), 2)
     run('JSON.CLEAR', '$.nested[0,0,1]')
+    # A typed-array element CLEAR takes is an error that stops the command; the
+    # cached form must stop where the first evaluation does, with the same partial
+    # result (here the heterogeneous array, cleared before the typed one is reached).
+    for path in ('$.mt[*][*]', '$.mt[0,1][*]', '$.mt[0:2][-1]'):
+        _two_phase_then_one_walk(env, {"mt": [[1, 2], [[3]]]}, 'JSON.CLEAR', path)
 
     # JSON.ARRINSERT: every array is checked before any changes.
     env.assertEqual(run('JSON.ARRINSERT', '$.nested[*]', 0, '9'), [3, 4, 1])
