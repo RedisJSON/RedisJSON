@@ -1879,10 +1879,7 @@ fn json_num_op<M: Manager>(
     redis_key
         .get_value()?
         .ok_or_else(RedisError::nonexistent_key)?;
-    let mut query = compile(path.get_path())?;
-    if query.is_projection() {
-        return Err(err_projection_readonly());
-    }
+    let mut query = compile_readonly(path.get_path())?;
     let one_walk = match query.write_steps() {
         Some(steps) if !create || seeds_nothing(&mut redis_key, &steps)? => Some(steps),
         _ => None,
@@ -2243,10 +2240,7 @@ pub fn json_bool_toggle_command_impl<M: Manager>(
     redis_key
         .get_value()?
         .ok_or_else(RedisError::nonexistent_key)?;
-    let mut query = compile(path.get_path())?;
-    if query.is_projection() {
-        return Err(err_projection_readonly());
-    }
+    let mut query = compile_readonly(path.get_path())?;
     if let Some(steps) = query.write_steps() {
         // Every match at one depth: toggle where the walk finds it, unless this holder
         // leaves it to the two-phase path below (`None`). Both the legacy and the
@@ -2404,10 +2398,7 @@ pub fn json_str_append_command_impl<M: Manager>(
     redis_key
         .get_value()?
         .ok_or_else(RedisError::nonexistent_key)?;
-    let mut query = compile(path.get_path())?;
-    if query.is_projection() {
-        return Err(err_projection_readonly());
-    }
+    let mut query = compile_readonly(path.get_path())?;
     if let Some(steps) = query.write_steps() {
         // Every match at one depth and nothing to create: append where the walk finds
         // it, unless this holder leaves it to the two-phase path below (`None`).
@@ -2704,10 +2695,7 @@ pub fn json_arr_append_command_impl<M: Manager>(
     redis_key
         .get_value()?
         .ok_or_else(RedisError::nonexistent_key)?;
-    let mut query = compile(path.get_path())?;
-    if query.is_projection() {
-        return Err(err_projection_readonly());
-    }
+    let mut query = compile_readonly(path.get_path())?;
     if let Some(steps) = query.write_steps() {
         // Every match at one depth and nothing to create: append where the walk finds
         // it, unless this holder leaves it to the two-phase path below (`None`).
@@ -3394,10 +3382,7 @@ fn json_arr_pop_impl<M: Manager>(
         .get_value()?
         .ok_or_else(RedisError::nonexistent_key)?;
 
-    let mut query = compile(path)?;
-    if query.is_projection() {
-        return Err(err_projection_readonly());
-    }
+    let mut query = compile_readonly(path)?;
     // Every match at one depth, unless this holder leaves it to the two-phase path
     // below (`None`): each is a different array, so the order the two-phase command
     // pops in (higher indexes first) changes nothing.
@@ -3569,10 +3554,7 @@ fn json_arr_trim_impl<M: Manager>(
         .get_value()?
         .ok_or_else(RedisError::nonexistent_key)?;
 
-    let mut query = compile(path)?;
-    if query.is_projection() {
-        return Err(err_projection_readonly());
-    }
+    let mut query = compile_readonly(path)?;
     if let Some(steps) = query.write_steps() {
         // Every match at one depth, unless this holder leaves it to the two-phase path
         // below (`None`): each is a different array, so the order the two-phase command
@@ -3900,10 +3882,7 @@ pub fn json_clear_command_impl<M: Manager>(
         .get_value()?
         .ok_or_else(RedisError::nonexistent_key)?;
 
-    let mut query = compile(path)?;
-    if query.is_projection() {
-        return Err(err_projection_readonly());
-    }
+    let mut query = compile_readonly(path)?;
     // Every match at one depth, none selected twice: no match is nested in another, so
     // clear where the walk finds it, in the order the two-phase command clears in,
     // unless this holder leaves it to the two-phase path below (`None`). A union can
