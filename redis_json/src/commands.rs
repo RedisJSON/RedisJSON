@@ -3584,12 +3584,14 @@ pub fn json_clear_command_impl<M: Manager>(
         .get_value()?
         .ok_or_else(RedisError::nonexistent_key)?;
 
-    let paths = find_paths(path, root, |v| match v.get_type() {
+    let mut paths = find_paths(path, root, |v| match v.get_type() {
         SelectValueType::Array | SelectValueType::Object => v.len().is_some_and(|n| n > 0),
         SelectValueType::Long => v.get_long().map(|n| n != 0).unwrap_or(false),
         SelectValueType::Double => v.get_double().map(|n| n != 0.0).unwrap_or(false),
         _ => false,
     })?;
+    // Skip nested matches because clearing their parent already removes them.
+    prepare_paths_for_updating(&mut paths);
     let cleared = paths
         .into_iter()
         .try_fold(0, |acc, p| redis_key.clear(p).map(|v| acc + v))?;
