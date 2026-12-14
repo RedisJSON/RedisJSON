@@ -315,8 +315,8 @@ pub fn json_pexpireat_command_impl<M: Manager>(
 ) -> RedisResult {
     use crate::path_expiration::{self, Condition};
 
-    fn parse_paths(
-        args: &mut impl ExactSizeIterator<Item = RedisString>,
+    fn parse_paths<'a>(
+        args: &mut impl ExactSizeIterator<Item = &'a RedisString>,
         doc: Option<&impl SelectValue>,
         paths: &mut Vec<Option<Vec<String>>>,
     ) -> RedisResult<()> {
@@ -325,15 +325,15 @@ pub fn json_pexpireat_command_impl<M: Manager>(
                 "ERR PATHS keyword specified multiple times",
             ));
         }
-        let count = args.next_i64()?;
+        let count = args.next().ok_or(RedisError::WrongArity)?.parse_integer()?;
         if !(1..=i64::from(i32::MAX)).contains(&count) {
             return Err(RedisError::Str("ERR invalid number of paths"));
         }
         if count as usize > args.len() {
             return Err(RedisError::WrongArity);
         }
-        for _ in 0..count {
-            let path = Path::new(args.next_str()?);
+        for arg in args.take(count as usize) {
+            let path = Path::new(arg.try_as_str()?);
             let query = compile(path.get_path())?;
             // Array indexes and slices shift after deletion/expiration and therefore are not idempotent:
             // repeating the same deletion can remove other elements. We reject such paths to avoid confusion.
@@ -354,21 +354,23 @@ pub fn json_pexpireat_command_impl<M: Manager>(
     if args.len() < 6 {
         return Err(RedisError::WrongArity);
     }
-    let mut args = args.into_iter().skip(1);
-    let key = args.next_arg()?;
-    let timestamp = args.next_i64()?;
+    let key = &args[1];
+    let timestamp = args[2].parse_integer()?;
     if !(0..=path_expiration::MAX_TIMESTAMP as i64).contains(&timestamp) {
         return Err(RedisError::Str("ERR invalid expire time"));
     }
 
-    let holder = manager.open_key_read(ctx, &key)?;
+    let holder = manager.open_key_read(ctx, key)?;
     let doc = holder.get_value()?;
     let mut paths = Vec::new();
     let mut condition = None;
-    while let Some(arg) = args.next() {
+    let mut options = args[3..].iter();
+    let mut count_index = 0;
+    while let Some(arg) = options.next() {
         let token = arg.try_as_str()?;
         if token.eq_ignore_ascii_case("PATHS") {
-            parse_paths(&mut args, doc, &mut paths)?;
+            count_index = args.len() - options.len();
+            parse_paths(&mut options, doc, &mut paths)?;
         } else if let Some(flag) = Condition::parse(token) {
             if condition.is_some_and(|prev| prev != flag) {
                 return Err(RedisError::Str("ERR multiple condition flags specified"));
@@ -382,9 +384,29 @@ pub fn json_pexpireat_command_impl<M: Manager>(
         return Err(RedisError::Str("ERR missing PATHS argument"));
     }
     drop(holder);
-    let replies = path_expiration::apply(&manager, ctx, &key, paths, timestamp as u64, condition)?;
-    if replies.contains(&1) {
+    let replies = path_expiration::apply(&manager, ctx, key, paths, timestamp as u64, condition)?;
+    let accepted = replies.iter().filter(|&&reply| reply == 1).count();
+    if accepted == replies.len() {
         manager.apply_changes(ctx);
+    } else if accepted != 0 {
+        let count = ctx.create_string(accepted.to_string());
+        let (selectors, suffix) = args[count_index + 1..].split_at(replies.len());
+        let mut replay: Vec<_> = args[1..count_index].iter().collect();
+        replay.push(&count);
+        replay.extend(
+            selectors
+                .iter()
+                .zip(&replies)
+                .filter_map(|(path, &reply)| (reply == 1).then_some(path)),
+        );
+        replay.extend(suffix);
+        if redis_module::raw::replicate(ctx.get_raw(), "JSON.PEXPIREAT", replay.as_slice())
+            != redis_module::Status::Ok
+        {
+            return Err(RedisError::Str(
+                "ERR could not propagate JSON path deadlines",
+            ));
+        }
     }
     Ok(replies.into())
 }

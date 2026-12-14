@@ -509,6 +509,66 @@ def test_expiring_parent_forgets_future_descendant_deadline():
     env.expect(CMD, 'doc', FUTURE, 'XX', 'PATHS', 1, '$.a.b').equal([0])
 
 
+def test_partial_deadline_replication_matches_hash():
+    env = _lazy_only_env()
+    if not env.useSlaves or env.isCluster():
+        env.skip()
+    env.skipOnVersionSmaller('8.6')
+    primary, replica = env.getConnection(), env.getSlaveConnection()
+
+    def expire_both(conn, timestamp, flags, fields, expected):
+        hfe = conn.execute_command('HPEXPIREAT', 'hash', timestamp, 'FIELDS', len(fields), *fields, *flags)
+        paths = [f"$['{field}']" for field in fields]
+        jpe = conn.execute_command(CMD, 'doc', timestamp, 'PATHS', len(paths), *paths, *flags)
+        env.assertEqual(hfe, expected, message=f'HFE: {timestamp} {flags} {fields}')
+        env.assertEqual(jpe, hfe, message=f'JPE vs HFE: {timestamp} {flags} {fields}')
+
+    primary.execute_command('HSET', 'hash', 'a.b', 1)
+    primary.execute_command('JSON.SET', 'doc', '$', '{"a.b":1}')
+    env.assertEqual(primary.execute_command('WAIT', 1, 10000), 1)
+    original = replica.config_get('replica-read-only')['replica-read-only']
+    replica.config_set('replica-read-only', 'no')
+    try:
+        replica.execute_command('HSET', 'hash', 'local', 2)
+        replica.execute_command('JSON.SET', 'doc', '$.local', '2')
+        expire_both(primary, FUTURE, ['NX'], ['local', 'a.b', 'a.b'], [-2, 1, 0])
+        env.assertEqual(primary.execute_command('WAIT', 1, 10000), 1)
+        expire_both(replica, FUTURE, ['XX'], ['a.b', 'local'], [1, 0])
+
+        primary.execute_command('HSET', 'hash', 'local', 2)
+        primary.execute_command('JSON.SET', 'doc', '$.local', '2')
+        env.assertEqual(primary.execute_command('WAIT', 1, 10000), 1)
+        expire_both(replica, FUTURE + 20, [], ['a.b'], [1])
+        expire_both(replica, FUTURE - 20, [], ['local'], [1])
+        expire_both(primary, FUTURE + 10, ['LT'], ['a.b', 'local'], [0, 1])
+        env.assertEqual(primary.execute_command('WAIT', 1, 10000), 1)
+        expire_both(replica, FUTURE + 12, ['GT'], ['a.b'], [0])
+        expire_both(replica, FUTURE + 5, ['LT'], ['local'], [0])
+    finally:
+        replica.config_set('replica-read-only', original)
+
+
+def test_partial_deadline_assignment_writes_only_accepted_paths_to_aof():
+    from redis.connection import Connection
+
+    env = _lazy_only_env()
+    if not env.useAof or env.isCluster():
+        env.skip()
+    env.skipOnVersionSmaller('8.6')
+    env.expect('JSON.SET', 'doc', '$', '{"a.b":1,"b":2}').ok()
+    name = env.envRunner._getFileName('master', '.aof.1.incr.aof')
+    with open(f'{env.logDir}/appendonlydir/{name}', 'rb') as fd:
+        fd.seek(0, 2)
+        env.expect(CMD, 'doc', FUTURE, 'PATHS', 4, '$.b', '$.missing', "$['a.b']", '$.b').equal([1, -2, 1, 1])
+        env.expect(CMD, 'doc', FUTURE, 'NX', 'PATHS', 1, '$.b').equal([0])
+        payload = fd.read()
+    expected = Connection().pack_command(CMD, 'doc', FUTURE, 'PATHS', 3, '$.b', "$['a.b']", '$.b')
+    env.assertContains(b''.join(expected), payload)
+    env.assertEqual(payload.upper().count(CMD.encode()), 1)
+    env.expect('DEBUG', 'LOADAOF').ok()
+    env.expect(CMD, 'doc', FUTURE, 'XX', 'PATHS', 2, '$.b', "$['a.b']").equal([1, 1])
+
+
 def test_past_deadline_replays_deletions_not_the_assignment():
     env = _lazy_only_env()
     if not env.useSlaves or env.isCluster():
