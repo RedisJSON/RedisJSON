@@ -382,7 +382,7 @@ pub fn json_pexpireat_command_impl<M: Manager>(
         return Err(RedisError::Str("ERR missing PATHS argument"));
     }
     drop(holder);
-    let replies = path_expiration::apply(ctx, &key, paths, timestamp as u64, condition)?;
+    let replies = path_expiration::apply(&manager, ctx, &key, paths, timestamp as u64, condition)?;
     if replies.contains(&1) {
         manager.apply_changes(ctx);
     }

@@ -33,7 +33,7 @@ def test_json_pexpireat_compared_to_hash():
         (future + 1, ('GT',), ['a', 'a'], [1, 0], [1, 0]),
         (future + 1, ('LT',), ['a', 'b'], [0, 0], [0, 0]),
         (future - 1, ('LT',), ['a', 'b'], [1, 1], [1, 1]),
-        (0, (), ['a', 'b'], [1, 1], [2, 2]),
+        (0, (), ['a', 'b'], [2, 2], [2, 2]),
     ]
     for timestamp, flags, names, json_reply, hash_reply in cases:
         env.expect(CMD, 'doc', timestamp, *flags, 'PATHS', len(names),
@@ -50,6 +50,31 @@ def test_json_pexpireat_compared_to_hash():
     env.expect('EXISTS', 'missing').equal(0)
     env.cmd('SET', 'string', 'unchanged')
     env.expect(CMD, 'string', future, 'PATHS', 1, '$.a').raiseError().contains('wrong Redis type')
+
+
+def test_past_deadline_deletes_immediately_in_request_order():
+    env = _lazy_only_env()
+    env.skipOnVersionSmaller('8.6')
+    env.expect('JSON.SET', 'doc', '$', '{"a":{"b":1},"last":2}').ok()
+    env.expect(CMD, 'doc', FUTURE, 'PATHS', 1, '$.a.b').equal([1])
+    env.expect(CMD, 'doc', 0, 'NX', 'PATHS', 2, '$.a.b', '$.missing').equal([0, -2])
+    env.expect(CMD, 'doc', 0, 'PATHS', 3, '$.a', '$.a.b', '$.a').equal([2, -2, -2])
+    env.expect('JSON.MGET', 'doc', '$').equal(['[{"last":2}]'])
+    env.expect('JSON.SET', 'doc', '$.a', '{"b":3}').ok()
+    env.expect(CMD, 'doc', 0, 'XX', 'PATHS', 1, '$.a.b').equal([0])
+    env.expect(CMD, 'doc', 0, 'PATHS', 1, '$.a.b').equal([2])
+    env.expect('JSON.MGET', 'doc', '$.a').equal(['[{}]'])
+    env.expect('EVAL', """
+        local t = redis.call('TIME')
+        local now = t[1] * 1000 + math.floor(t[2] / 1000)
+        return redis.call('JSON.PEXPIREAT', KEYS[1], now, 'LT', 'PATHS', 3, '$.last', '$.a', '$.a')
+    """, 1, 'doc').equal([2, 2, -2])
+    env.expect('EXISTS', 'doc').equal(0)
+    if env.useAof and not env.isCluster():
+        _schedule(env, env.getConnection(), 'pending')
+        env.expect('DEBUG', 'LOADAOF').ok()
+        env.expect('EXISTS', 'doc').equal(0)
+        env.expect('EXISTS', 'pending').equal(1)
 
 
 def test_json_pexpireat_member_identity_and_atomic_validation():
@@ -130,9 +155,23 @@ def _wait_for_active_deletion(env, conn, key):
     env.assertEqual(conn.exists(key), 0)
 
 
-def _schedule(env, conn, key, deadline=0):
+def _expire_soon(env, key, *paths, conn=None):
+    conn = conn or env.getClusterConnectionIfNeeded()
+    script = """
+        local t = redis.call('TIME')
+        local deadline = t[1] * 1000 + math.floor(t[2] / 1000) + 25
+        return redis.call('JSON.PEXPIREAT', KEYS[1], deadline, 'PATHS', #ARGV, unpack(ARGV))
+    """
+    env.assertEqual(conn.eval(script, 1, key, *paths), [1] * len(paths))
+    sleep(0.05)
+
+
+def _schedule(env, conn, key, deadline=None):
     env.assertOk(conn.execute_command('JSON.SET', key, '$', '{"a":1}'))
-    env.assertEqual(conn.execute_command(CMD, key, deadline, 'PATHS', 1, '$.a'), [1])
+    if deadline is None:
+        _expire_soon(env, key, '$.a', conn=conn)
+    else:
+        env.assertEqual(conn.execute_command(CMD, key, deadline, 'PATHS', 1, '$.a'), [1])
 
 
 def test_active_expiration_follows_rename_copy_and_restore():
@@ -313,7 +352,7 @@ def test_active_expiration_deletes_an_untouched_key():
     if env.useSlaves and not env.isCluster():
         env.assertEqual(conn.execute_command('WAIT', 1, 10000), 1)
         env.assertEqual(env.getSlaveConnection().exists(key), 1)
-    env.expect(CMD, key, 0, 'PATHS', 2, '$.a', "$['b\x00']").equal([1, 1])
+    _expire_soon(env, key, '$.a', "$['b\x00']", conn=conn)
     _wait_for_active_deletion(env, conn, key)
     if env.useSlaves and not env.isCluster():
         _wait_for_active_deletion(env, env.getSlaveConnection(), key)
@@ -336,9 +375,7 @@ def test_active_expiration_resumes_in_each_db():
         try:
             for db in (0, 1):
                 conn.select(db)
-                conn.execute_command('JSON.SET', 'doc', '$', '{"a":1}')
-                env.assertEqual(conn.execute_command(CMD, 'doc', 0, 'PATHS', 1, '$.a'), [1])
-            sleep(0.3)
+                _schedule(env, conn, 'doc')
             for db in (0, 1):
                 conn.select(db)
                 env.assertEqual(conn.exists('doc'), 1)
@@ -375,7 +412,7 @@ def test_lazy_expiration_sweeps_due_siblings_and_keeps_future_deadlines():
     env.skipOnVersionSmaller('8.6')
     env.expect('JSON.SET', 'doc', '$', '{"a":1,"b.c":2,"keep":3}').ok()
     env.expect(CMD, 'doc', FUTURE, 'PATHS', 1, '$.keep').equal([1])
-    env.expect(CMD, 'doc', 0, 'PATHS', 2, '$.a', "$['b.c']").equal([1, 1])
+    _expire_soon(env, 'doc', '$.a', "$['b.c']")
     env.expect('JSON.GET', 'doc').equal('{"keep":3}')
     env.expect(CMD, 'doc', FUTURE, 'XX', 'PATHS', 1, '$.keep').equal([1])
     env.expect('JSON.SET', 'doc', '$.a', '4', 'NX').ok()
@@ -386,14 +423,14 @@ def test_lazy_expiration_deletes_key_only_when_sweep_empties_root():
     env = _lazy_only_env()
     env.skipOnVersionSmaller('8.6')
     env.expect('JSON.SET', 'doc', '$', '{"a":{"b":1}}').ok()
-    env.expect(CMD, 'doc', 0, 'PATHS', 1, '$.a.b').equal([1])
+    _expire_soon(env, 'doc', '$.a.b')
     env.expect('JSON.GET', 'doc').equal('{"a":{}}')
-    env.expect(CMD, 'doc', 0, 'PATHS', 1, '$.a').equal([1])
+    _expire_soon(env, 'doc', '$.a')
     env.expect('JSON.GET', 'doc').equal(None)
     env.expect('EXISTS', 'doc').equal(0)
 
     env.expect('JSON.SET', 'doc', '$', '{"a":1}').ok()
-    env.expect(CMD, 'doc', 0, 'PATHS', 1, '$.a').equal([1])
+    _expire_soon(env, 'doc', '$.a')
     env.expect('JSON.MSET', 'doc', '$', '{}').ok()
     env.expect('JSON.GET', 'doc').equal('{}')
 
@@ -408,7 +445,7 @@ def test_lazy_expiration_precedes_single_key_commands():
         ((CMD, 'doc', FUTURE, 'PATHS', 1, '$.a'), [-2]),
     ]:
         env.expect('JSON.SET', 'doc', '$', '{"a":1,"keep":2}').ok()
-        env.expect(CMD, 'doc', 0, 'PATHS', 1, '$.a').equal([1])
+        _expire_soon(env, 'doc', '$.a')
         env.expect(*command).equal(reply)
 
 
@@ -416,7 +453,7 @@ def test_lazy_expiration_skips_multikey_commands_and_only_deletes_object_members
     env = _lazy_only_env()
     env.skipOnVersionSmaller('8.6')
     env.expect('JSON.SET', 'doc', '$', '{"a":{"0":0},"due":1}').ok()
-    env.expect(CMD, 'doc', 0, 'PATHS', 2, "$.a['0']", '$.due').equal([1, 1])
+    _expire_soon(env, 'doc', "$.a['0']", '$.due')
     env.expect('JSON.MSET', 'doc', '$.a', '[2]').ok()
     env.expect('JSON.MGET', 'doc', '$.due').equal(['[1]'])
     env.expect('JSON.GET', 'doc').equal('{"a":[2]}')
@@ -467,9 +504,33 @@ def test_expiring_parent_forgets_future_descendant_deadline():
     env.skipOnVersionSmaller('8.6')
     env.expect('JSON.SET', 'doc', '$', '{"a":{"b":1},"keep":0}').ok()
     env.expect(CMD, 'doc', FUTURE, 'PATHS', 1, '$.a.b').equal([1])
-    env.expect(CMD, 'doc', 0, 'PATHS', 1, '$.a').equal([1])
+    _expire_soon(env, 'doc', '$.a')
     env.expect('JSON.SET', 'doc', '$.a', '{"b":2}', 'NX').ok()
     env.expect(CMD, 'doc', FUTURE, 'XX', 'PATHS', 1, '$.a.b').equal([0])
+
+
+def test_past_deadline_replays_deletions_not_the_assignment():
+    env = _lazy_only_env()
+    if not env.useSlaves or env.isCluster():
+        env.skip()
+    env.skipOnVersionSmaller('8.6')
+    primary, replica = env.getConnection(), env.getSlaveConnection()
+    path = r"$['a.b\'c']"
+    key = 'immediate'
+    primary.execute_command('JSON.SET', key, '$', '''{"a.b'c":1}''')
+    env.assertEqual(primary.execute_command('WAIT', 1, 10000), 1)
+    original = replica.config_get('replica-read-only')['replica-read-only']
+    replica.config_set('replica-read-only', 'no')
+    try:
+        replica.execute_command('JSON.SET', key, '$.local', '2')
+        env.assertEqual(replica.execute_command(CMD, key, FUTURE, 'PATHS', 1, path), [1])
+        env.assertEqual(primary.execute_command(CMD, key, 0, 'NX', 'PATHS', 2, path, '$.local'), [2, -2])
+        env.assertEqual(primary.exists(key), 0)
+        env.assertEqual(primary.execute_command('WAIT', 1, 10000), 1)
+        env.assertEqual(replica.execute_command('JSON.GET', key), '{"local":2}')
+        env.assertEqual(replica.execute_command('JSON.OBJLEN', key), 1)
+    finally:
+        replica.config_set('replica-read-only', original)
 
 
 def test_lazy_deletion_replicates_only_actual_member_removals():
@@ -481,7 +542,7 @@ def test_lazy_deletion_replicates_only_actual_member_removals():
     key = 'expiry'
     path = r"$['a.b\'c\\d']"
     primary.execute_command('JSON.SET', key, '$', r'''{"a.b'c\\d":1,"stale":2}''')
-    env.assertEqual(primary.execute_command(CMD, key, 0, 'PATHS', 2, path, '$.stale'), [1, 1])
+    _expire_soon(env, key, path, '$.stale', conn=primary)
     primary.execute_command('JSON.MSET', key, '$', r'''{"a.b'c\\d":1}''')
     env.assertEqual(primary.execute_command('WAIT', 1, 10000), 1)
     original = replica.config_get('replica-read-only')['replica-read-only']
@@ -504,10 +565,10 @@ def test_lazy_deletion_aof_replay_preserves_order():
         env.skip()
     env.skipOnVersionSmaller('8.6')
     env.expect('JSON.SET', 'gone', '$', '{"last":1}').ok()
-    env.expect(CMD, 'gone', 0, 'PATHS', 1, '$.last').equal([1])
+    _expire_soon(env, 'gone', '$.last')
     env.expect('JSON.GET', 'gone').equal(None)
     env.expect('JSON.SET', 'doc', '$', '{"a.b":1,"a":{"b":2}}').ok()
-    env.expect(CMD, 'doc', 0, 'PATHS', 1, "$['a.b']").equal([1])
+    _expire_soon(env, 'doc', "$['a.b']")
     env.expect('JSON.SET', 'doc', "$['a.b']", '3', 'NX').ok()
     env.expect('DEBUG', 'LOADAOF').ok()
     env.expect('EXISTS', 'gone').equal(0)

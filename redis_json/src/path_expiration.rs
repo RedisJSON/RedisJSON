@@ -44,21 +44,25 @@ impl Condition {
     }
 }
 
+fn condition_matches(cond: Option<Condition>, old: Option<u64>, timestamp: u64) -> bool {
+    match cond {
+        None => true,
+        Some(Condition::Nx) => old.is_none(),
+        Some(Condition::Xx) => old.is_some(),
+        Some(Condition::Gt) => old.is_some_and(|old| timestamp > old),
+        Some(Condition::Lt) => old.is_none_or(|old| timestamp < old),
+    }
+}
+
 fn set(entries: &mut Entries, deadline_ms: u64, path: MemberPath, cond: Option<Condition>) -> bool {
-    let mut i = if let Some(i) = entries.iter().position(|entry| entry.path == path) {
-        let old = entries[i].deadline_ms;
-        if cond == Some(Condition::Nx)
-            || (cond == Some(Condition::Gt) && deadline_ms <= old)
-            || (cond == Some(Condition::Lt) && deadline_ms >= old)
-        {
-            return false;
-        }
+    let index = entries.iter().position(|entry| entry.path == path);
+    if !condition_matches(cond, index.map(|i| entries[i].deadline_ms), deadline_ms) {
+        return false;
+    }
+    let mut i = if let Some(i) = index {
         entries[i].deadline_ms = deadline_ms;
         i
     } else {
-        if matches!(cond, Some(Condition::Xx | Condition::Gt)) {
-            return false;
-        }
         entries.push(Entry { deadline_ms, path });
         entries.len() - 1
     };
@@ -197,6 +201,16 @@ fn literal_path(members: &[String]) -> String {
     path
 }
 
+fn propagate_deletion(ctx: &Context, key: &RedisString, path: &[String]) -> RedisResult<()> {
+    let selector = RedisString::create_from_slice(ctx.get_raw(), literal_path(path).as_bytes());
+    if raw::replicate(ctx.get_raw(), "JSON.DEL", &[key, &selector]) != Status::Ok {
+        return Err(RedisError::Str(
+            "ERR could not propagate JSON path deletion",
+        ));
+    }
+    Ok(())
+}
+
 const REPLAY: ContextFlags = ContextFlags::REPLICATED.union(ContextFlags::LOADING);
 
 pub fn sweep<M: Manager>(manager: &M, ctx: &Context, key: &RedisString) -> RedisResult<usize> {
@@ -210,13 +224,7 @@ pub fn sweep<M: Manager>(manager: &M, ctx: &Context, key: &RedisString) -> Redis
         let result = sweep_due(entries, now, |path| {
             if holder.delete_member_path(path)? {
                 deleted.insert(path.to_vec());
-                let selector =
-                    RedisString::create_from_slice(ctx.get_raw(), literal_path(path).as_bytes());
-                if raw::replicate(ctx.get_raw(), "JSON.DEL", &[key, &selector]) != Status::Ok {
-                    return Err(RedisError::Str(
-                        "ERR could not propagate JSON path deletion",
-                    ));
-                }
+                propagate_deletion(ctx, key, path)?;
             }
             Ok(())
         });
@@ -309,7 +317,65 @@ pub(crate) fn open_visible<M: Manager>(
     Ok(VisibleRead::Stored(stored))
 }
 
-pub(crate) fn apply(
+fn expire_now<M: Manager>(
+    manager: &M,
+    ctx: &Context,
+    key: &RedisString,
+    paths: Vec<Option<MemberPath>>,
+    timestamp: u64,
+    cond: Option<Condition>,
+) -> RedisResult<Vec<i64>> {
+    let mut holder = manager.open_key_write(ctx, key.safe_clone(ctx))?;
+    let mut deleted = false;
+    let result = with_entries(ctx, key, CLASS.load(Ordering::Relaxed), |mut metadata| {
+        let mut replies = Vec::with_capacity(paths.len());
+        for path in paths {
+            let Some(path) = path else {
+                replies.push(-2);
+                continue;
+            };
+            if cond.is_some() {
+                let old = metadata.as_ref().and_then(|(entries, _)| {
+                    entries
+                        .iter()
+                        .find(|e| e.path == path)
+                        .map(|e| e.deadline_ms)
+                });
+                if !condition_matches(cond, old, timestamp) {
+                    let exists = holder
+                        .get_value()?
+                        .is_some_and(|doc| crate::manager::member_exists(doc, &path));
+                    replies.push(if exists { 0 } else { -2 });
+                    continue;
+                }
+            }
+            if holder.delete_member_path(&path)? {
+                deleted = true;
+                if let Some((entries, _)) = metadata.as_mut() {
+                    entries.retain(|e| !e.path.starts_with(&path));
+                }
+                propagate_deletion(ctx, key, &path)?;
+                replies.push(2);
+            } else {
+                replies.push(-2);
+            }
+        }
+        Ok(replies)
+    });
+    if deleted {
+        if holder
+            .get_value()?
+            .is_some_and(|v| v.is_empty() == Some(true))
+        {
+            holder.delete()?;
+        }
+        refresh_index(ctx, key);
+    }
+    result
+}
+
+pub(crate) fn apply<M: Manager>(
+    manager: &M,
     ctx: &Context,
     key: &RedisString,
     paths: Vec<Option<MemberPath>>,
@@ -324,6 +390,9 @@ pub(crate) fn apply(
     }
     if paths.iter().all(Option::is_none) {
         return Ok(vec![-2; paths.len()]);
+    }
+    if timestamp <= now_ms() && !ctx.get_flags().intersects(ContextFlags::SLAVE | REPLAY) {
+        return expire_now(manager, ctx, key, paths, timestamp, cond);
     }
     let handle = raw::open_key(
         ctx.get_raw(),
