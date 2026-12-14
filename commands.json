@@ -74,8 +74,8 @@
     "since": "1.0.0",
     "group": "json"
   },
-  "JSON.EXIST": {
-    "summary": "Check whether a path matches a stored JSON value",
+  "JSON.COUNT": {
+    "summary": "Count the stored JSON values matched by a path",
     "complexity": "O(N) where N is the size of the JSON",
     "arguments": [
       {

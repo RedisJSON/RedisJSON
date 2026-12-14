@@ -14,7 +14,7 @@ import time
 from redis.client import parse_info
 import yaml
 
-from compare_local import escape_dataset_unicode, run_pairs, throughput
+from compare_local import check_commands, escape_dataset_unicode, run_pairs, throughput
 
 
 class RemoteResetError(RuntimeError):
@@ -161,8 +161,6 @@ def run_one(spec, module, directory, datasets, inventory, key, remote_config):
                                            stderr=subprocess.STDOUT, timeout=1800)
             except subprocess.TimeoutExpired as error:
                 raise RemoteResetError('Remote client timed out; stopping before another workload') from error
-        if completed.returncode:
-            raise RuntimeError(f'Benchmark exited {completed.returncode}; see {directory / "runner.log"}')
         server, loaded, checksum = remote_commands(inventory, key, [
             f'{cli} --raw INFO server', f'{cli} --json MODULE LIST',
             'sha256sum -- ' + shlex.quote(remote_module),
@@ -174,6 +172,15 @@ def run_one(spec, module, directory, datasets, inventory, key, remote_config):
             raise ValueError(f'Redis did not load the expected module: {remote_module}')
         if not checksum.split() or checksum.split()[0] != module_sha:
             raise ValueError(f'Remote module SHA256 does not match local build: {remote_module}')
+        def command_info(names):
+            response, = remote_commands(inventory, key, [
+                f'{cli} --json COMMAND INFO ' + shlex.join(names),
+            ])
+            return json.loads(response)
+
+        check_commands(config, command_info)
+        if completed.returncode:
+            raise RuntimeError(f'Benchmark exited {completed.returncode}; see {directory / "runner.log"}')
         measurements = {}
         raw = list(directory.glob('*.json'))
         if len(raw) != 1:

@@ -167,14 +167,14 @@ class testCommandDocsAndHelp:
             group="module",
         )
     
-    def test_command_docs_json_exist(self):
+    def test_command_docs_json_count(self):
         env = self.env
         if server_version_is_less_than("7.0.0"):
             env.skip()
         assert_docs(
             env,
-            "json.exist",
-            summary="Check whether a path matches a stored JSON value",
+            "json.count",
+            summary="Count the stored JSON values matched by a path",
             complexity="O(N) where N is the size of the JSON",
             arity=3,
             since="99.99.99",

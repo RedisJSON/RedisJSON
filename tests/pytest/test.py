@@ -2059,7 +2059,7 @@ def testRepeatedFilterPathsAcrossEviction(env):
         expected = [rows[i]["value"]] if i < len(rows) else []
         for _ in range(3):
             env.assertEqual(json.loads(env.cmd('JSON.GET', 'doc', path)), expected)
-            env.expect('JSON.EXIST', 'doc', path).equal(int(bool(expected)))
+            env.expect('JSON.COUNT', 'doc', path).equal(len(expected))
 
 
 def testRepeatedPathsOnArrayRangesAndMissingKeys(env):
@@ -2077,12 +2077,12 @@ def testRepeatedPathsOnArrayRangesAndMissingKeys(env):
     # these single-target paths through the parser instead of the static scanner.
     for path in ('$.rows[ 0 ].added', '$.rows[ 1 ]["added"]'):
         for _ in range(3):
-            env.expect('JSON.EXIST', 'doc', path).equal(0)
+            env.expect('JSON.COUNT', 'doc', path).equal(0)
         env.expect('JSON.SET', 'doc', path, '7').ok()
         env.expect('JSON.GET', 'doc', path).equal('[7]')
     out_of_range = '$.rows[ 9 ]'
     for _ in range(3):
-        env.expect('JSON.EXIST', 'doc', out_of_range).equal(0)
+        env.expect('JSON.COUNT', 'doc', out_of_range).equal(0)
     env.expect('JSON.SET', 'doc', out_of_range, '0').raiseError().contains('index out of range')
 
 

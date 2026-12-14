@@ -104,7 +104,7 @@ def merge_results(plan, root, report_only_regressions=False):
                 value = pair.get(label)
                 if not isinstance(value, dict):
                     value = {'error': f'Missing {label} result in shard {index}'}
-                elif 'error' not in value:
+                elif 'error' not in value and not (label == labels[0] and isinstance(value.get('skipped'), str)):
                     rate = value.get('ops_per_sec')
                     if type(rate) not in (int, float) or not math.isfinite(rate) or rate <= 0:
                         value = {'error': f'Invalid measurements in shard {index}'}
@@ -136,8 +136,8 @@ def publish_results(plan, results, source):
                      socket_connect_timeout=10, socket_timeout=30) as connection:
         connection.ping()
         for name, pair in results['benchmarks'].items():
-            if any('error' in value for value in pair.values()):
-                print(f'Skipping publication of failed benchmark: {name}', flush=True)
+            if any('error' in value or 'skipped' in value for value in pair.values()):
+                print(f'Skipping publication of failed or skipped benchmark: {name}', flush=True)
                 continue
             config = yaml.safe_load((source / f'{name}.yml').read_text())
             client = config['clientconfig']
