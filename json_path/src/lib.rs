@@ -110,29 +110,35 @@ pub fn calc_once<'j, 'p, S: SelectValue>(mut q: Query<'j>, json: &'p S) -> Vec<V
         .collect()
 }
 
-/// Test for a stored match without collecting values or tracking paths.
+/// Count stored matches without collecting values or tracking paths.
 /// The caller must reject projection queries before calling this function.
-pub fn exists<S: SelectValue>(mut q: Query<'_>, json: &S) -> bool {
+pub fn count<S: SelectValue>(mut q: Query<'_>, json: &S) -> usize {
     q.take_admission();
     let calculator = PathCalculator::<DummyTrackerGenerator> {
         query: None,
         tracker_generator: None,
     };
+    let mut count = 0;
+    let mut visit = |_| {
+        count += 1;
+        std::ops::ControlFlow::<()>::Continue(())
+    };
     match q.root {
-        QueryRoot::Pest(root) => calculator
-            .visit_with_paths_on_root(ValueRef::Borrowed(json), root, &mut |_| {
-                std::ops::ControlFlow::Break(())
-            })
-            .is_break(),
-        QueryRoot::Static(steps) => calculator
-            .calc_static(&steps, ValueRef::Borrowed(json))
-            .is_some(),
-        QueryRoot::Ir(path) => calculator
-            .visit_with_paths_on_ir(ValueRef::Borrowed(json), &path, &mut |_| {
-                std::ops::ControlFlow::Break(())
-            })
-            .is_break(),
+        QueryRoot::Pest(root) => {
+            let _ = calculator.visit_with_paths_on_root(ValueRef::Borrowed(json), root, &mut visit);
+        }
+        QueryRoot::Static(steps) => {
+            return usize::from(
+                calculator
+                    .calc_static(&steps, ValueRef::Borrowed(json))
+                    .is_some(),
+            );
+        }
+        QueryRoot::Ir(path) => {
+            let _ = calculator.visit_with_paths_on_ir(ValueRef::Borrowed(json), &path, &mut visit);
+        }
     }
+    count
 }
 
 /// Calc once for a projection query (e.g. `$.a + 1`, `$arr.length()`, `$.obj.keys()`,
@@ -301,38 +307,38 @@ mod json_path_tests {
     }
 
     #[test]
-    fn exists_matches_stored_values() {
+    fn count_matches_stored_values() {
         let doc = json!({"items": [null, false, 0, "", [], {}]});
-        for path in [
-            "$",
-            "$.items[*]",
-            "$.items[0]",
-            "$.items[1]",
-            "$.items[2]",
-            "$.items[3]",
-            "$.items[4]",
-            "$.items[5]",
+        for (path, expected) in [
+            ("$", 1),
+            ("$.items[*]", 6),
+            ("$.items[0,0]", 2),
+            ("$.items[0:4]", 4),
+            ("$..items", 1),
+            ("$.missing", 0),
+            ("$.items[6]", 0),
+            ("$.items[?@ == 42]", 0),
         ] {
-            assert!(crate::exists(crate::compile(path).unwrap(), &doc), "{path}");
+            for _ in 0..3 {
+                assert_eq!(
+                    crate::count(crate::compile(path).unwrap(), &doc),
+                    expected,
+                    "{path}"
+                );
+            }
         }
-        for path in ["$.missing", "$.items[6]", "$.items[?@ == 42]"] {
-            assert!(
-                !crate::exists(crate::compile(path).unwrap(), &doc),
-                "{path}"
-            );
+        for index in 0..6 {
+            let path = format!("$.items[{index}]");
+            assert_eq!(crate::count(crate::compile(&path).unwrap(), &doc), 1);
         }
     }
 
     #[test]
-    fn exists_answers_from_the_cached_form() {
-        let doc = json!({"items": [{"qty": 1}, {"qty": 7}]});
-        for (path, expected) in [
-            ("$.items[?(@.qty>5)]", true),
-            ("$.items[?(@.qty>50)]", false),
-        ] {
-            // A non-static path is cached on its second by-value evaluation.
+    fn count_answers_from_the_cached_form() {
+        let doc = json!({"items": [{"qty": 1}, {"qty": 7}, {"qty": 9}]});
+        for (path, expected) in [("$.items[?(@.qty>5)]", 2), ("$.items[?(@.qty>50)]", 0)] {
             for _ in 0..3 {
-                assert_eq!(crate::exists(crate::compile(path).unwrap(), &doc), expected);
+                assert_eq!(crate::count(crate::compile(path).unwrap(), &doc), expected);
             }
             assert!(matches!(
                 crate::compile(path).unwrap().root,
@@ -342,25 +348,18 @@ mod json_path_tests {
     }
 
     #[test]
-    fn exists_stops_after_first_match() {
+    fn count_visits_every_match() {
         let doc = json!({"items": [
             {"value": "a", "pattern": "a"},
             {"value": "b", "pattern": "b"},
             {"value": "c", "pattern": "c"}
         ]});
         let path = "$.items[?match(@.value, @.pattern)]";
-
-        // Distinct patterns make each visited item observable through the existing counter.
-        json_path::REGEX_COMPILE_CALLS.with(|c| c.set(0));
-        assert!(crate::exists(crate::compile(path).unwrap(), &doc));
-        assert_eq!(json_path::REGEX_COMPILE_CALLS.with(|c| c.get()), 1);
-
-        json_path::REGEX_COMPILE_CALLS.with(|c| c.set(0));
-        assert_eq!(
-            crate::calc_once(crate::compile(path).unwrap(), &doc).len(),
-            3
-        );
-        assert_eq!(json_path::REGEX_COMPILE_CALLS.with(|c| c.get()), 3);
+        for _ in 0..3 {
+            json_path::REGEX_COMPILE_CALLS.with(|c| c.set(0));
+            assert_eq!(crate::count(crate::compile(path).unwrap(), &doc), 3);
+            assert_eq!(json_path::REGEX_COMPILE_CALLS.with(|c| c.get()), 3);
+        }
     }
 
     #[test]
@@ -2267,12 +2266,12 @@ mod json_path_tests {
         assert_eq!(shown, vec![json!(3), json!(4)]);
     }
     /// The owned form the compiled-path cache holds must answer exactly as the pest tree
-    /// it was lowered from: matched values and typed path trackers, existence,
+    /// it was lowered from: matched values and typed path trackers, match counts,
     /// `is_static`, `size`, both pops, and the evaluation of what the pops leave.
     #[test]
     fn cached_form_matches_the_interpreter() {
         use crate::json_path::QueryRoot;
-        use crate::{calc_once, calc_once_with_paths, compile, exists};
+        use crate::{calc_once, calc_once_with_paths, compile, count};
 
         let docs = [
             json!({
@@ -2360,8 +2359,8 @@ mod json_path_tests {
                     "{path}"
                 );
                 assert_eq!(
-                    exists(cached.clone(), doc),
-                    exists(pest.clone(), doc),
+                    count(cached.clone(), doc),
+                    count(pest.clone(), doc),
                     "{path}"
                 );
                 assert_eq!(by_ref(&cached, doc), by_ref(&pest, doc), "{path}");

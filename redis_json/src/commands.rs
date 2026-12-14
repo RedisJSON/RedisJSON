@@ -219,21 +219,21 @@ macro_rules! json_get_command {
         $item
     };
 }
-/// JSON.EXIST <key> <path>
+/// JSON.COUNT <key> <path>
 #[macro_export]
 // rustfmt over-indents the command attribute on successive runs without this skip.
 #[rustfmt::skip]
-macro_rules! json_exist_command {
+macro_rules! json_count_command {
     ($item:item) => {
         #[::redis_module_macros::command(
             {
-                name: "json.exist",
+                name: "json.count",
                 flags: [ReadOnly],
                 acl_categories: [Read, Single("json")],
                 arity: 3,
                 complexity: "O(N) where N is the size of the JSON",
                 since: "99.99.99",
-                summary: "Check whether a path matches a stored JSON value",
+                summary: "Count the stored JSON values matched by a path",
                 key_spec: [
                     {
                         flags: [ReadOnly],
@@ -258,7 +258,7 @@ macro_rules! json_exist_command {
     };
 }
 
-pub fn json_exist_command_impl<M: Manager>(
+pub fn json_count_command_impl<M: Manager>(
     manager: M,
     ctx: &Context,
     args: Vec<RedisString>,
@@ -269,11 +269,11 @@ pub fn json_exist_command_impl<M: Manager>(
     args.done()?;
     let query = compile_readonly(path.get_path())?;
     let key = manager.open_key_read(ctx, &key)?;
-    let exists = match key.get_value()? {
-        Some(value) => json_path::exists(query, value),
-        None => false,
+    let count = match key.get_value()? {
+        Some(value) => json_path::count(query, value),
+        None => 0,
     };
-    Ok(RedisValue::Integer(i64::from(exists)))
+    Ok(RedisValue::Integer(count as i64))
 }
 
 /// JSON.PATH <key> [INDENT indent] [NEWLINE newline] [SPACE space]
@@ -3904,10 +3904,12 @@ pub fn json_clear_command_impl<M: Manager>(
     if query.is_projection() {
         return Err(err_projection_readonly());
     }
-    // Every match at one depth, none selected twice: clear where the walk finds it, in
-    // the order the two-phase command clears in, unless this holder leaves it to the
-    // two-phase path below (`None`). A union can select a position twice, and the
-    // two-phase command filters both before clearing either.
+    // Every match at one depth, none selected twice: no match is nested in another, so
+    // clear where the walk finds it, in the order the two-phase command clears in,
+    // unless this holder leaves it to the two-phase path below (`None`). A union can
+    // select a position twice, and the two-phase command filters both before clearing
+    // either; a recursive descent can match a node and its descendants, which the
+    // two-phase path prunes to the outermost.
     let walked = match query.write_steps() {
         Some(steps) if !has_union(&steps) => redis_key.clear_steps(&steps)?,
         _ => None,
@@ -3918,7 +3920,9 @@ pub fn json_clear_command_impl<M: Manager>(
             let root = redis_key
                 .get_value()?
                 .ok_or_else(RedisError::nonexistent_key)?;
-            let paths = find_paths_compiled(query, root, |v| clear_takes(v.as_ref()));
+            let mut paths = find_paths_compiled(query, root, |v| clear_takes(v.as_ref()));
+            // Skip nested matches because clearing their parent already removes them.
+            prepare_paths_for_updating(&mut paths);
             paths
                 .into_iter()
                 .try_fold(0, |acc, p| redis_key.clear(p).map(|v| acc + v))?

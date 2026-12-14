@@ -887,6 +887,22 @@ def testClear(env):
     # Key doesn't exist
     r.expect('JSON.CLEAR', 'not_test_key', '$').raiseError()
 
+def test_clear_nested_matches_counts_only_outermost_paths(env):
+    for document, path, expected in [
+        ('{"a":{"b":{"c":1}},"n":5}', '$..*', '{"a":{},"n":0}'),
+        ('[[1,[2]],3]', '$..[*]', '[[],0]'),
+    ]:
+        env.expect('JSON.SET', 'doc', '$', document).ok()
+        env.expect('JSON.CLEAR', 'doc', path).equal(2)
+        env.expect('JSON.GET', 'doc').equal(expected)
+        if env.useSlaves and not env.isCluster():
+            env.expect('WAIT', 1, 10000).equal(1)
+            env.assertEqual(env.getSlaveConnection().execute_command('JSON.GET', 'doc'), expected)
+        if env.useAof and not env.isCluster():
+            env.expect('DEBUG', 'LOADAOF').ok()
+            env.expect('JSON.GET', 'doc').equal(expected)
+
+
 def testClearScalar(env):
     """Test JSON.CLEAR command for scalars"""
 
@@ -2059,7 +2075,7 @@ def testRepeatedFilterPathsAcrossEviction(env):
         expected = [rows[i]["value"]] if i < len(rows) else []
         for _ in range(3):
             env.assertEqual(json.loads(env.cmd('JSON.GET', 'doc', path)), expected)
-            env.expect('JSON.EXIST', 'doc', path).equal(int(bool(expected)))
+            env.expect('JSON.COUNT', 'doc', path).equal(len(expected))
 
 
 def testRepeatedPathsOnArrayRangesAndMissingKeys(env):
@@ -2077,12 +2093,12 @@ def testRepeatedPathsOnArrayRangesAndMissingKeys(env):
     # these single-target paths through the parser instead of the static scanner.
     for path in ('$.rows[ 0 ].added', '$.rows[ 1 ]["added"]'):
         for _ in range(3):
-            env.expect('JSON.EXIST', 'doc', path).equal(0)
+            env.expect('JSON.COUNT', 'doc', path).equal(0)
         env.expect('JSON.SET', 'doc', path, '7').ok()
         env.expect('JSON.GET', 'doc', path).equal('[7]')
     out_of_range = '$.rows[ 9 ]'
     for _ in range(3):
-        env.expect('JSON.EXIST', 'doc', out_of_range).equal(0)
+        env.expect('JSON.COUNT', 'doc', out_of_range).equal(0)
     env.expect('JSON.SET', 'doc', out_of_range, '0').raiseError().contains('index out of range')
 
 
@@ -2168,7 +2184,8 @@ def testMultiTargetWritesInOneWalk(env):
         run('JSON.CLEAR', '$.typed.{}[*]'.format(typed))
     for typed in ('f16', 'bf16', 'f32', 'f64'):
         run('JSON.CLEAR', '$.floats.{}[*]'.format(typed))
-    env.assertEqual(run('JSON.CLEAR', "$['a','b','a']"), 3)
+    # A position a union selects twice is cleared, and counted, once.
+    env.assertEqual(run('JSON.CLEAR', "$['a','b','a']"), 2)
     run('JSON.CLEAR', '$.nested[0,0,1]')
 
     # JSON.ARRINSERT: every array is checked before any changes.
