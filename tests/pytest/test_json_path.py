@@ -4,7 +4,7 @@ import re
 import time
 import redis
 from RLTest import Env
-from test_json_exist import DOC, PATHS as EXIST_PATHS
+from test_json_count import DOC, PATHS as COUNT_PATHS
 
 # RFC 9535 normalized path: `$` then `[<non-negative index>]` or `['<name>']` segments.
 NORMALIZED = re.compile(r"\$(?:\[(?:0|[1-9][0-9]*|'(?:[^'\\]|\\.)*')\])*")
@@ -40,7 +40,7 @@ EXPECTED = [
     ('items', '$.items[?(@.price == null)].price', ["$['items'][5]['price']"]),
 ]
 
-CORPUS = [('doc', path) for path, _ in EXIST_PATHS] + [(key, path) for key, path, _ in EXPECTED]
+CORPUS = [('doc', path) for path, _ in COUNT_PATHS] + [(key, path) for key, path, _ in EXPECTED]
 
 
 def error_of(env, *args):
@@ -185,8 +185,8 @@ def test_json_path_agrees_with_json_get():
             for location, value in zip(locations, values):
                 env.assertTrue(NORMALIZED.fullmatch(location) is not None, message=message + ' ' + location)
                 env.assertEqual(json.loads(env.cmd('JSON.GET', key, location)), [value], message=message + ' ' + location)
-        for path, expected in EXIST_PATHS:
-            env.assertEqual(int(len(json.loads(env.cmd('JSON.PATH', 'doc', path))) > 0), expected, message=path)
+        for path, expected in COUNT_PATHS:
+            env.assertEqual(len(json.loads(env.cmd('JSON.PATH', 'doc', path))), expected, message=path)
         for key, path, expected in EXPECTED:
             env.assertEqual(json.loads(env.cmd('JSON.PATH', key, path)), expected, message='%s %s' % (key, path))
 
@@ -901,7 +901,7 @@ def _normalized(location):
 
 
 def test_json_path_random_paths():
-    # Seeded random documents and paths, checked against _evaluate, JSON.GET and JSON.EXIST.
+    # Seeded random documents and paths, checked against _evaluate, JSON.GET and JSON.COUNT.
     env = Env(decodeResponses=True)
     for seed in range(200):
         rng = random.Random(seed)
@@ -917,7 +917,7 @@ def test_json_path_random_paths():
             message = 'seed %d: %s on %s' % (seed, text, json.dumps(doc))
             env.assertEqual(json.loads(env.cmd('JSON.PATH', 'fuzz', text)), paths, message=message)
             env.assertEqual(json.loads(env.cmd('JSON.GET', 'fuzz', text)), [value for _, value in matches], message=message)
-            env.assertEqual(env.cmd('JSON.EXIST', 'fuzz', text), int(bool(matches)), message=message)
+            env.assertEqual(env.cmd('JSON.COUNT', 'fuzz', text), len(matches), message=message)
             # Each returned path selects exactly the match it names.
             for path, (_, value) in list(zip(paths, matches))[:5]:
                 env.assertEqual(json.loads(env.cmd('JSON.PATH', 'fuzz', path)), [path], message=message + ' ' + path)

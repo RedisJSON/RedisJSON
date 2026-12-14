@@ -219,21 +219,21 @@ macro_rules! json_get_command {
         $item
     };
 }
-/// JSON.EXIST <key> <path>
+/// JSON.COUNT <key> <path>
 #[macro_export]
 // rustfmt over-indents the command attribute on successive runs without this skip.
 #[rustfmt::skip]
-macro_rules! json_exist_command {
+macro_rules! json_count_command {
     ($item:item) => {
         #[::redis_module_macros::command(
             {
-                name: "json.exist",
+                name: "json.count",
                 flags: [ReadOnly],
                 acl_categories: [Read, Single("json")],
                 arity: 3,
                 complexity: "O(N) where N is the size of the JSON",
                 since: "99.99.99",
-                summary: "Check whether a path matches a stored JSON value",
+                summary: "Count the stored JSON values matched by a path",
                 key_spec: [
                     {
                         flags: [ReadOnly],
@@ -258,7 +258,7 @@ macro_rules! json_exist_command {
     };
 }
 
-pub fn json_exist_command_impl<M: Manager>(
+pub fn json_count_command_impl<M: Manager>(
     manager: M,
     ctx: &Context,
     args: Vec<RedisString>,
@@ -269,11 +269,11 @@ pub fn json_exist_command_impl<M: Manager>(
     args.done()?;
     let query = compile_readonly(path.get_path())?;
     let key = manager.open_key_read(ctx, &key)?;
-    let exists = match key.get_value()? {
-        Some(value) => json_path::exists(query, value),
-        None => false,
+    let count = match key.get_value()? {
+        Some(value) => json_path::count(query, value),
+        None => 0,
     };
-    Ok(RedisValue::Integer(i64::from(exists)))
+    Ok(RedisValue::Integer(count as i64))
 }
 
 /// JSON.PATH <key> [INDENT indent] [NEWLINE newline] [SPACE space]
@@ -3729,12 +3729,14 @@ pub fn json_clear_command_impl<M: Manager>(
         .get_value()?
         .ok_or_else(RedisError::nonexistent_key)?;
 
-    let paths = find_paths(path, root, |v| match v.get_type() {
+    let mut paths = find_paths(path, root, |v| match v.get_type() {
         SelectValueType::Array | SelectValueType::Object => v.len().is_some_and(|n| n > 0),
         SelectValueType::Long => v.get_long().map(|n| n != 0).unwrap_or(false),
         SelectValueType::Double => v.get_double().map(|n| n != 0.0).unwrap_or(false),
         _ => false,
     })?;
+    // Skip nested matches because clearing their parent already removes them.
+    prepare_paths_for_updating(&mut paths);
     let cleared = paths
         .into_iter()
         .try_fold(0, |acc, p| redis_key.clear(p).map(|v| acc + v))?;

@@ -1,6 +1,6 @@
 version: 0.2
-name: "json_exist_sclr_pass_100_json"
-description: "JSON.EXIST pass-100 $.sclr || {pass-100.json size: 380 B} https://oss.redislabs.com/redisjson/performance/"
+name: "json_count_sclr_pass_100_json"
+description: "JSON.COUNT pass-100 $.sclr || {pass-100.json size: 380 B} https://oss.redislabs.com/redisjson/performance/"
 
 # Same document and path as json_get_sclr_pass_100_json; a plain member path takes the static scanner.
 dbconfig:
@@ -13,4 +13,4 @@ clientconfig:
     - requests: 5000000
     - threads: 2
     - pipeline: 1
-    - command: 'JSON.EXIST pass-100 $.sclr'
+    - command: 'JSON.COUNT pass-100 $.sclr'
