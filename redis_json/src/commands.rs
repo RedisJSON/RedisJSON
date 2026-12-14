@@ -2982,10 +2982,7 @@ pub fn json_arr_insert_command_impl<M: Manager>(
         redis_key
             .get_value()?
             .ok_or_else(RedisError::nonexistent_key)?;
-        let mut query = compile(path.get_path())?;
-        if query.is_projection() {
-            return Err(err_projection_readonly());
-        }
+        let mut query = compile_readonly(path.get_path())?;
         if let Some(steps) = query.write_steps() {
             // Every match at one depth and nothing to create, unless this holder leaves
             // it to the two-phase path below (`None`): each is a different array, so
