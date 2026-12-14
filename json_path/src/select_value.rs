@@ -107,6 +107,11 @@ pub trait SelectValue: Debug + Eq + PartialEq + Default + Clone + Serialize {
     fn get_array(&self) -> *const c_void;
     fn get_array_type(&self) -> Option<JSONArrayType>;
 
+    /// Append the compact JSON representation of this value to the reply buffer.
+    fn write_compact_json(&self, out: &mut Vec<u8>) -> std::io::Result<()> {
+        Ok(serde_json::to_writer(out, self)?)
+    }
+
     fn calculate_value_depth(&self) -> usize {
         match self.get_type() {
             SelectValueType::String

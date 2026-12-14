@@ -1,0 +1,17 @@
+version: 0.2
+name: "json_del_deep_object_wildcard"
+description: "JSON.DEL of 1000 keys selected at depth 100. Each request resets the document before deleting."
+
+# Covers nested-path filtering in JSON.DEL for deep paths, where checking every
+# prefix of every selected path is quadratic in depth. Throughput includes JSON.SET and Lua overhead.
+clientconfig:
+  - tool: redis-benchmark
+  - min-tool-version: "6.2.0"
+  - parameters:
+    - clients: 16
+    - requests: 2000
+    - threads: 2
+    - pipeline: 1
+    - command: >-
+        "EVAL" "redis.call('JSON.SET',KEYS[1],'$',ARGV[2]);return redis.call('JSON.DEL',KEYS[1],ARGV[1])" "1" "del:bench" "$.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.*"
+    - x: "./datasets/del_deep_object_1000_keys_depth_100.json"

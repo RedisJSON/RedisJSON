@@ -580,3 +580,99 @@ fn regex_with_nodelist_pattern() {
         ]),
     );
 }
+
+#[test]
+fn singular_operand_filters_match_general_evaluation() {
+    setup();
+
+    // The integer comparison may be reused across candidates. Extra operands,
+    // grouping and unsupported leaves must preserve the same selections.
+    let doc = json!({
+        "t": 2, "on": true,
+        "rows": [
+            {"id": 0, "a\"b": 7, "k": 1, "name": "ab", "f": 1.5, "n": null, "s": "a\"b", "v": [1, 2], "x": 1},
+            {"id": 1, "k": 2, "name": "cd", "f": 2.5, "v": {"0": 1}, "y": 1, "d": {"x": 2}},
+            {"id": 2, "k": 3, "name": "ab", "n": 0, "s": "ab", "v": [3]}
+        ]
+    });
+    let cases = [
+        (r#"@["a\"b"] == 7"#, json!([0])),
+        (r#"@["name"] == "ab""#, json!([0, 2])),
+        (r#"@['x','y']"#, json!([0, 1])),
+        (r#"@.v[0] == 1"#, json!([0])),
+        (r#"@.v[-1] == 3"#, json!([2])),
+        (r#"@.v[-1] == 2"#, json!([0])),
+        (r#"@.v[0,1]"#, json!([0, 2])),
+        (r#"@..x"#, json!([0, 1])),
+        (r#"@.f == 1.5"#, json!([0])),
+        (r#"@.n == null"#, json!([0])),
+        (r#"@.s == "a\"b""#, json!([0])),
+        (r#"@.k <= 2"#, json!([0, 1])),
+        (r#"@.k != 2"#, json!([0, 2])),
+        (r#"@.s =~ "^a""#, json!([0, 2])),
+        (r#"!(@.k == $.t)"#, json!([0, 2])),
+        (r#"@.k >= 2 && !@.n || @.k < 2"#, json!([0, 1])),
+        (r#"@.k > 2"#, json!([2])),
+        (r#"@.k + 1 == 2"#, json!([0])),
+        (r#"@.k * 2 == 4"#, json!([1])),
+        (r#"-@.k == -3"#, json!([2])),
+        (r#"(@.k == 1 || @.k == 3) && @.name == "ab""#, json!([0, 2])),
+        (r#"true"#, json!([0, 1, 2])),
+        (r#"false"#, json!([])),
+    ];
+    for (filter, ids) in cases {
+        for path in [
+            format!("$.rows[?{filter}].id"),
+            format!("$.rows[?({filter}) && $.on].id"),
+            format!("$.rows[?!$.missing && ({filter})].id"),
+        ] {
+            select_and_then_compare(&path, doc.clone(), ids.clone());
+        }
+    }
+}
+
+#[test]
+fn nested_filter_negations_over_three_candidates() {
+    setup();
+    let doc = json!({"rows": [{"k": 1}, {"k": 3}, {"k": 2}]});
+    for depth in [16, 17] {
+        let path = format!("$.rows[?{}(@.k > 1)].k", "!".repeat(depth));
+        let expected = if depth % 2 == 0 {
+            json!([3, 2])
+        } else {
+            json!([1])
+        };
+        select_and_then_compare(&path, doc.clone(), expected);
+    }
+}
+
+#[test]
+fn filter_on_single_candidate() {
+    setup();
+
+    select_and_then_compare(
+        r#"$.one[?@.k == 1].id"#,
+        json!({"one": [{"id": 0, "k": 1}]}),
+        json!([0]),
+    );
+    select_and_then_compare(
+        r#"$.one[?@.k == 2].id"#,
+        json!({"one": [{"id": 0, "k": 1}]}),
+        json!([]),
+    );
+}
+
+#[test]
+fn singular_operand_filter_paths() {
+    setup();
+
+    let doc = json!({"t": 2, "rows": [{"k": 1}, {"k": 3}, {"k": 2}]});
+    for path in ["$.rows[?@.k >= 2].k", "$.rows[?@.k >= $.t].k"] {
+        let query = json_path::compile(path).unwrap();
+        assert_eq!(
+            json_path::calc_once_paths(query, &doc),
+            vec![vec!["rows", "1", "k"], vec!["rows", "2", "k"]],
+            "{path}"
+        );
+    }
+}

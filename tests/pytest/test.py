@@ -34,7 +34,6 @@ json_ignore = [
     'pass-json-parser-0007.json',   # UTF-8 to Unicode
     'pass-json-parser-0012.json',   # UTF-8 to Unicode
     'pass-jsonsl-1.json',           # big numbers
-    'pass-jsonsl-yelp.json',        # float precision
 ]
 
 # Some basic documents to use in the tests
@@ -182,6 +181,22 @@ def testSetGetWholeBasicDocumentShouldBeEqual(env):
     r.assertOk(r.execute_command('JSON.SET', 'test', '.', data))
     r.assertExists('test')
     r.assertEqual(json.dumps(json.loads(r.execute_command('JSON.GET', 'test'))), data)
+
+def testCompactRootGetReplyBytes(env):
+    for doc in ('null', 'true', '[]', '{}', '[1,256,-2]', '[18446744073709551615]',
+                r'"0123456789abcdef\ntrailing"', r'{"s":"a\"b\n","n":1.5}'):
+        env.expect('JSON.SET', 'root', '$', doc).ok()
+        env.expect('JSON.GET', 'root').equal(doc)
+        env.expect('JSON.GET', 'root', '.').equal(doc)
+        env.expect('JSON.GET', 'root', '$').equal('[' + doc + ']')
+
+    env.expect('JSON.GET', 'root', 'SPACE', ' ', '$').equal(r'[{"s": "a\"b\n","n": 1.5}]')
+    env.expect('JSON.GET', 'root', '$.missing').equal('[]')
+    env.expect('JSON.GET', 'root', '$.n').equal('[1.5]')
+
+    env.expect('JSON.SET', 'root', '$', '[1.5,-2.25,3.0]', 'FPHA', 'FP16').ok()
+    env.expect('JSON.GET', 'root', '$').equal('[[1.5,-2.25,3.0]]')
+
 
 def testSetBehaviorModifyingSubcommands(env):
     """Test JSON.SET's NX and XX subcommands"""
@@ -607,6 +622,14 @@ def testSetBSON(env):
     r.assertOk(r.execute_command('JSON.SET', 'test', '.', bson, 'FORMAT', 'BSON'))
     r.expect('JSON.GET', 'test', *docs['values'].keys()).raiseError()
 
+def testSetBSONTrailingBytes(env):
+    # The argument must be exactly one BSON document: bytes past its declared length are rejected
+    valid = bytes.fromhex('0c0000001061000100000000')  # {"a": 1}, declared length 12
+    env.expect('JSON.SET', 'valid', '$', valid, 'FORMAT', 'BSON').ok()
+    env.expect('JSON.SET', 'trailing', '$', valid + b'X', 'FORMAT', 'BSON').raiseError()
+    env.expect('JSON.SET', 'trailing', '$', valid + valid, 'FORMAT', 'BSON').raiseError()
+    env.expect('EXISTS', 'trailing').equal(0)
+
 def testMgetCommand(env):
     """Test REJSON.MGET command"""
     r = env
@@ -663,6 +686,19 @@ def testToggleCommand(env):
     r.assertOk(r.execute_command('JSON.SET', 'test', '.', '{"foo":"bar"}'))
     r.expect('JSON.TOGGLE','test','.foo').raiseError()
 
+def testMutateCommaNamedSiblings(env):
+    # A member whose name contains a comma is a sibling, not nested under the prefix member
+    env.expect('JSON.SET', 'k', '$', '{"a":1,"a,b":2}').ok()
+    env.expect('JSON.SET', 'k', '$..*', '0').ok()
+    env.expect('JSON.GET', 'k', '$').equal('[{"a":0,"a,b":0}]')
+    env.expect('JSON.DEL', 'k', '$..*').equal(2)
+    env.expect('EXISTS', 'k').equal(0)
+
+    # Real nesting is still collapsed to the top-most ancestor
+    env.expect('JSON.SET', 'k', '$', '{"a":{"b":1},"a,b":2}').ok()
+    env.expect('JSON.DEL', 'k', '$..*').equal(2)
+    env.expect('EXISTS', 'k').equal(0)
+
 def testDelCommand(env):
     """Test REJSON.DEL command"""
     r = env
@@ -702,6 +738,33 @@ def testDelCommand(env):
     r.assertEqual(r.execute_command('JSON.OBJLEN', 'test', '.'), 2)
     r.assertEqual(r.execute_command('JSON.DEL', 'test', '.'), 1)
     r.assertIsNone(r.execute_command('JSON.GET', 'test'))
+
+def test_json_del_repeated_targets(env):
+    cases = [
+        ([1, 2, 3, 4], '$[0,0]', [2, 3, 4], 1),
+        ([1, 2, 3, 4], '$[1,1,1]', [1, 3, 4], 1),
+        ([1, 2, 3, 4], '$[0,-4]', [2, 3, 4], 1),
+        ([1, 2, 3, 4], '$[0,2,0]', [2, 4], 2),
+        ({'a': [1, 2, 3]}, '$.a[0,0]', {'a': [2, 3]}, 1),
+        ({'a': [1, 2], 'b': 3}, '$["a","a"]', {'b': 3}, 1),
+        ({'1': [1, 2, 3], '01': [4, 5, 6]}, '$["1","01","1"][0]',
+         {'1': [2, 3], '01': [5, 6]}, 2),
+    ]
+    for command in ('JSON.DEL', 'JSON.FORGET'):
+        for document, path, expected, deleted in cases:
+            env.expect('JSON.SET', 'k', '$', json.dumps(document)).ok()
+            env.expect(command, 'k', path).equal(deleted)
+            env.assertEqual(json.loads(env.cmd('JSON.GET', 'k')), expected)
+
+
+def test_json_set_repeated_numeric_named_targets(env):
+    for command in ('JSON.SET', 'JSON.MSET'):
+        env.expect('JSON.SET', 'k', '$',
+                   '{"1":[1,2,3],"01":[4,5,6]}').ok()
+        env.expect(command, 'k', '$["1","01","1"][0]', '9').ok()
+        env.assertEqual(json.loads(env.cmd('JSON.GET', 'k')),
+                        {'1': [9, 2, 3], '01': [9, 5, 6]})
+
 
 def testObjectCRUD(env):
     r = env
@@ -824,6 +887,22 @@ def testClear(env):
     # Key doesn't exist
     r.expect('JSON.CLEAR', 'not_test_key', '$').raiseError()
 
+def test_clear_nested_matches_counts_only_outermost_paths(env):
+    for document, path, expected in [
+        ('{"a":{"b":{"c":1}},"n":5}', '$..*', '{"a":{},"n":0}'),
+        ('[[1,[2]],3]', '$..[*]', '[[],0]'),
+    ]:
+        env.expect('JSON.SET', 'doc', '$', document).ok()
+        env.expect('JSON.CLEAR', 'doc', path).equal(2)
+        env.expect('JSON.GET', 'doc').equal(expected)
+        if env.useSlaves and not env.isCluster():
+            env.expect('WAIT', 1, 10000).equal(1)
+            env.assertEqual(env.getSlaveConnection().execute_command('JSON.GET', 'doc'), expected)
+        if env.useAof and not env.isCluster():
+            env.expect('DEBUG', 'LOADAOF').ok()
+            env.expect('JSON.GET', 'doc').equal(expected)
+
+
 def testClearScalar(env):
     """Test JSON.CLEAR command for scalars"""
 
@@ -834,7 +913,7 @@ def testClearScalar(env):
     r.assertEqual(r.execute_command('JSON.GET', 'test', '$.int'), '[0]')
 
     r.assertEqual(r.execute_command('JSON.CLEAR', 'test', '$.num'), 1)
-    r.assertEqual(r.execute_command('JSON.GET', 'test', '$.num'), '[0]')
+    r.assertEqual(r.execute_command('JSON.GET', 'test', '$.num'), '[0.0]')
 
     r.assertEqual(r.execute_command('JSON.CLEAR', 'test', '$..a'), 1)
     r.assertEqual(r.execute_command('JSON.GET', 'test', '$..a'), '[0]')
@@ -849,6 +928,17 @@ def testClearScalar(env):
 
     # Do not clear null scalar
     r.assertEqual(r.execute_command('JSON.CLEAR', 'test', '$.NoneType'), 0)
+
+
+def testClearPreservesNumericType(env):
+    for delta, expected in [('6', '0'), ('-6', '0'), ('6.2', '0.0')]:
+        for initial, path in [('4', '.'), ('{"field":4}', '.field')]:
+            env.expect('JSON.SET', 'test', '.', initial).ok()
+            env.cmd('JSON.NUMINCRBY', 'test', path, delta)
+            env.expect('JSON.CLEAR', 'test', path).equal(1)
+            env.expect('JSON.GET', 'test', path).equal(expected)
+            env.expect('JSON.CLEAR', 'test', path).equal(0)
+            env.expect('JSON.GET', 'test', path).equal(expected)
 
 
 def testArrayCRUD(env):
@@ -1118,6 +1208,19 @@ def testArrPopErrors(env):
 
     r.assertOk(r.execute_command('JSON.SET', 'test','.', '1'))
     r.expect('JSON.ARRPOP', 'test').error().contains("not an array")
+
+def testArrPopNonIntegerIndex(env):
+    # A supplied non-integer index must be rejected, leaving the document unchanged
+    env.expect('JSON.SET', 'test', '$', '[10,20,30]').ok()
+    for path in ['$', '.']:
+        for index in ['not-an-integer', '1.5', '']:
+            env.expect('JSON.ARRPOP', 'test', path, index).raiseError()
+            env.expect('JSON.GET', 'test', '$').equal('[[10,20,30]]')
+
+    # Omitting the index still defaults to the last element
+    env.expect('JSON.ARRPOP', 'test', '$').equal(['30'])
+    env.expect('JSON.ARRPOP', 'test', '.').equal('20')
+    env.expect('JSON.GET', 'test', '$').equal('[[10]]')
 
 def testArrWrongChars(env):
     r = env
@@ -1493,6 +1596,13 @@ def testSetGetComparePassJSONCaseFiles(env):
                     d2 = json.loads(raw)
                     r.assertEqual(d1, d2, message=path)
 
+def test_json_set_stores_doubles_exactly(env):
+    """JSON.SET parses doubles exactly, so JSON.GET returns the value it was given (https://github.com/RedisJSON/RedisJSON/issues/1690)"""
+    # Without exact parsing, each of these was stored as an adjacent double, e.g. 0.9999999999999999 as 1.0.
+    for value in ['0.9999999999999999', '0.36995516654807925', '0.47274908866546683', '0.9210986675838745', '0.9355867217045211', '0.09745430973087721']:
+        env.expect('JSON.SET', 'doc', '$', value).ok()
+        env.expect('JSON.GET', 'doc', '$').equal(f'[{value}]')
+
 def testIssue_13(env):
     """https://github.com/RedisJSON/RedisJSON/issues/13"""
     r = env
@@ -1536,6 +1646,18 @@ def testMultiPathResults(env):
 
     # make sure legacy json path returns single result
     env.expect("JSON.GET", "k", '.*[0,2]').equal('1')
+
+
+def testMultiPathGetInvalidSyntaxErrors(env):
+    # A malformed path in a RESP2 multi-path JSON.GET must error, not be silently dropped
+    env.expect("JSON.SET", "k", '$', '{"a":1}').ok()
+    env.expect("JSON.GET", "k", '$.a[').raiseError()
+    env.expect("JSON.GET", "k", '$.a', '$.a[').raiseError()
+    env.expect("JSON.GET", "k", '$.a[', '$.a').raiseError()
+    env.expect("JSON.GET", "k", '$.a', '$.missing', '$.a[').raiseError()
+
+    # A valid path with no matches still appears with an empty result
+    env.assertEqual(json.loads(env.cmd("JSON.GET", "k", '$.a', '$.missing')), {"$.a": [1], "$.missing": []})
 
 
 def testMSET(env):
@@ -1884,6 +2006,345 @@ def testFilterNegation(env):
     # !(@.a || @.b)
     r.expect('JSON.GET', 'doc', '$[?!(@.a || @.b)]').equal('[{"c":3}]')
 
+def testFilterSingularOperands(env):
+    # Reusing a direct field/integer comparison must preserve selection and
+    # compose with general predicates such as a root-relative operand.
+    r = env
+    doc = {
+        "t": 2, "on": True,
+        "rows": [
+            {"id": 0, "k": 1, "name": "ab", "f": 1.5, "n": None, "s": "a\"b", "v": [1, 2], "x": 1},
+            {"id": 1, "k": 2, "name": "cd", "f": 2.5, "v": {"0": 1}, "y": 1, "d": {"x": 2}},
+            {"id": 2, "k": 3, "name": "ab", "n": 0, "s": "ab", "v": [3]},
+        ],
+        "one": [{"id": 0, "k": 1}],
+    }
+    r.expect('JSON.SET', 'doc', '$', json.dumps(doc)).ok()
+    cases = [
+        ('@["name"] == "ab"', [0, 2]),
+        ("@['x','y']", [0, 1]),
+        ('@.v[0] == 1', [0]),
+        ('@.v[-1] == 3', [2]),
+        ('@.v[-1] == 2', [0]),
+        ('@.v[0,1]', [0, 2]),
+        ('@..x', [0, 1]),
+        ('@.f == 1.5', [0]),
+        ('@.n == null', [0]),
+        ('@.s == "a\\"b"', [0]),
+        ('@.k <= 2', [0, 1]),
+        ('@.k != 2', [0, 2]),
+        ('@.s =~ "^a"', [0, 2]),
+        ('!(@.k == $.t)', [0, 2]),
+        ('@.k >= 2 && !@.n || @.k < 2', [0, 1]),
+        ('@.k > 2', [2]),
+        ('@.k + 1 == 2', [0]),
+        ('@.k * 2 == 4', [1]),
+        ('-@.k == -3', [2]),
+        ('(@.k == 1 || @.k == 3) && @.name == "ab"', [0, 2]),
+        ('true', [0, 1, 2]),
+        ('false', []),
+    ]
+    for filt, ids in cases:
+        for path in ['$.rows[?{}].id'.format(filt),
+                     '$.rows[?({}) && $.on].id'.format(filt),
+                     '$.rows[?!$.missing && ({})].id'.format(filt)]:
+            r.assertEqual(json.loads(r.execute_command('JSON.GET', 'doc', path)), ids, message=path)
+    # A single candidate is evaluated directly.
+    r.expect('JSON.GET', 'doc', '$.one[?@.k == 1].id').equal('[0]')
+    r.expect('JSON.GET', 'doc', '$.one[?@.k == 2].id').equal('[]')
+    # Commands that track the matched paths.
+    r.expect('JSON.NUMINCRBY', 'doc', '$.rows[?@.k > 2].k', 1).equal('[4]')
+    r.expect('JSON.NUMINCRBY', 'doc', '$.rows[?@.k > $.t].k', -1).equal('[3]')
+
+def testStaticPathEdgeCases(env):
+    # Overflowing indexes saturate, as in the full path parser.
+    r = env
+    r.expect('JSON.SET', 'doc', '$', json.dumps({"arr": [1, 2], "a": 1, " a": 2})).ok()
+    r.expect('JSON.GET', 'doc', '$.arr[99999999999999999999]').equal('[]')
+    r.expect('JSON.GET', 'doc', '$.arr[-99999999999999999999]').equal('[1]')
+    # Quoted keys preserve the space after the opening quote.
+    r.expect('JSON.GET', 'doc', '$[" a"]').equal('[2]')
+    r.expect('JSON.GET', 'doc', "$[' a']").equal('[2]')
+
+def testRepeatedFilterPathsAcrossEviction(env):
+    # Revisit early paths after admitting more distinct paths than the thread cache holds.
+    rows = [{"id": i, "value": f"v{i}"} for i in range(70)]
+    env.expect('JSON.SET', 'doc', '$', json.dumps({"rows": rows})).ok()
+    for i in [*range(len(rows)), 0, len(rows) - 1, len(rows)]:
+        path = f'$.rows[?(@.id == {i})].value'
+        expected = [rows[i]["value"]] if i < len(rows) else []
+        for _ in range(3):
+            env.assertEqual(json.loads(env.cmd('JSON.GET', 'doc', path)), expected)
+            env.expect('JSON.COUNT', 'doc', path).equal(len(expected))
+
+
+def testRepeatedPathsOnArrayRangesAndMissingKeys(env):
+    env.expect('JSON.SET', 'doc', '$', '{"rows":[{"n":1},{"n":2},{"n":3}]}').ok()
+    for path, expected in [
+        ('$.rows[:2].n', [1, 2]),
+        ('$.rows[1:].n', [2, 3]),
+        ('$.rows[::2].n', [1, 3]),
+        ('$.rows[?(!(@.n <= -1) && @.n < +3)].n', [1, 2]),
+    ]:
+        for _ in range(3):
+            env.assertEqual(json.loads(env.cmd('JSON.GET', 'doc', path)), expected)
+
+    # A cached miss can gain a match on the next write. The explicit whitespace takes
+    # these single-target paths through the parser instead of the static scanner.
+    for path in ('$.rows[ 0 ].added', '$.rows[ 1 ]["added"]'):
+        for _ in range(3):
+            env.expect('JSON.COUNT', 'doc', path).equal(0)
+        env.expect('JSON.SET', 'doc', path, '7').ok()
+        env.expect('JSON.GET', 'doc', path).equal('[7]')
+    out_of_range = '$.rows[ 9 ]'
+    for _ in range(3):
+        env.expect('JSON.COUNT', 'doc', out_of_range).equal(0)
+    env.expect('JSON.SET', 'doc', out_of_range, '0').raiseError().contains('index out of range')
+
+
+def _two_phase_then_one_walk(env, doc, cmd, path, *args):
+    # The first evaluation of a dynamic path runs the two-phase command (find the
+    # paths, then apply each from the root); the path cache admits the path on its
+    # second evaluation, and a path whose matches sit at one depth is then applied in
+    # one walk. Run the command on two copies of `doc` and require the same reply and
+    # the same document. A static path, or one evaluated earlier, takes the same form
+    # on both copies.
+    keys = ('{ow}first', '{ow}second')
+    replies = []
+    for key in keys:
+        env.cmd('JSON.SET', key, '$', json.dumps(doc))
+        try:
+            replies.append(env.cmd(cmd, key, path, *args))
+        except redis.exceptions.ResponseError as e:
+            replies.append(('error', str(e)))
+    message = '{} {} {}'.format(cmd, path, args)
+    env.assertEqual(replies[0], replies[1], message=message)
+    env.assertEqual(env.cmd('JSON.GET', keys[0], '$'), env.cmd('JSON.GET', keys[1], '$'),
+                    message=message)
+    return replies[1]
+
+
+def testMultiTargetWritesInOneWalk(env):
+    doc = {
+        "a": {"b": True, "n": 1, "s": "x", "z": 0, "e": [], "arr": [1, 2, 3], "o": {"k": 1}},
+        "b": {"b": False, "n": 2.5, "s": "y", "z": 0.0, "e": {}, "arr": [{"x": 1}, "y", None], "o": {}},
+        "c": 7,
+        "a,b": {"b": True},
+        "flags": [True, False, True],
+        "ints": [1, 2, 3],
+        "mixed": [1, "s", [1, 2], {"x": [3]}, True, None],
+        "nested": [[1, 2], ["x", 3, 4], []],
+        "objs": [{"x": [1, 2]}, {"x": [3]}, {"y": 1}],
+        "typed": {
+            "u8": [200, 201, 202], "u16": [40000, 40001], "u32": [3000000000, 3000000001],
+            "u64": [10000000000000000000, 10000000000000000001],
+            "i8": [1, -1], "i16": [30000, -30000], "i32": [2000000000, -2000000000],
+            "i64": [5000000000, -5000000000],
+        },
+        "floats": {"f16": [1.5, 2.5], "bf16": [65536.0, 131072.0], "f32": [1e10, 2e10], "f64": [0.1, 0.2]},
+    }
+    run = lambda cmd, path, *args: _two_phase_then_one_walk(env, doc, cmd, path, *args)
+
+    # JSON.TOGGLE: members, unions, wildcards, indexes and slices, matches that are not
+    # booleans (typed-array elements included) and indexes past the end.
+    env.assertEqual(run('JSON.TOGGLE', '$.*.b'), [0, 1, 0])
+    env.assertEqual(run('JSON.TOGGLE', '$.flags[*]'), [0, 1, 0])
+    run('JSON.TOGGLE', '$.flags[0,2,-1,9]')
+    run('JSON.TOGGLE', '$.flags[1:]')
+    run('JSON.TOGGLE', '$.flags[::2]')
+    env.assertEqual(run('JSON.TOGGLE', "$['a','a,b','missing'].b"), [0, 0])
+    run('JSON.TOGGLE', '$.ints[*]')
+    run('JSON.TOGGLE', '$.mixed[*]')
+    run('JSON.TOGGLE', '$.*.*')
+    run('JSON.TOGGLE', '$.nested[5,0][0]')
+    run('JSON.TOGGLE', '$.objs[*].x[0]')
+    run('JSON.TOGGLE', '$.c[0]')
+    run('JSON.TOGGLE', '$.objs[9].x')
+    run('JSON.TOGGLE', '$.a.arr[0].x')
+    run('JSON.TOGGLE', '$.nested[1][*]')
+    run('JSON.TOGGLE', "$.*['b','x']")
+    run('JSON.TOGGLE', '$.*[0,1]')
+    run('JSON.TOGGLE', '$.*[0:1]')
+    # The legacy form replies with the last match's new value.
+    env.assertEqual(run('JSON.TOGGLE', '.*.b'), 'false')
+    run('JSON.TOGGLE', '.flags[*]')
+    run('JSON.TOGGLE', '..b')
+    run('JSON.TOGGLE', '.*.missing')
+
+    # JSON.CLEAR: containers, numbers, values with nothing to clear, typed-array elements
+    # and unions, which can select one position twice.
+    env.assertEqual(run('JSON.CLEAR', '$.*'), 11)
+    run('JSON.CLEAR', '$.a.*')
+    run('JSON.CLEAR', '$.b.*')
+    run('JSON.CLEAR', '$.ints[*]')
+    run('JSON.CLEAR', '$.nested[*]')
+    run('JSON.CLEAR', '$.nested[0:2]')
+    run('JSON.CLEAR', '$.objs[*].x')
+    for typed in ('u8', 'u16', 'u32', 'u64', 'i8', 'i16', 'i32', 'i64'):
+        run('JSON.CLEAR', '$.typed.{}[*]'.format(typed))
+    for typed in ('f16', 'bf16', 'f32', 'f64'):
+        run('JSON.CLEAR', '$.floats.{}[*]'.format(typed))
+    # A position a union selects twice is cleared, and counted, once.
+    env.assertEqual(run('JSON.CLEAR', "$['a','b','a']"), 2)
+    run('JSON.CLEAR', '$.nested[0,0,1]')
+    # A typed-array element CLEAR takes is an error that stops the command; the
+    # cached form must stop where the first evaluation does, with the same partial
+    # result (here the heterogeneous array, cleared before the typed one is reached).
+    for path in ('$.mt[*][*]', '$.mt[0,1][*]', '$.mt[0:2][-1]'):
+        _two_phase_then_one_walk(env, {"mt": [[1, 2], [[3]]]}, 'JSON.CLEAR', path)
+
+    # JSON.ARRINSERT: every array is checked before any changes.
+    env.assertEqual(run('JSON.ARRINSERT', '$.nested[*]', 0, '9'), [3, 4, 1])
+    run('JSON.ARRINSERT', '$.nested[*]', 1, '"v"')
+    run('JSON.ARRINSERT', '$.nested[0:2]', -1, '{"k":[1]}', 'null')
+    run('JSON.ARRINSERT', '$.*', 1, '1')
+    run('JSON.ARRINSERT', '$.ints[*]', 0, '1')
+    run('JSON.ARRINSERT', '$.mixed[*]', 0, '1')
+    run('JSON.ARRINSERT', '$.objs[*].x', 1, '0')
+    run('JSON.ARRINSERT', '$.typed.*', 1, '200')
+    run('JSON.ARRINSERT', '$.floats.*', 1, '65536.0')
+    run('JSON.ARRINSERT', '$.floats.*', 1, '1.5')
+    run('JSON.ARRINSERT', '$.objs[*].x', 1, '[' * 200 + ']' * 200)
+    # A union that selects one array twice inserts into it twice, as two-phase does.
+    env.assertEqual(run('JSON.ARRINSERT', '$.nested[0,0]', 0, '9'), [3, 4])
+    run('JSON.ARRINSERT', '$.nested[0,-3]', 1, '"v"')
+
+    # JSON.ARRPOP: empty arrays, matches that are not arrays, indexes in and past range.
+    run('JSON.ARRPOP', '$.nested[*]')
+    run('JSON.ARRPOP', '$.nested[*]', 0)
+    run('JSON.ARRPOP', '$.nested[*]', 99)
+    run('JSON.ARRPOP', '$.ints[*]')
+    run('JSON.ARRPOP', '$.mixed[*]', -1)
+    run('JSON.ARRPOP', "$['nested','objs','c']")
+    run('JSON.ARRPOP', '$.typed.*', 1)
+    run('JSON.ARRPOP', '$.objs[0].x')
+    # A union that selects one array twice pops from it twice.
+    env.assertEqual(run('JSON.ARRPOP', '$.nested[0,0]'), ['2', '1'])
+    run('JSON.ARRPOP', '$.nested[0,-3]', 0)
+
+    # JSON.ARRTRIM on every typed-array element type.
+    run('JSON.ARRTRIM', '$.nested[*]', 0, 0)
+    run('JSON.ARRTRIM', '$.typed.*', 1, -1)
+    run('JSON.ARRTRIM', '$.floats.*', 1, 1)
+    run('JSON.ARRTRIM', '$.ints[*]', 0, 1)
+    run('JSON.ARRTRIM', '$.*', 0, -1)
+    run('JSON.ARRTRIM', '$.objs[*].x', 5, 9)
+    # A union that selects one array twice trims it twice.
+    env.assertEqual(run('JSON.ARRTRIM', "$['nested','nested']", 1, 2), [2, 1])
+    run('JSON.ARRTRIM', '$.nested[1,1]', 1, 2)
+
+    # JSON.STRAPPEND, JSON.ARRAPPEND and JSON.NUMINCRBY, including a bad operand.
+    env.assertEqual(run('JSON.STRAPPEND', '$.*.s', '"z"'), [2, 2])
+    run('JSON.STRAPPEND', '$.a.*', '"z"')
+    run('JSON.STRAPPEND', '$.*.s', '1')
+    run('JSON.STRAPPEND', '$.ints[*]', '"z"')
+    run('JSON.ARRAPPEND', '$.a.*', '1')
+    run('JSON.ARRAPPEND', '$.ints[*]', '1')
+    run('JSON.NUMINCRBY', '$.a.*', 1)
+    env.assertEqual(json.loads(run('JSON.NUMINCRBY', '$.*.n', 2)), [3, 4.5])
+    run('JSON.NUMINCRBY', '$.*.n', '"x"')
+
+
+def testRepeatedMultiTargetWritesMatchFirstEvaluation(env):
+    # Once a multi-target path is cached, STRAPPEND/ARRAPPEND/NUM*BY mutate each match
+    # where one walk finds it. Each reply and resulting document must equal the first
+    # (uncached) evaluation's; the reference spells the path with a fresh amount of
+    # whitespace so it is never seen twice and never cached.
+    doc = {
+        "s": "str", "n": 3,
+        "items": [{"name": "a", "qty": 2, "extra": [1]},
+                  {"name": "b", "qty": 2.5, "extra": "e"},
+                  {"qty": 4, "extra": [2, 3]}],
+        "o": {"x": "x1", "y": [1], "z": 5},
+        "p": {"x": [0]},
+        "m": [[1, "s", [0]], [2.5, "t"], "u"],
+        "t": [1, 2, 3, 4],
+    }
+    paths = [
+        '$.items[*].name', '$.items[0,1,5].name', '$.items[1:].extra', '$.items[::2].qty',
+        '$.items[*][*]', '$.items[-1,0].extra', '$["o","p"].x', '$["o","q","p"].x',
+        '$.o["x","y","z"]', '$.m[*][0]', '$.m[*][0,1]', '$.m[0:2][-1]', '$.m[0,1][*]',
+        '$.m[*][*][*]', '$[*].x', '$[*][*]', '$.t[*]', '$.t[0,2,9]', '$.t[1:3]',
+        '$.s[*]', '$.items[*].missing.x',
+    ]
+    commands = [
+        ('JSON.STRAPPEND', '"-x"'),
+        ('JSON.ARRAPPEND', '"z"', '7'),
+        ('JSON.NUMMULTBY', '2'),
+        ('JSON.NUMINCRBY', '1'),
+        ('JSON.STRAPPEND', '5'),
+        ('JSON.NUMMULTBY', '"a"'),
+    ]
+
+    def run(key, cmd, path):
+        env.expect('JSON.SET', key, '$', json.dumps(doc)).ok()
+        try:
+            reply = env.cmd(cmd[0], key, path, *cmd[1:])
+        except Exception as e:
+            reply = 'error: ' + str(e)
+        return reply, env.cmd('JSON.GET', key, '$')
+
+    pad = 0
+    for path in paths:
+        for cmd in commands:
+            pad += 1
+            spelled = path.replace('[', '[' + ' ' * pad, 1)
+            expected = run('first', cmd, spelled)
+            for _ in range(3):
+                run('warm', cmd, path)
+            got = run('cached', cmd, path)
+            env.assertEqual(got, expected, message=f'{cmd[0]} {path} {cmd[1:]}')
+
+
+def testMultiTargetWritesPastTypedArrayElementsKeepStorage(env):
+    # A numeric array is stored packed (typed). A path that continues past one of its
+    # elements selects nothing, and the write must leave the array packed: the one-walk
+    # form must not convert it to an array of values on the way. JSON.DEBUG MEMORY tells
+    # the two apart (a packed [1,2,3] is smaller than the same array of values).
+    doc = {"t": [1, 2, 3], "f": [1.5, -2.5], "n": [[1, 2], [3, 4]], "h": [1, "s", [5, 6]]}
+    packed = ['$.t', '$.f', '$.n[*]', '$.h[2]']
+    paths = [
+        '$.t[*].x', '$.t[0].x', '$.t[0,1].x', '$.t[0:2].x', '$.t[-1][0]', '$.t[*][*]',
+        '$.f[*][0]', '$.n[*][*].x', '$.n[0][1].x', '$.n[*][0,1][*]', '$.h[*][*].x',
+        '$.h[2][::1].x', '$[*][*].x',
+    ]
+    commands = [
+        ('JSON.STRAPPEND', '"-x"'),
+        ('JSON.ARRAPPEND', '7'),
+        ('JSON.NUMMULTBY', '2'),
+        ('JSON.NUMINCRBY', '1'),
+        ('JSON.TOGGLE',),
+        ('JSON.CLEAR',),
+        ('JSON.ARRINSERT', '0', '9'),
+        ('JSON.ARRPOP',),
+        ('JSON.ARRPOP', '0'),
+        ('JSON.ARRTRIM', '0', '1'),
+    ]
+
+    def memory(key):
+        return [env.cmd('JSON.DEBUG', 'MEMORY', key, path) for path in packed]
+
+    env.expect('JSON.SET', 'fresh', '$', json.dumps(doc)).ok()
+    fresh = (env.cmd('JSON.GET', 'fresh', '$'), memory('fresh'))
+
+    def run(key, cmd, path):
+        env.expect('JSON.SET', key, '$', json.dumps(doc)).ok()
+        reply = env.cmd(cmd[0], key, path, *cmd[1:])
+        return reply, env.cmd('JSON.GET', key, '$'), memory(key)
+
+    pad = 0
+    for path in paths:
+        for cmd in commands:
+            pad += 1
+            spelled = path.replace('[', '[' + ' ' * pad, 1)
+            expected = run('first', cmd, spelled)
+            env.assertEqual(expected[1:], fresh, message=f'first {cmd[0]} {path}')
+            for _ in range(3):
+                run('warm', cmd, path)
+            got = run('cached', cmd, path)
+            env.assertEqual(got, expected, message=f'{cmd[0]} {path}')
+
+
 def testFilterFunctions(env):
     # Test RFC 9535 filter functions: length, count, value, match, search
     r = env
@@ -2231,6 +2692,12 @@ def testGetKeysAndAppend(env):
     r.expect('JSON.GET', 'd3', '$.arr.append($.missing)').equal('[]')
     # a multi-value append argument is wrapped as one element (not spread)
     r.expect('JSON.GET', 'd3', '$.arr.append($.other)').equal('[1,2,3,[4,5]]')
+    # multiple append arguments are each appended in order; the document is unchanged
+    r.expect('JSON.GET', 'd3', '$.arr.append(9,10)').equal('[1,2,3,9,10]')
+    r.expect('JSON.GET', 'd3', '$.arr.append($.other,9)').equal('[1,2,3,[4,5],9]')
+    r.expect('JSON.GET', 'd3', '$.arr.append($.other[*],9)').equal('[1,2,3,[4,5],9]')
+    r.expect('JSON.GET', 'd3', '$.arr.append(9,$.missing)').equal('[]')
+    r.expect('JSON.GET', 'd3', '$').equal('[{"arr":[1,2,3],"other":[4,5]}]')
 
 def testMerge(env):
     # Test JSON.MERGE

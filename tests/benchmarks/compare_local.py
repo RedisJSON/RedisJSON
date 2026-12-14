@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import shlex
 import signal
 import socket
 from statistics import median
@@ -38,6 +39,37 @@ def throughput(result):
     if not math.isfinite(value) or value <= 0:
         raise ValueError("Missing or invalid throughput measurement")
     return value
+
+
+class UnknownCommandError(RuntimeError):
+    """The benchmark used a command unavailable in this module."""
+
+
+def check_commands(config, command_info):
+    client = config.get("clientconfig", {})
+    if isinstance(client, list):
+        client = {key: value for entry in client for key, value in entry.items()}
+    commands = []
+    if client.get("tool") == "memtier_benchmark":
+        args = iter(shlex.split(client.get("arguments", "")))
+        for arg in args:
+            if arg == "--command":
+                commands.append(next(args))
+            elif arg.startswith("--command="):
+                commands.append(arg.split("=", 1)[1])
+    else:
+        for entry in client.get("parameters", []):
+            if "command" in entry:
+                commands.append(entry["command"])
+    names = list(dict.fromkeys(shlex.split(command)[0] for command in commands))
+    if not names:
+        return
+    replies = command_info(names)
+    if not isinstance(replies, list) or len(replies) != len(names):
+        raise ValueError("Unexpected COMMAND INFO response")
+    missing = [name for name, reply in zip(names, replies) if reply is None]
+    if missing:
+        raise UnknownCommandError("Commands unavailable: " + ", ".join(missing))
 
 
 class LocalResetError(RuntimeError):
@@ -148,10 +180,11 @@ def run_one(spec, module, directory, datasets, redis_binary, runner, timeout):
                     os.killpg(process.pid, signal.SIGKILL)
                     process.wait()
                     raise
-        if code:
-            raise RuntimeError(f"Benchmark exited {code}; see {directory / 'runner.log'}")
         if not owns_server(connection, db_root):
             raise RuntimeError("Benchmark did not leave its own Redis instance running")
+        check_commands(config, lambda names: connection.execute_command("COMMAND INFO", *names))
+        if code:
+            raise RuntimeError(f"Benchmark exited {code}; see {directory / 'runner.log'}")
         measurements = {}
         raw_results = list(directory.glob("*.json"))
         if len(raw_results) != 1:
@@ -169,6 +202,8 @@ def run_one(spec, module, directory, datasets, redis_binary, runner, timeout):
 def comparison_failed(pair, baseline, candidate, report_only_regressions=False):
     if any("error" in value for value in pair.values()):
         return True
+    if "skipped" in pair[baseline]:
+        return False
     if report_only_regressions:
         return False
     before, after = pair[baseline]["ops_per_sec"], pair[candidate]["ops_per_sec"]
@@ -209,6 +244,10 @@ def summary(results, baseline="baseline", candidate="pr"):
             message = escape("; ".join(errors))
             lines.append(f'<tr><td>🔴 {label}</td><td colspan="3"><strong>ERROR</strong>: {message}</td></tr>')
             continue
+        if "skipped" in pair[baseline]:
+            message = escape(pair[baseline]["skipped"])
+            lines.append(f'<tr><td>{label}</td><td colspan="3"><strong>SKIP</strong>: {message}</td></tr>')
+            continue
         before, after = pair[baseline]["ops_per_sec"], pair[candidate]["ops_per_sec"]
         percent = pair[candidate].get("change_percent", 100 * (after - before) / before)
         degradation = -percent
@@ -228,7 +267,7 @@ def record_attempt(pair, directory, attempt, max_retries=3, fixed_pairs=None):
     history = directory / "attempts"
     history.mkdir(parents=True, exist_ok=True)
     (history / f"attempt-{attempt + 1}.json").write_text(json.dumps(pair, indent=2) + "\n")
-    if any("error" in value for value in pair.values()):
+    if any("error" in value or "skipped" in value for value in pair.values()):
         return False
     before, after = (value["ops_per_sec"] for value in pair.values())
     limit = fixed_pairs - 1 if fixed_pairs is not None else max_retries
@@ -268,6 +307,14 @@ def run_pairs(specs, modules, output, run_fn, results, max_retries=3, abort_on=(
                     if aborted:
                         raise RuntimeError("Not run: the benchmark environment could not be reset")
                     pair[label] = dict(run_fn(spec, module, output / spec.stem / label))
+                except UnknownCommandError as error:
+                    if label == baseline:
+                        pair[label] = {"skipped": f"{baseline}: {error}"}
+                        print(f"SKIP: {error}", flush=True)
+                    else:
+                        failed = True
+                        pair[label] = {"error": str(error)}
+                        print(f"ERROR: {error}", flush=True)
                 except Exception as error:
                     failed = True
                     aborted = aborted or isinstance(error, abort_on)
@@ -282,7 +329,7 @@ def run_pairs(specs, modules, output, run_fn, results, max_retries=3, abort_on=(
             attempts.append(pair)
             if not record_attempt(pair, output / spec.stem, attempt, max_retries, fixed_pairs):
                 break
-        if len(attempts) > 1 and not any("error" in value for value in pair.values()):
+        if len(attempts) > 1 and not any("error" in value or "skipped" in value for value in pair.values()):
             percent = median(100 * (item[candidate]["ops_per_sec"] - item[baseline]["ops_per_sec"])
                              / item[baseline]["ops_per_sec"] for item in attempts)
             pair = {label: dict(value, ops_per_sec=median(item[label]["ops_per_sec"] for item in attempts))

@@ -615,6 +615,25 @@ def test_lazy_expiration_precedes_single_key_commands():
         env.expect(*command).equal(reply)
 
 
+def test_json_copy_sweeps_source_and_destination_before_nx():
+    from test_json_copy import copy_response
+
+    env = _lazy_only_env()
+    env.skipOnVersionSmaller('8.6')
+    for src, dst in [('{copy}:src', '{copy}:dst'), ('{copy}:same', '{copy}:same')]:
+        for key in dict.fromkeys((src, dst)):
+            env.expect('JSON.SET', key, '$', '{"value":{"live":1,"due":2},"target":0}').ok()
+            _expire_soon(env, key, '$.value.due', '$.target')
+        env.expect('JSON.COPY', src, '$.value', dst, '$.target', 'NX').equal(
+            copy_response(env, [("$['target']", '{"live":1}')]))
+        if env.useAof and not env.isCluster():
+            env.expect('DEBUG', 'LOADAOF').ok()
+        env.expect('JSON.MGET', dst, '$.target').equal(['[{"live":1}]'])
+        if env.useSlaves and not env.isCluster():
+            env.expect('WAIT', 1, 10000).equal(1)
+            env.assertEqual(env.getSlaveConnection().execute_command('JSON.GET', dst, '$.target'), '[{"live":1}]')
+
+
 def test_lazy_expiration_skips_multikey_commands_and_only_deletes_object_members():
     env = _lazy_only_env()
     env.skipOnVersionSmaller('8.6')
@@ -646,7 +665,9 @@ def test_replica_reads_hide_expired_members_without_sweeping():
             env.assertEqual(replica.execute_command('JSON.GET', key, "$.obj['a.b']"), '[]')
             env.assertEqual(replica.execute_command('JSON.GET', key, '$.obj.*'), '[2]')
             env.assertEqual(replica.execute_command('JSON.MGET', key, "$.obj['a.b']"), ['[]'])
-            env.assertEqual(replica.execute_command('JSON.EXIST', key, "$.obj['a.b']"), 0)
+            env.assertEqual(replica.execute_command('JSON.COUNT', key, "$.obj['a.b']"), 0)
+            env.assertEqual(replica.execute_command('JSON.COUNT', key, '$.obj.*'), 1)
+            env.assertEqual(replica.execute_command('JSON.PATH', key, "$.obj['a.b']"), '[]')
             env.assertEqual(replica.execute_command('JSON.OBJKEYS', key, '.obj'), ['keep'])
             env.assertEqual(replica.execute_command('JSON.OBJLEN', key, '.obj'), 2)
             env.assertEqual(replica.execute_command('DUMP', key, NEVER_DECODE=True), payload)

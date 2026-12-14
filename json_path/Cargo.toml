@@ -16,6 +16,8 @@ redis-module.workspace = true
 log = "0.4"
 regex = "1"
 itertools = "0.13"
+# Already in the dependency tree (bson, hashbrown); hashes the compiled-path cache keys.
+ahash = "0.8"
 
 [dev-dependencies]
 env_logger = "0.10" # do not change this version without running a full ci cycle

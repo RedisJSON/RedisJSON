@@ -1,10 +1,14 @@
 use itertools::Itertools;
+use std::cell::Cell;
 use std::collections::HashMap;
+use std::io::Write;
+use std::ops::ControlFlow;
 
 use json_path::{
-    calc_once, calc_once_paths, calc_once_projection, compile,
-    json_path::Query,
+    calc_once, calc_once_projection, calc_once_with_paths, compile,
+    json_path::{PTracker, PTrackerElement, Query},
     select_value::{is_equal, SelectValue, SelectValueType, ValueRef},
+    visit_once_with_paths,
 };
 use redis_module::{redisvalue::RedisValueKey, RedisResult, RedisValue};
 use serde::Serialize;
@@ -12,17 +16,37 @@ use serde_json::Value;
 
 use crate::{
     auto_create::validate_legacy_creation_path,
-    commands::{prepare_paths_for_updating, FoundIndex, ObjectLen, Values},
+    commands::{prepare_typed_paths_for_updating, FoundIndex, ObjectLen, Values},
     formatter::{RedisJsonFormatter, ReplyFormatOptions},
     manager::{
-        err_invalid_path, err_json, err_projection_readonly, AddUpdateInfo, SetUpdateInfo,
-        UpdateInfo,
+        compile_readonly, err_invalid_path, err_json, err_projection_readonly, AddUpdateInfo,
+        SetUpdateInfo, UpdateInfo,
     },
     redisjson::{normalize_arr_indices, Path, ReplyFormat, SetOptions},
 };
 
 pub struct KeyValue<'a, V: SelectValue> {
     val: ValueRef<'a, V>,
+}
+
+thread_local! {
+    /// Length of the last compact reply serialized on this thread, by either
+    /// `serialize_object` or the native root writer in `to_json_single`. Only a
+    /// size hint: the buffer itself is never kept between commands.
+    static LAST_REPLY_LEN: Cell<usize> = const { Cell::new(0) };
+}
+
+/// Upper bound on the hinted capacity, so one large reply cannot make later small
+/// replies allocate a large transient buffer.
+const REPLY_HINT_CAP: usize = 1 << 20;
+
+/// Initial capacity for a compact reply: the last reply's length plus 1/8, at least
+/// 256 bytes and at most `REPLY_HINT_CAP`. A whole-document reply of similar size to
+/// the previous one is then written without the repeated grow-and-copy steps of a
+/// buffer that starts small.
+fn reply_capacity_hint() -> usize {
+    let last = LAST_REPLY_LEN.with(Cell::get);
+    last.saturating_add(last / 8).clamp(256, REPLY_HINT_CAP)
 }
 
 impl<'a, V: SelectValue + 'a> KeyValue<'a, V> {
@@ -116,11 +140,7 @@ impl<'a, V: SelectValue + 'a> KeyValue<'a, V> {
     }
 
     pub fn get_values<'b>(&'a self, path: &'b str) -> RedisResult<Vec<ValueRef<'a, V>>> {
-        let query = compile(path)?;
-
-        if query.is_projection() {
-            return Err(err_projection_readonly());
-        }
+        let query = compile_readonly(path)?;
         Ok(calc_once(query, self.val.as_ref()))
     }
 
@@ -159,7 +179,12 @@ impl<'a, V: SelectValue + 'a> KeyValue<'a, V> {
     ) -> RedisResult<String> {
         // When using the default formatting, we can use serde_json's default serializer
         if format.no_formatting() {
-            Ok(serde_json::to_string(o)?)
+            let mut out = Vec::with_capacity(reply_capacity_hint());
+            serde_json::to_writer(&mut out, o)?;
+            LAST_REPLY_LEN.with(|c| c.set(out.len()));
+            // SAFETY: serde_json writes valid UTF-8 (the same reasoning as in
+            // `serde_json::to_string`, which this replaces).
+            Ok(unsafe { String::from_utf8_unchecked(out) })
         } else {
             let formatter = RedisJsonFormatter::new(format);
             let mut out = serde_json::Serializer::with_formatter(Vec::new(), formatter);
@@ -168,7 +193,37 @@ impl<'a, V: SelectValue + 'a> KeyValue<'a, V> {
         }
     }
 
-    fn to_json_multi(
+    fn read_results<const PATHS: bool>(
+        &self,
+        query: Query,
+        legacy: bool,
+    ) -> RedisResult<Option<Values<'_, V>>> {
+        Ok(if PATHS {
+            Some(Values::Computed(self.path_results(query)?))
+        } else if query.is_projection() {
+            Some(Values::Computed(calc_once_projection(
+                query,
+                self.val.as_ref(),
+            )))
+        } else {
+            let results = calc_once(query, self.val.as_ref());
+            if legacy {
+                results.into_iter().next().map(Values::Single)
+            } else {
+                Some(Values::Multi(results))
+            }
+        })
+    }
+
+    fn results_to_resp3(results: Values<'_, V>, format: &ReplyFormatOptions) -> RedisValue {
+        match results {
+            Values::Single(value) => Self::value_to_resp3(value.as_ref(), format),
+            Values::Multi(values) => Self::values_to_resp3(&values, format),
+            Values::Computed(values) => Self::projection_to_resp3(values, format),
+        }
+    }
+
+    fn to_json_multi<const PATHS: bool>(
         &self,
         paths: Vec<Path>,
         format: &ReplyFormatOptions,
@@ -180,36 +235,20 @@ impl<'a, V: SelectValue + 'a> KeyValue<'a, V> {
         // memory efficient and we're using it anyway. See https://github.com/serde-rs/json/issues/635.
         let mut missing_path = None;
         let path_len = paths.len();
-        let temp_doc =
-            paths
-                .into_iter()
-                .fold(HashMap::with_capacity(path_len), |mut acc, path: Path| {
-                    // If we can't compile the path, we can't continue
-                    if let Ok(query) = compile(path.get_path()) {
-                        let value = if query.is_projection() {
-                            // A projection always contributes a result: its computed values, or
-                            // an empty array for Nothing (like a non-matching JSONPath) — never a
-                            // missing-path error.
-                            Some(Values::Computed(calc_once_projection(
-                                query,
-                                self.val.as_ref(),
-                            )))
-                        } else {
-                            let results = calc_once(query, self.val.as_ref());
-                            if is_legacy {
-                                (!results.is_empty()).then(|| Values::Single(results[0].clone()))
-                            } else {
-                                Some(Values::Multi(results))
-                            }
-                        };
+        let temp_doc = paths.into_iter().try_fold(
+            HashMap::with_capacity(path_len),
+            |mut acc, path: Path| {
+                // If we can't compile the path, we can't continue
+                let query = compile(path.get_path())?;
+                let value = self.read_results::<PATHS>(query, is_legacy)?;
 
-                        if value.is_none() && missing_path.is_none() {
-                            missing_path = Some(path.get_original().to_string());
-                        }
-                        acc.insert(path.get_original(), value);
-                    }
-                    acc
-                });
+                if value.is_none() && missing_path.is_none() {
+                    missing_path = Some(path.get_original().to_string());
+                }
+                acc.insert(path.get_original(), value);
+                Ok::<_, redis_module::RedisError>(acc)
+            },
+        )?;
         if missing_path.is_some() {
             return Err(err_invalid_path());
         }
@@ -220,12 +259,9 @@ impl<'a, V: SelectValue + 'a> KeyValue<'a, V> {
                 .into_iter()
                 .map(|(k, v)| {
                     let key = RedisValueKey::String(k.to_string());
-                    let value = match v {
-                        Some(Values::Single(value)) => Self::value_to_resp3(value.as_ref(), format),
-                        Some(Values::Multi(values)) => Self::values_to_resp3(&values, format),
-                        Some(Values::Computed(vals)) => Self::projection_to_resp3(vals, format),
-                        None => RedisValue::Null,
-                    };
+                    let value = v.map_or(RedisValue::Null, |results| {
+                        Self::results_to_resp3(results, format)
+                    });
                     (key, value)
                 })
                 .collect();
@@ -236,50 +272,55 @@ impl<'a, V: SelectValue + 'a> KeyValue<'a, V> {
         Ok(res)
     }
 
-    fn to_resp3(&self, paths: Vec<Path>, format: &ReplyFormatOptions) -> RedisResult {
+    fn to_resp3<const PATHS: bool>(
+        &self,
+        paths: Vec<Path>,
+        format: &ReplyFormatOptions,
+    ) -> RedisResult {
         let results = paths
             .into_iter()
-            .map(|path: Path| self.to_resp3_path(&path, format))
+            .map(|path: Path| self.to_resp3_path::<PATHS>(&path, format))
             .collect::<Result<Vec<_>, _>>()?;
         Ok(RedisValue::Array(results))
     }
 
-    pub fn to_resp3_path(&self, path: &Path, format: &ReplyFormatOptions) -> RedisResult {
+    pub fn to_resp3_path<const PATHS: bool>(
+        &self,
+        path: &Path,
+        format: &ReplyFormatOptions,
+    ) -> RedisResult {
         // Propagate a compile error (e.g. a malformed projection `$.a +`) rather than masking
         // it as an empty array, so RESP3 errors consistently with the RESP2 path.
         let q = compile(path.get_path())?;
-        if q.is_projection() {
-            Ok(Self::projection_to_resp3(
-                calc_once_projection(q, self.val.as_ref()),
-                format,
-            ))
-        } else {
-            Ok(Self::values_to_resp3(
-                &calc_once(q, self.val.as_ref()),
-                format,
-            ))
-        }
+        let results = self
+            .read_results::<PATHS>(q, false)?
+            .ok_or_else(err_invalid_path)?;
+        Ok(Self::results_to_resp3(results, format))
     }
 
-    fn to_json_single(
+    fn to_json_single<const PATHS: bool>(
         &self,
         path: &str,
         format: &ReplyFormatOptions,
         is_legacy: bool,
     ) -> RedisResult {
-        let res = if is_legacy {
-            self.to_string_single(path, format)?.into()
-        } else if format.is_resp3_reply() {
-            let query = compile(path)?;
-            if query.is_projection() {
-                Self::projection_to_resp3(calc_once_projection(query, self.val.as_ref()), format)
-            } else {
-                Self::values_to_resp3(&calc_once(query, self.val.as_ref()), format)
+        if !PATHS && path == "$" && format.no_formatting() {
+            // JSONPath returns a one-element nodelist. Legacy GET returns the document.
+            let mut out = Vec::with_capacity(reply_capacity_hint());
+            if !is_legacy {
+                out.push(b'[');
             }
-        } else {
-            self.to_string_multi(path, format)?.into()
-        };
-        Ok(res)
+            self.val.as_ref().write_compact_json(&mut out)?;
+            if !is_legacy {
+                out.push(b']');
+            }
+            LAST_REPLY_LEN.with(|c| c.set(out.len()));
+            return Ok(RedisValue::StringBuffer(out));
+        }
+        let results = self
+            .read_results::<PATHS>(compile(path)?, is_legacy)?
+            .ok_or_else(err_invalid_path)?;
+        Ok(Self::serialize_object(&results, format)?.into())
     }
 
     fn values_to_resp3(values: &[ValueRef<'_, V>], format: &ReplyFormatOptions) -> RedisValue {
@@ -357,16 +398,20 @@ impl<'a, V: SelectValue + 'a> KeyValue<'a, V> {
         }
     }
 
-    pub fn to_json(&self, paths: Vec<Path>, format: &ReplyFormatOptions) -> RedisResult {
+    pub fn to_json<const PATHS: bool>(
+        &self,
+        paths: Vec<Path>,
+        format: &ReplyFormatOptions,
+    ) -> RedisResult {
         let is_legacy = !paths.iter().any(|p| !p.is_legacy());
 
         // If we're using RESP3, we need to reply with an array of values
         if format.is_resp3_reply() {
-            self.to_resp3(paths, format)
+            self.to_resp3::<PATHS>(paths, format)
         } else if paths.len() > 1 {
-            self.to_json_multi(paths, format, is_legacy)
+            self.to_json_multi::<PATHS>(paths, format, is_legacy)
         } else {
-            self.to_json_single(paths[0].get_path(), format, is_legacy)
+            self.to_json_single::<PATHS>(paths[0].get_path(), format, is_legacy)
         }
     }
 
@@ -379,16 +424,23 @@ impl<'a, V: SelectValue + 'a> KeyValue<'a, V> {
         &self,
         query: Query,
         option: SetOptions,
-    ) -> RedisResult<Vec<UpdateInfo>> {
+        matches: Option<&mut Vec<PTracker>>,
+    ) -> RedisResult<Vec<UpdateInfo<PTracker>>> {
         if query.is_projection() {
             return Err(err_projection_readonly());
         }
         if option == SetOptions::NotExists {
             return Ok(Vec::new());
         }
-        let mut res = calc_once_paths(query, self.val.as_ref());
+        let mut res = calc_once_with_paths(query, self.val.as_ref())
+            .into_iter()
+            .map(|matched| matched.path_tracker.unwrap())
+            .collect::<Vec<_>>();
+        if let Some(matches) = matches {
+            matches.extend(res.iter().cloned());
+        }
         if option != SetOptions::MergeExisting {
-            prepare_paths_for_updating(&mut res);
+            prepare_typed_paths_for_updating(&mut res);
         }
         Ok(res
             .into_iter()
@@ -403,7 +455,20 @@ impl<'a, V: SelectValue + 'a> KeyValue<'a, V> {
         query: Query,
         option: SetOptions,
     ) -> RedisResult<Vec<UpdateInfo>> {
-        let updates = self.find_existing_targets(query.clone(), option)?;
+        Ok(self
+            .find_typed_paths(query, option, None)?
+            .into_iter()
+            .map(UpdateInfo::into_concrete)
+            .collect())
+    }
+
+    pub(crate) fn find_typed_paths(
+        &self,
+        query: Query,
+        option: SetOptions,
+        mut matches: Option<&mut Vec<PTracker>>,
+    ) -> RedisResult<Vec<UpdateInfo<PTracker>>> {
+        let updates = self.find_existing_targets(query.clone(), option, matches.as_deref_mut())?;
         if option == SetOptions::AlreadyExists || !updates.is_empty() {
             return Ok(updates);
         }
@@ -411,9 +476,15 @@ impl<'a, V: SelectValue + 'a> KeyValue<'a, V> {
         validate_legacy_creation_path(query.clone(), self.val.as_ref())?;
         let mut parent_query = query;
         Ok(if let Some(key) = parent_query.pop_last_object_key() {
-            calc_once_paths(parent_query, self.val.as_ref())
+            calc_once_with_paths(parent_query, self.val.as_ref())
                 .into_iter()
-                .map(|path| {
+                .map(|matched| {
+                    let path = matched.path_tracker.unwrap();
+                    if let Some(matches) = &mut matches {
+                        let mut destination = path.clone();
+                        destination.elements.push(PTrackerElement::Key(key.clone()));
+                        matches.push(destination);
+                    }
                     UpdateInfo::AUI(AddUpdateInfo {
                         path,
                         key: key.clone(),
@@ -450,6 +521,70 @@ impl<'a, V: SelectValue + 'a> KeyValue<'a, V> {
         } else {
             Self::serialize_object(&calc_once(query, self.val.as_ref()), format)
         }
+    }
+
+    fn path_results(&self, query: Query) -> RedisResult<Vec<Value>> {
+        if query.is_projection() {
+            return Err(err_projection_readonly());
+        }
+        let mut paths = Vec::new();
+        let _ = visit_once_with_paths(query, self.val.as_ref(), |matched| {
+            // SAFETY: projections are rejected above; visit_once_with_paths enables
+            // path tracking for every stored match, including the root.
+            let tracker = matched
+                .path_tracker
+                .expect("stored match has a path tracker");
+            paths.push(Value::String(Self::format_path(&tracker)));
+            ControlFlow::<()>::Continue(())
+        });
+        Ok(paths)
+    }
+
+    pub(crate) fn format_path(tracker: &PTracker) -> String {
+        let capacity = 1 + tracker
+            .elements
+            .iter()
+            .map(|element| match element {
+                PTrackerElement::Key(key) => key.len() + 4,
+                PTrackerElement::Index(_) => 22,
+            })
+            .sum::<usize>();
+        let mut path_bytes = Vec::with_capacity(capacity);
+        path_bytes.push(b'$');
+        for element in &tracker.elements {
+            path_bytes.push(b'[');
+            match element {
+                PTrackerElement::Key(key) => {
+                    Self::write_normalized_name(&mut path_bytes, key);
+                }
+                PTrackerElement::Index(index) => {
+                    write!(path_bytes, "{index}").expect("writing to a Vec cannot fail");
+                }
+            }
+            path_bytes.push(b']');
+        }
+        String::from_utf8(path_bytes).expect("JSON path is UTF-8")
+    }
+
+    fn write_normalized_name(path_bytes: &mut Vec<u8>, key: &str) {
+        // RFC 9535 §2.7: single quotes and only the required escapes.
+        path_bytes.push(b'\'');
+        for byte in key.bytes() {
+            match byte {
+                b'\'' => path_bytes.extend_from_slice(b"\\'"),
+                b'\\' => path_bytes.extend_from_slice(b"\\\\"),
+                b'\x08' => path_bytes.extend_from_slice(b"\\b"),
+                b'\x0c' => path_bytes.extend_from_slice(b"\\f"),
+                b'\n' => path_bytes.extend_from_slice(b"\\n"),
+                b'\r' => path_bytes.extend_from_slice(b"\\r"),
+                b'\t' => path_bytes.extend_from_slice(b"\\t"),
+                0..=0x1f => {
+                    write!(path_bytes, "\\u{byte:04x}").expect("writing to a Vec cannot fail")
+                }
+                _ => path_bytes.push(byte),
+            }
+        }
+        path_bytes.push(b'\'');
     }
 
     pub fn get_type(&self, path: &str) -> RedisResult<String> {
@@ -582,7 +717,7 @@ mod tests {
             SetOptions::MergeExisting,
         ] {
             let error = KeyValue::new(&doc)
-                .find_existing_targets(compile("$.a + 1").unwrap(), option)
+                .find_existing_targets(compile("$.a + 1").unwrap(), option, None)
                 .err()
                 .expect("projections must be rejected even for NX");
             assert_eq!(error.to_string(), err_projection_readonly().to_string());
