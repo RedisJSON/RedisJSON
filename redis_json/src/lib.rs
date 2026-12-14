@@ -192,7 +192,7 @@ macro_rules! redis_json_module_create {
 
         macro_rules! json_command {
             ($cmd:ident) => { json_command!($cmd, true) };
-            ($cmd:ident, $single_key:expr) => {
+            ($cmd:path, $single_key:expr) => {
                 |ctx: &Context, args: Vec<RedisString>| -> RedisResult {
                     $($pre_command_function_expr(ctx, &args)?;)?
                     run_on_manager!(
@@ -257,6 +257,18 @@ macro_rules! redis_json_module_create {
         json_pexpireat_command!(
             pub fn json_pexpireat(ctx: &Context, args: Vec<RedisString>) -> RedisResult {
                 json_command!(json_pexpireat_command_impl)(ctx, args)
+            }
+        );
+
+        $crate::json_deadline_command!("json.pexpiretime", "Get the absolute path expiration time in milliseconds", ReadOnly, Read, [ReadOnly, Access],
+            pub fn json_pexpiretime(ctx: &Context, args: Vec<RedisString>) -> RedisResult {
+                json_command!($crate::commands::json_deadline_command_impl::<_, false>, false)(ctx, args)
+            }
+        );
+
+        $crate::json_deadline_command!("json.persist", "Remove path expiration without deleting the value", Write, Write, [ReadWrite, Update],
+            pub fn json_persist(ctx: &Context, args: Vec<RedisString>) -> RedisResult {
+                json_command!($crate::commands::json_deadline_command_impl::<_, true>, false)(ctx, args)
             }
         );
 

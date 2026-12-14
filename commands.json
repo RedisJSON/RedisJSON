@@ -49,6 +49,30 @@
     "since": "99.99.99",
     "group": "json"
   },
+  "JSON.PEXPIRETIME": {
+    "summary": "Get the absolute path expiration time in milliseconds",
+    "arguments": [
+      { "name": "key", "type": "key" },
+      { "name": "paths", "type": "block", "token": "PATHS", "arguments": [
+        { "name": "numpaths", "type": "integer" },
+        { "name": "path", "type": "string", "multiple": true }
+      ] }
+    ],
+    "since": "99.99.99",
+    "group": "json"
+  },
+  "JSON.PERSIST": {
+    "summary": "Remove path expiration without deleting the value",
+    "arguments": [
+      { "name": "key", "type": "key" },
+      { "name": "paths", "type": "block", "token": "PATHS", "arguments": [
+        { "name": "numpaths", "type": "integer" },
+        { "name": "path", "type": "string", "multiple": true }
+      ] }
+    ],
+    "since": "99.99.99",
+    "group": "json"
+  },
   "JSON.PEXPIREAT": {
     "summary": "Set expiry for JSON path using an absolute Unix timestamp (milliseconds)",
     "arguments": [

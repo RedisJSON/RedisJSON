@@ -51,6 +51,8 @@ ROWS = [
     ('json.arrtrim', BASE, ['JSON.ARRTRIM', 'k', '$.arr', '1', '2'], READ_K),
     ('json.clear', BASE, ['JSON.CLEAR', 'k', '$.arr'], READ_K),
     ('json.pexpireat', BASE, ['JSON.PEXPIREAT', 'k', '0', 'PATHS', '1', '$.a'], READ_K),
+    ('json.persist', BASE + [['JSON.PEXPIREAT', 'k', 4102444800000, 'PATHS', 1, '$.a']],
+     ['JSON.PERSIST', 'k', 'PATHS', 1, '$.a'], [['JSON.PEXPIRETIME', 'k', 'PATHS', 1, '$.a']]),
 ]
 
 # Write commands deliberately not in ROWS, with the reason. Keep this empty.
@@ -115,7 +117,7 @@ def testWriteCommandsReplicate(env):
     master, slave = env.getConnection(), env.getSlaveConnection()
     _wait_link_up(env)
     for cmd, setup, write, reads in ROWS:
-        if cmd == 'json.pexpireat' and server_version_is_less_than('8.6'):
+        if cmd in ('json.pexpireat', 'json.persist') and server_version_is_less_than('8.6'):
             # The command uses RedisModule_CreateKeyMetaClass which was introduced in redis 8.6
             continue
         _verify_row(env, master, slave, cmd, setup, write, reads)

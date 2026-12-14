@@ -52,6 +52,172 @@ def test_json_pexpireat_compared_to_hash():
     env.expect(CMD, 'string', future, 'PATHS', 1, '$.a').raiseError().contains('wrong Redis type')
 
 
+def test_expiretime_and_persist_match_hash():
+    env = _lazy_only_env()
+    env.skipOnVersionSmaller('8.6')
+    fields = ['a.b', 'plain', 'missing', 'a.b']
+    paths = ["$['a.b']", '$.plain', '$.missing', "$['a.b']"]
+
+    def compare(jcmd, hcmd, expected):
+        hfe = env.cmd(hcmd, 'hash', 'FIELDS', len(fields), *fields)
+        env.assertEqual(hfe, expected)
+        env.expect(jcmd, 'doc', 'paths', len(paths), *paths).equal(hfe)
+
+    compare('JSON.PEXPIRETIME', 'HPEXPIRETIME', [-2] * 4)
+    compare('JSON.PERSIST', 'HPERSIST', [-2] * 4)
+    env.expect('JSON.SET', 'doc', '$', '{"a.b":null,"a":{"b":2},"plain":1}').ok()
+    env.cmd('HSET', 'hash', 'a.b', '', 'plain', 1)
+    env.expect(CMD, 'doc', FUTURE, 'PATHS', 2, paths[0], '$.a.b').equal([1, 1])
+    env.expect('HPEXPIREAT', 'hash', FUTURE, 'FIELDS', 1, 'a.b').equal([1])
+    compare('JSON.PEXPIRETIME', 'HPEXPIRETIME', [FUTURE, -1, -2, FUTURE])
+    compare('JSON.PERSIST', 'HPERSIST', [1, -1, -2, -1])
+    compare('JSON.PEXPIRETIME', 'HPEXPIRETIME', [-1, -1, -2, -1])
+    env.expect(CMD, 'doc', FUTURE - 1, 'PATHS', 1, '$.a').equal([1])
+    env.expect('JSON.PEXPIRETIME', 'doc', 'PATHS', 2, '$.a', '$.a.b').equal([FUTURE - 1, FUTURE])
+    env.expect('JSON.PERSIST', 'doc', 'PATHS', 1, '$.a').equal([1])
+    env.expect('JSON.PEXPIRETIME', 'doc', 'PATHS', 2, '$.a', '$.a.b').equal([-1, FUTURE])
+    env.expect('JSON.GET', 'doc', paths[0]).equal('[null]')
+
+
+def test_expiration_metadata_commands_validate_before_persisting():
+    env = _lazy_only_env()
+    env.skipOnVersionSmaller('8.6')
+    env.expect('JSON.SET', 'doc', '$', '{"a":1}').ok()
+    env.expect(CMD, 'doc', FUTURE, 'PATHS', 1, '$.a').equal([1])
+    env.expect('SET', 'string', 'not-json').equal(True)
+    for cmd in ('JSON.PERSIST', 'JSON.PEXPIRETIME'):
+        for args in [('FIELDS', 1, '$.a'), ('PATHS', 0, '$.a'), ('PATHS', 1, '$.a', '$.a'),
+                     ('PATHS', 2, '$.a'), ('PATHS', 2, '$.a', '$[*]'), ('PATHS', 1, '$')]:
+            env.expect(cmd, 'doc', *args).raiseError()
+        for keyword in ('PATHS', 'invalid'):
+            env.expect(cmd, 'string', keyword, 1, '$.a').raiseError().contains('wrong Redis type')
+    env.expect('JSON.PEXPIRETIME', 'doc', 'PATHS', 1, '$.a').equal([FUTURE])
+
+
+def test_expiration_metadata_commands_hide_due_ancestors_without_sweeping():
+    env = _lazy_only_env()
+    env.skipOnVersionSmaller('8.6')
+    env.expect('JSON.SET', 'doc', '$', '{"a":{"b":1}}').ok()
+    env.expect(CMD, 'doc', FUTURE, 'PATHS', 1, '$.a.b').equal([1])
+    _expire_soon(env, 'doc', '$.a')
+    for cmd in ('JSON.PEXPIRETIME', 'JSON.PERSIST'):
+        env.expect(cmd, 'doc', 'PATHS', 2, '$.a', '$.a.b').equal([-2, -2])
+        env.expect('EXISTS', 'doc').equal(1)
+    env.expect('CONFIG', 'SET', TIME_PERCENT, 5).ok()
+    try:
+        _wait_for_active_deletion(env, env.getClusterConnectionIfNeeded(), 'doc')
+    finally:
+        env.cmd('CONFIG', 'SET', TIME_PERCENT, 0)
+
+
+def test_persist_keeps_other_paths_scheduled():
+    env = _lazy_only_env()
+    env.skipOnVersionSmaller('8.6')
+    env.expect('JSON.SET', 'doc', '$', '{"keep":1,"gone":2}').ok()
+    env.expect('EVAL', """
+        local t = redis.call('TIME')
+        local now = t[1] * 1000 + math.floor(t[2] / 1000)
+        redis.call('JSON.PEXPIREAT', KEYS[1], now + 25, 'PATHS', 1, '$.keep')
+        redis.call('JSON.PEXPIREAT', KEYS[1], now + 50, 'PATHS', 1, '$.gone')
+        return redis.call('JSON.PERSIST', KEYS[1], 'PATHS', 1, '$.keep')
+    """, 1, 'doc').equal([1])
+    env.expect('CONFIG', 'SET', TIME_PERCENT, 5).ok()
+    try:
+        with TimeLimit(3):
+            while env.cmd('JSON.MGET', 'doc', '$.gone') != ['[]']:
+                sleep(0.02)
+        env.expect('JSON.MGET', 'doc', '$.keep').equal(['[1]'])
+    finally:
+        env.cmd('CONFIG', 'SET', TIME_PERCENT, 0)
+
+
+def test_persist_replay_matches_hash_on_writable_replica():
+    env = _lazy_only_env()
+    if not env.useSlaves or env.isCluster():
+        env.skip()
+    env.skipOnVersionSmaller('8.6')
+    primary, replica = env.getConnection(), env.getSlaveConnection()
+    primary.execute_command('JSON.SET', 'doc', '$', '{"shared":1}')
+    primary.execute_command('HSET', 'hash', 'shared', 1)
+    primary.execute_command(CMD, 'doc', FUTURE, 'PATHS', 1, '$.shared')
+    primary.execute_command('HPEXPIREAT', 'hash', FUTURE, 'FIELDS', 1, 'shared')
+    env.assertEqual(primary.execute_command('WAIT', 1, 10000), 1)
+    original = replica.config_get('replica-read-only')['replica-read-only']
+    replica.config_set('replica-read-only', 'no')
+    try:
+        replica.execute_command('JSON.SET', 'doc', '$.local', '2')
+        replica.execute_command('HSET', 'hash', 'local', 2)
+        replica.execute_command(CMD, 'doc', FUTURE, 'PATHS', 1, '$.local')
+        replica.execute_command('HPEXPIREAT', 'hash', FUTURE, 'FIELDS', 1, 'local')
+        env.assertEqual(primary.execute_command('HPERSIST', 'hash', 'FIELDS', 1, 'local'), [-2])
+        env.assertEqual(primary.execute_command('JSON.PERSIST', 'doc', 'PATHS', 1, '$.local'), [-2])
+        primary.set('barrier', '1')
+        env.assertEqual(primary.execute_command('WAIT', 1, 10000), 1)
+        hfe = replica.execute_command('HPEXPIRETIME', 'hash', 'FIELDS', 1, 'local')
+        env.assertEqual(hfe, [FUTURE])
+        env.assertEqual(replica.execute_command('JSON.PEXPIRETIME', 'doc', 'PATHS', 1, '$.local'), hfe)
+        hfe = primary.execute_command('HPERSIST', 'hash', 'FIELDS', 2, 'shared', 'local')
+        env.assertEqual(hfe, [1, -2])
+        env.assertEqual(primary.execute_command('JSON.PERSIST', 'doc', 'PATHS', 2, '$.shared', '$.local'), hfe)
+        env.assertEqual(primary.execute_command('WAIT', 1, 10000), 1)
+        hfe = replica.execute_command('HPEXPIRETIME', 'hash', 'FIELDS', 2, 'shared', 'local')
+        env.assertEqual(hfe, [-1, -1])
+        env.assertEqual(replica.execute_command('JSON.PEXPIRETIME', 'doc', 'PATHS', 2, '$.shared', '$.local'), hfe)
+        env.assertEqual(replica.execute_command(CMD, 'doc', 1, 'PATHS', 1, '$.local'), [1])
+        env.assertEqual(replica.execute_command('HPEXPIREAT', 'hash', 1, 'FIELDS', 1, 'local'), [1])
+        for jcmd, hcmd in [('JSON.PEXPIRETIME', 'HPEXPIRETIME'), ('JSON.PERSIST', 'HPERSIST')]:
+            hfe = replica.execute_command(hcmd, 'hash', 'FIELDS', 1, 'local')
+            env.assertEqual(hfe, [-2])
+            env.assertEqual(replica.execute_command(jcmd, 'doc', 'PATHS', 1, '$.local'), hfe)
+        boundary = replica.execute_command('EVAL', """
+            local t = redis.call('TIME')
+            local now = t[1] * 1000 + math.floor(t[2] / 1000)
+            redis.call('JSON.PEXPIREAT', KEYS[1], now, 'PATHS', 1, '$.shared')
+            redis.call('HPEXPIREAT', KEYS[2], now, 'FIELDS', 1, 'shared')
+            return {redis.call('JSON.PEXPIRETIME', KEYS[1], 'PATHS', 1, '$.shared'),
+                    redis.call('HPEXPIRETIME', KEYS[2], 'FIELDS', 1, 'shared'),
+                    redis.call('JSON.PERSIST', KEYS[1], 'PATHS', 1, '$.shared'),
+                    redis.call('HPERSIST', KEYS[2], 'FIELDS', 1, 'shared')}
+        """, 2, 'doc', 'hash')
+        env.assertEqual(boundary, [[-2], [-2], [1], [1]])
+    finally:
+        replica.config_set('replica-read-only', original)
+
+
+def test_persist_survives_aof_reload_without_reviving_rejected_paths():
+    env = _lazy_only_env()
+    if not env.useAof or env.isCluster():
+        env.skip()
+    env.skipOnVersionSmaller('8.6')
+    env.expect('JSON.SET', 'doc', '$', '{"keep":1,"gone":2,"solo":3}').ok()
+    # Do not compare against HFE yet: AOF replay can lose a successful HPERSIST.
+    # Uncomment the hash setup and assertions when the redis replay bug is fixed.
+    # env.cmd('HSET', 'hash', 'keep', 1, 'gone', 2, 'solo', 3)
+    # env.expect('HPEXPIRE', 'hash', 1000, 'FIELDS', 2, 'keep', 'solo').equal([1, 1])
+    # env.expect('HPEXPIRE', 'hash', 25, 'FIELDS', 1, 'gone').equal([1])
+    env.expect('EVAL', """
+        local t = redis.call('TIME')
+        local now = t[1] * 1000 + math.floor(t[2] / 1000)
+        redis.call('JSON.PEXPIREAT', KEYS[1], now + 1000, 'PATHS', 2, '$.keep', '$.solo')
+        return redis.call('JSON.PEXPIREAT', KEYS[1], now + 25, 'PATHS', 1, '$.gone')
+    """, 1, 'doc').equal([1])
+    env.expect('JSON.PERSIST', 'doc', 'PATHS', 1, '$.solo').equal([1])
+    # env.expect('HPERSIST', 'hash', 'FIELDS', 1, 'solo').equal([1])
+    sleep(0.05)
+    env.expect('JSON.PERSIST', 'doc', 'PATHS', 2, '$.keep', '$.gone').equal([1, -2])
+    # env.expect('HPERSIST', 'hash', 'FIELDS', 2, 'keep', 'gone').equal([1, -2])
+    env.expect('JSON.MGET', 'doc', '$.gone').equal(['[2]'])
+    sleep(1)
+    env.expect('DEBUG', 'LOADAOF').ok()
+    deadlines = env.cmd('JSON.PEXPIRETIME', 'doc', 'PATHS', 3, '$.solo', '$.keep', '$.gone')
+    env.assertEqual(deadlines, [-1, -1, -2])
+    env.expect('JSON.GET', 'doc', '$.keep').equal('[1]')
+    env.expect('JSON.GET', 'doc', '$.solo').equal('[3]')
+    env.expect('JSON.GET', 'doc', '$.gone').equal('[]')
+    # env.expect('HPEXPIRETIME', 'hash', 'FIELDS', 3, 'solo', 'keep', 'gone').equal(deadlines)
+    # env.expect('HMGET', 'hash', 'keep', 'solo', 'gone').equal(['1', '3', None])
+
+
 def test_past_deadline_deletes_immediately_in_request_order():
     env = _lazy_only_env()
     env.skipOnVersionSmaller('8.6')
@@ -561,6 +727,7 @@ def test_partial_deadline_assignment_writes_only_accepted_paths_to_aof():
         fd.seek(0, 2)
         env.expect(CMD, 'doc', FUTURE, 'PATHS', 4, '$.b', '$.missing', "$['a.b']", '$.b').equal([1, -2, 1, 1])
         env.expect(CMD, 'doc', FUTURE, 'NX', 'PATHS', 1, '$.b').equal([0])
+        env.expect('WAITAOF', 1, 0, 5000).equal([1, 0])
         payload = fd.read()
     expected = Connection().pack_command(CMD, 'doc', FUTURE, 'PATHS', 3, '$.b', "$['a.b']", '$.b')
     env.assertContains(b''.join(expected), payload)
@@ -647,6 +814,20 @@ def test_json_pexpireat_invalid_arguments():
                  ('LT', 'PATHS', 1, '$', 'GT'), ('PATHS', 2, '$', '$['),
                  ('PATHS', 1, '$.a + 1')):
         env.expect(CMD, 'doc', 0, *args).raiseError()
+
+
+def test_deadline_query_and_persist_command_info():
+    env = Env(decodeResponses=True)
+    if server_version_is_less_than('7.0.0'):
+        env.skip()
+    for cmd, flag in [('JSON.PEXPIRETIME', 'readonly'), ('JSON.PERSIST', 'write')]:
+        env.expect('COMMAND GETKEYS', cmd, 'doc', 'PATHS', 1, '$.a').equal(['doc'])
+        info = env.cmd('COMMAND INFO ' + cmd)[0]
+        env.assertEqual(info[1], -5)
+        env.assertContains(flag, info[2])
+        docs = _extract_docs_for_command(env.cmd('COMMAND DOCS ' + cmd), cmd.lower())
+        key, paths = map(_kv_list_to_dict, docs['arguments'])
+        env.assertEqual((key['type'], paths['token']), ('key', 'PATHS'))
 
 
 def test_json_pexpireat_command_info():

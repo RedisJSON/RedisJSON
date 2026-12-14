@@ -308,48 +308,48 @@ macro_rules! json_pexpireat_command {
     };
 }
 
+fn parse_expiration_paths<'a>(
+    args: &mut impl ExactSizeIterator<Item = &'a RedisString>,
+    doc: Option<&impl SelectValue>,
+    paths: &mut Vec<Option<Vec<String>>>,
+) -> RedisResult<()> {
+    if !paths.is_empty() {
+        return Err(RedisError::Str(
+            "ERR PATHS keyword specified multiple times",
+        ));
+    }
+    let count = args.next().ok_or(RedisError::WrongArity)?.parse_integer()?;
+    if !(1..=i64::from(i32::MAX)).contains(&count) {
+        return Err(RedisError::Str("ERR invalid number of paths"));
+    }
+    if count as usize > args.len() {
+        return Err(RedisError::WrongArity);
+    }
+    for arg in args.take(count as usize) {
+        let path = Path::new(arg.try_as_str()?);
+        let query = compile(path.get_path())?;
+        // Array indexes and slices shift after deletion/expiration and therefore are not idempotent:
+        // repeating the same deletion can remove other elements. We reject such paths to avoid confusion.
+        // Idempotent wildcards and content filters may be supported later (note: not all filters stay idempotent).
+        // Like an invalid HPEXPIREAT argument, an unsupported selector rejects the whole command
+        // before any expiry is recorded; only a valid path with no match gets -2.
+        let members = root_key_chain(query.clone())?.ok_or(RedisError::Str(
+            "ERR path expiration requires a non-empty chain of object member names",
+        ))?;
+        paths.push(
+            doc.is_some_and(|doc| json_path::exists(query, doc))
+                .then_some(members),
+        );
+    }
+    Ok(())
+}
+
 pub fn json_pexpireat_command_impl<M: Manager>(
     manager: M,
     ctx: &Context,
     args: Vec<RedisString>,
 ) -> RedisResult {
     use crate::path_expiration::{self, Condition};
-
-    fn parse_paths<'a>(
-        args: &mut impl ExactSizeIterator<Item = &'a RedisString>,
-        doc: Option<&impl SelectValue>,
-        paths: &mut Vec<Option<Vec<String>>>,
-    ) -> RedisResult<()> {
-        if !paths.is_empty() {
-            return Err(RedisError::Str(
-                "ERR PATHS keyword specified multiple times",
-            ));
-        }
-        let count = args.next().ok_or(RedisError::WrongArity)?.parse_integer()?;
-        if !(1..=i64::from(i32::MAX)).contains(&count) {
-            return Err(RedisError::Str("ERR invalid number of paths"));
-        }
-        if count as usize > args.len() {
-            return Err(RedisError::WrongArity);
-        }
-        for arg in args.take(count as usize) {
-            let path = Path::new(arg.try_as_str()?);
-            let query = compile(path.get_path())?;
-            // Array indexes and slices shift after deletion/expiration and therefore are not idempotent:
-            // repeating the same deletion can remove other elements. We reject such paths to avoid confusion.
-            // Idempotent wildcards and content filters may be supported later (note: not all filters stay idempotent).
-            // Like an invalid HPEXPIREAT argument, an unsupported selector rejects the whole command
-            // before any expiry is recorded; only a valid path with no match gets -2.
-            let members = root_key_chain(query.clone())?.ok_or(RedisError::Str(
-                "ERR path expiration requires a non-empty chain of object member names",
-            ))?;
-            paths.push(
-                doc.is_some_and(|doc| json_path::exists(query, doc))
-                    .then_some(members),
-            );
-        }
-        Ok(())
-    }
 
     if args.len() < 6 {
         return Err(RedisError::WrongArity);
@@ -370,7 +370,7 @@ pub fn json_pexpireat_command_impl<M: Manager>(
         let token = arg.try_as_str()?;
         if token.eq_ignore_ascii_case("PATHS") {
             count_index = args.len() - options.len();
-            parse_paths(&mut options, doc, &mut paths)?;
+            parse_expiration_paths(&mut options, doc, &mut paths)?;
         } else if let Some(flag) = Condition::parse(token) {
             if condition.is_some_and(|prev| prev != flag) {
                 return Err(RedisError::Str("ERR multiple condition flags specified"));
@@ -406,6 +406,65 @@ pub fn json_pexpireat_command_impl<M: Manager>(
             return Err(RedisError::Str(
                 "ERR could not propagate JSON path deadlines",
             ));
+        }
+    }
+    Ok(replies.into())
+}
+
+#[macro_export]
+macro_rules! json_deadline_command {
+    ($name:literal, $summary:literal, $flag:ident, $acl:ident, [$($key_flag:ident),+], $item:item) => {
+        #[::redis_module_macros::command({
+            name: $name,
+            summary: $summary,
+            flags: [$flag],
+            acl_categories: [$acl, Single("json")],
+            arity: -5,
+            since: "99.99.99",
+            key_spec: [{
+                flags: [$($key_flag),+],
+                begin_search: Index({ index: 1 }),
+                find_keys: Range({ last_key: 0, steps: 1, limit: 0 }),
+            }],
+            args: [
+                { name: "key", arg_type: Key, key_spec_index: 0 },
+                { name: "paths", arg_type: Block, token: "PATHS", subargs: [
+                    { name: "numpaths", arg_type: Integer },
+                    { name: "path", arg_type: String, flags: [Multiple] },
+                ] },
+            ]
+        })]
+        $item
+    };
+}
+
+pub fn json_deadline_command_impl<M: Manager, const PERSIST: bool>(
+    manager: M,
+    ctx: &Context,
+    args: Vec<RedisString>,
+) -> RedisResult {
+    if args.len() < 5 {
+        return Err(RedisError::WrongArity);
+    }
+    let key = &args[1];
+    let holder = manager.open_key_read(ctx, key)?;
+    let doc = holder.get_value()?;
+    if !args[2].try_as_str()?.eq_ignore_ascii_case("PATHS") {
+        return Err(RedisError::Str("ERR expected PATHS"));
+    }
+    let mut options = args[3..].iter();
+    let mut paths = Vec::new();
+    parse_expiration_paths(&mut options, doc, &mut paths)?;
+    if options.len() != 0 {
+        return Err(RedisError::WrongArity);
+    }
+    drop(holder);
+    let replies = crate::path_expiration::deadlines(ctx, key, paths, PERSIST)?;
+    if PERSIST && replies.contains(&1) {
+        if replies.iter().all(|&r| r == 1) {
+            manager.apply_changes(ctx);
+        } else {
+            crate::path_expiration::propagate_partial_persist(ctx, &args[1..], &replies)?;
         }
     }
     Ok(replies.into())

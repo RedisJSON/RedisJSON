@@ -5,7 +5,7 @@ use redis_module::{
 };
 use std::borrow::Borrow;
 use std::collections::{HashMap, HashSet};
-use std::ffi::{c_char, c_int, c_void};
+use std::ffi::{c_char, c_int, c_void, CStr};
 use std::sync::atomic::{AtomicI32, Ordering};
 
 pub mod active;
@@ -382,12 +382,7 @@ pub(crate) fn apply<M: Manager>(
     timestamp: u64,
     cond: Option<Condition>,
 ) -> RedisResult<Vec<i64>> {
-    let id = CLASS.load(Ordering::Relaxed);
-    if id < 0 {
-        return Err(RedisError::Str(
-            "ERR path expiration requires Redis key metadata support",
-        ));
-    }
+    let id = class_id()?;
     if paths.iter().all(Option::is_none) {
         return Ok(vec![-2; paths.len()]);
     }
@@ -430,6 +425,104 @@ pub(crate) fn apply<M: Manager>(
         active::set_next(ctx, key, next);
     }
     Ok(replies)
+}
+
+fn class_id() -> RedisResult<c_int> {
+    let id = CLASS.load(Ordering::Relaxed);
+    (id >= 0).then_some(id).ok_or(RedisError::Str(
+        "ERR path expiration requires Redis key metadata support",
+    ))
+}
+
+pub(crate) fn deadlines(
+    ctx: &Context,
+    key: &RedisString,
+    paths: Vec<Option<MemberPath>>,
+    persist: bool,
+) -> RedisResult<Vec<i64>> {
+    let id = class_id()?;
+    let now = now_ms();
+    let loading_persist = persist && ctx.get_flags().contains(ContextFlags::LOADING);
+    Ok(with_entries(ctx, key, id, |metadata| {
+        let Some((entries, _read_key)) = metadata else {
+            return paths
+                .iter()
+                .map(|p| if p.is_some() { -1 } else { -2 })
+                .collect();
+        };
+        let old = entries.first().map(|e| e.deadline_ms);
+        let mut write_key = None;
+        let replies = paths
+            .into_iter()
+            .map(|path| {
+                let Some(path) = path else { return -2 };
+                if !loading_persist
+                    && entries
+                        .iter()
+                        .take_while(|e| e.deadline_ms <= now)
+                        .any(|e| {
+                            path.starts_with(&e.path)
+                                && !(persist && path == e.path && e.deadline_ms == now)
+                        })
+                {
+                    return -2;
+                }
+                let Some(i) = entries.iter().position(|e| e.path == path) else {
+                    return -1;
+                };
+                if !persist {
+                    return entries[i].deadline_ms as i64;
+                }
+                write_key.get_or_insert_with(|| ctx.open_key_writable(key));
+                entries.remove(i);
+                1
+            })
+            .collect();
+        let next = entries.first().map(|e| e.deadline_ms);
+        if next != old {
+            active::set_next(ctx, key, next);
+        }
+        replies
+    }))
+}
+
+pub(crate) fn propagate_partial_persist(
+    ctx: &Context,
+    args: &[RedisString],
+    replies: &[i64],
+) -> RedisResult<()> {
+    fn propagate(
+        ctx: &Context,
+        args: &[*mut raw::RedisModuleString],
+        format: &CStr,
+    ) -> RedisResult<()> {
+        // SAFETY: the v argument references live Redis strings for the duration of this call.
+        let status = unsafe {
+            raw::RedisModule_Replicate.unwrap()(
+                ctx.get_raw(),
+                c"JSON.PERSIST".as_ptr(),
+                format.as_ptr(),
+                args.as_ptr(),
+                args.len(),
+            )
+        };
+        if status != raw::REDISMODULE_OK as c_int {
+            return Err(RedisError::Str("ERR could not propagate JSON.PERSIST"));
+        }
+        Ok(())
+    }
+    let mut argv: Vec<_> = args.iter().map(|a| a.inner).collect();
+    propagate(ctx, &argv, c"vA")?;
+    argv.truncate(2);
+    let count = ctx.create_string(replies.iter().filter(|&&r| r == 1).count().to_string());
+    argv.push(count.inner);
+    argv.extend(
+        args[3..]
+            .iter()
+            .zip(replies)
+            .filter_map(|(arg, &r)| (r == 1).then_some(arg.inner)),
+    );
+    propagate(ctx, &argv, c"vR")
 }
 
 fn valid_entries(entries: &[Entry]) -> bool {
