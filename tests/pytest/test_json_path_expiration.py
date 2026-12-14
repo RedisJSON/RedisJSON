@@ -191,7 +191,7 @@ def test_persist_survives_aof_reload_without_reviving_rejected_paths():
     env.skipOnVersionSmaller('8.6')
     env.expect('JSON.SET', 'doc', '$', '{"keep":1,"gone":2,"solo":3}').ok()
     # Do not compare against HFE yet: AOF replay can lose a successful HPERSIST.
-    # Uncomment the hash setup and assertions when the redis replay bug is fixed.
+    # Uncomment the hash setup and assertions when the RED-231601 is fixed.
     # env.cmd('HSET', 'hash', 'keep', 1, 'gone', 2, 'solo', 3)
     # env.expect('HPEXPIRE', 'hash', 1000, 'FIELDS', 2, 'keep', 'solo').equal([1, 1])
     # env.expect('HPEXPIRE', 'hash', 25, 'FIELDS', 1, 'gone').equal([1])
