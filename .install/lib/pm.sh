@@ -254,15 +254,18 @@ apk_install() {
 # brew exits non-zero when a formula is already installed/linked. We tolerate
 # that on rerun; real failures get caught later by the caller's feature
 # checks (compiler probes, `command -v`, ...).
+# HOMEBREW_NO_INSTALL_UPGRADE: keep formulae the host already has (e.g. the
+# CMake on GitHub runner images) instead of upgrading them. Homebrew no longer
+# builds Intel macOS bottles, so there every upgrade is a source build.
 brew_install() {
     [ "$#" -gt 0 ] || return 0
     if [ "$CHECK_DEPS" = 1 ]; then _check_pkgs "$@"; return 0; fi
-    if [ "$DRY_RUN" = 1 ]; then set -- $(_missing_only "$@"); [ "$#" -gt 0 ] || return 0; _run env HOMEBREW_NO_AUTO_UPDATE=1 brew install "$@"; return 0; fi
+    if [ "$DRY_RUN" = 1 ]; then set -- $(_missing_only "$@"); [ "$#" -gt 0 ] || return 0; _run env HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_UPGRADE=1 brew install "$@"; return 0; fi
     if ! command -v brew >/dev/null 2>&1; then
         echo "pm.sh: brew not installed; install from https://brew.sh" >&2
         exit 1
     fi
-    HOMEBREW_NO_AUTO_UPDATE=1 brew install "$@" || true
+    HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_UPGRADE=1 brew install "$@" || true
 }
 
 # ----------------------------------------------------------------------------

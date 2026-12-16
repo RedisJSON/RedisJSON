@@ -113,15 +113,19 @@ ALPINE_BASE="
 "
 
 # ----------------------------------------------------------------------------
-# macOS (homebrew). Apple clang already ships at /usr/bin/cc; we layer
-# llvm@18 on top via PATH (see os/macos.sh). Python is intentionally absent
+# macOS (homebrew). Apple clang already ships at /usr/bin/cc; when the host
+# has llvm@18 (the macos-15 runner images do), os/macos.sh puts it first on
+# PATH. llvm@18, lcov (coverage runs on Linux only), rsync (macOS ships one)
+# and clang-format (no macOS job uses it) are not installed here: Homebrew no
+# longer builds Intel macOS bottles, so each would be a source build there
+# (llvm@18 alone takes ~4 h). Python is intentionally absent
 # here — most Macs already have one and `brew install python@3.11` collides
 # with Apple's framework symlinks (see os/macos.sh's conditional install).
 # ----------------------------------------------------------------------------
 BREW_BASE="
     autoconf automake libtool
     make cmake
-    llvm@18 openssl@3 libffi bzip2 zlib
-    libev libevent clang-format
-    coreutils wget curl rsync jq lcov
+    openssl@3 libffi bzip2 zlib
+    libev libevent
+    coreutils wget curl jq
 "
