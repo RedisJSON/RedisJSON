@@ -127,24 +127,27 @@ pub fn cycle(ctx: &Context, hz: i32, sweep: impl Fn(&RedisString) -> RedisResult
             break;
         }
         let key = RedisString::create_from_slice(ctx.get_raw(), &key);
-        if flags.contains(ContextFlags::CLUSTER) {
+        let accessible = if flags.contains(ContextFlags::CLUSTER) {
             // SAFETY: both slot APIs are available on cluster servers supporting key metadata.
-            let accessible = unsafe {
+            unsafe {
                 let slot = raw::RedisModule_ClusterKeySlot.unwrap()(key.inner);
                 raw::RedisModule_ClusterCanAccessKeysInSlot.unwrap()(slot as i32) != 0
-            };
-            if !accessible {
-                super::refresh_index(ctx, &key);
-                break;
             }
-        }
-        let work = match sweep(&key) {
-            Ok(0) => {
-                super::refresh_index(ctx, &key);
-                1
+        } else {
+            true
+        };
+        let work = if accessible {
+            match sweep(&key) {
+                Ok(0) => {
+                    super::refresh_index(ctx, &key);
+                    1
+                }
+                Ok(paths) => paths,
+                Err(_) => break,
             }
-            Ok(paths) => paths,
-            Err(_) => break,
+        } else {
+            index().set(db, key.as_slice(), Some(now + 1));
+            1
         };
         remaining = remaining.saturating_sub(work);
         if remaining == 0 {

@@ -538,6 +538,34 @@ def test_active_expiration_deletes_an_untouched_key():
             conn.config_set(TIME_PERCENT, original)
 
 
+def test_active_expiration_skips_inaccessible_slot_and_retries_it():
+    env = _lazy_only_env()
+    if not env.isCluster() or env.shardsCount != 1:
+        env.skip()
+    env.skipOnVersionSmaller('8.6')
+    conn = env.getConnection()
+    blocked, accessible = '{blocked}:doc', '{accessible}:doc'
+    slot = conn.execute_command('CLUSTER', 'KEYSLOT', blocked)
+    _schedule(env, conn, blocked)
+    _schedule(env, conn, accessible)
+    coverage = conn.config_get('cluster-require-full-coverage')['cluster-require-full-coverage']
+    try:
+        conn.config_set('cluster-require-full-coverage', 'no')
+        conn.execute_command('CLUSTER', 'DELSLOTS', slot)
+        try:
+            conn.config_set(TIME_PERCENT, 5)
+            _wait_for_active_deletion(env, conn, accessible)
+        finally:
+            conn.config_set(TIME_PERCENT, 0)
+            conn.execute_command('CLUSTER', 'ADDSLOTS', slot)
+        env.assertEqual(conn.exists(blocked), 1)
+        conn.config_set(TIME_PERCENT, 5)
+        _wait_for_active_deletion(env, conn, blocked)
+    finally:
+        conn.config_set(TIME_PERCENT, 0)
+        conn.config_set('cluster-require-full-coverage', coverage)
+
+
 def test_active_expiration_resumes_in_each_db():
     env = _lazy_only_env()
     if env.isCluster():
