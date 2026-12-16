@@ -5,7 +5,7 @@ use redis_module::{
 };
 use std::borrow::Borrow;
 use std::collections::{HashMap, HashSet};
-use std::ffi::{c_char, c_int, c_void, CStr};
+use std::ffi::{c_char, c_int, c_void};
 use std::sync::atomic::{AtomicI32, Ordering};
 
 pub mod active;
@@ -442,7 +442,7 @@ pub(crate) fn deadlines(
 ) -> RedisResult<Vec<i64>> {
     let id = class_id()?;
     let now = now_ms();
-    let loading_persist = persist && ctx.get_flags().contains(ContextFlags::LOADING);
+    let replaying_persist = persist && ctx.get_flags().intersects(REPLAY);
     Ok(with_entries(ctx, key, id, |metadata| {
         let Some((entries, _read_key)) = metadata else {
             return paths
@@ -456,13 +456,12 @@ pub(crate) fn deadlines(
             .into_iter()
             .map(|path| {
                 let Some(path) = path else { return -2 };
-                if !loading_persist
+                if !replaying_persist
                     && entries
                         .iter()
                         .take_while(|e| e.deadline_ms <= now)
                         .any(|e| {
-                            path.starts_with(&e.path)
-                                && !(persist && path == e.path && e.deadline_ms == now)
+                            path.starts_with(&e.path) && !(path == e.path && e.deadline_ms == now)
                         })
                 {
                     return -2;
@@ -491,38 +490,19 @@ pub(crate) fn propagate_partial_persist(
     args: &[RedisString],
     replies: &[i64],
 ) -> RedisResult<()> {
-    fn propagate(
-        ctx: &Context,
-        args: &[*mut raw::RedisModuleString],
-        format: &CStr,
-    ) -> RedisResult<()> {
-        // SAFETY: the v argument references live Redis strings for the duration of this call.
-        let status = unsafe {
-            raw::RedisModule_Replicate.unwrap()(
-                ctx.get_raw(),
-                c"JSON.PERSIST".as_ptr(),
-                format.as_ptr(),
-                args.as_ptr(),
-                args.len(),
-            )
-        };
-        if status != raw::REDISMODULE_OK as c_int {
-            return Err(RedisError::Str("ERR could not propagate JSON.PERSIST"));
-        }
-        Ok(())
-    }
-    let mut argv: Vec<_> = args.iter().map(|a| a.inner).collect();
-    propagate(ctx, &argv, c"vA")?;
-    argv.truncate(2);
     let count = ctx.create_string(replies.iter().filter(|&&r| r == 1).count().to_string());
-    argv.push(count.inner);
+    let mut argv = vec![&args[0], &args[1], &count];
     argv.extend(
         args[3..]
             .iter()
             .zip(replies)
-            .filter_map(|(arg, &r)| (r == 1).then_some(arg.inner)),
+            .filter_map(|(arg, &r)| (r == 1).then_some(arg)),
     );
-    propagate(ctx, &argv, c"vR")
+    // SAFETY: the v argument references live Redis strings for the duration of this call.
+    if raw::replicate(ctx.get_raw(), "JSON.PERSIST", argv.as_slice()) != Status::Ok {
+        return Err(RedisError::Str("ERR could not propagate JSON.PERSIST"));
+    }
+    Ok(())
 }
 
 fn valid_entries(entries: &[Entry]) -> bool {

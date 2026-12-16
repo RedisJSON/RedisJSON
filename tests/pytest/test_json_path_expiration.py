@@ -156,30 +156,31 @@ def test_persist_replay_matches_hash_on_writable_replica():
         hfe = replica.execute_command('HPEXPIRETIME', 'hash', 'FIELDS', 1, 'local')
         env.assertEqual(hfe, [FUTURE])
         env.assertEqual(replica.execute_command('JSON.PEXPIRETIME', 'doc', 'PATHS', 1, '$.local'), hfe)
+        env.assertEqual(replica.execute_command(CMD, 'doc', 1, 'PATHS', 1, '$.shared'), [1])
+        env.assertEqual(replica.execute_command('HPEXPIREAT', 'hash', 1, 'FIELDS', 1, 'shared'), [1])
         hfe = primary.execute_command('HPERSIST', 'hash', 'FIELDS', 2, 'shared', 'local')
         env.assertEqual(hfe, [1, -2])
         env.assertEqual(primary.execute_command('JSON.PERSIST', 'doc', 'PATHS', 2, '$.shared', '$.local'), hfe)
         env.assertEqual(primary.execute_command('WAIT', 1, 10000), 1)
-        hfe = replica.execute_command('HPEXPIRETIME', 'hash', 'FIELDS', 2, 'shared', 'local')
-        env.assertEqual(hfe, [-1, -1])
-        env.assertEqual(replica.execute_command('JSON.PEXPIRETIME', 'doc', 'PATHS', 2, '$.shared', '$.local'), hfe)
+        env.assertEqual(replica.execute_command('JSON.PEXPIRETIME', 'doc', 'PATHS', 2, '$.shared', '$.local'), [-1, FUTURE])
+        env.assertEqual(replica.execute_command('HPEXPIRETIME', 'hash', 'FIELDS', 2, 'shared', 'local'), [-1, FUTURE])
         env.assertEqual(replica.execute_command(CMD, 'doc', 1, 'PATHS', 1, '$.local'), [1])
         env.assertEqual(replica.execute_command('HPEXPIREAT', 'hash', 1, 'FIELDS', 1, 'local'), [1])
         for jcmd, hcmd in [('JSON.PEXPIRETIME', 'HPEXPIRETIME'), ('JSON.PERSIST', 'HPERSIST')]:
             hfe = replica.execute_command(hcmd, 'hash', 'FIELDS', 1, 'local')
             env.assertEqual(hfe, [-2])
             env.assertEqual(replica.execute_command(jcmd, 'doc', 'PATHS', 1, '$.local'), hfe)
-        boundary = replica.execute_command('EVAL', """
+        now, *boundary = replica.execute_command('EVAL', """
             local t = redis.call('TIME')
             local now = t[1] * 1000 + math.floor(t[2] / 1000)
             redis.call('JSON.PEXPIREAT', KEYS[1], now, 'PATHS', 1, '$.shared')
             redis.call('HPEXPIREAT', KEYS[2], now, 'FIELDS', 1, 'shared')
-            return {redis.call('JSON.PEXPIRETIME', KEYS[1], 'PATHS', 1, '$.shared'),
+            return {now, redis.call('JSON.PEXPIRETIME', KEYS[1], 'PATHS', 1, '$.shared'),
                     redis.call('HPEXPIRETIME', KEYS[2], 'FIELDS', 1, 'shared'),
                     redis.call('JSON.PERSIST', KEYS[1], 'PATHS', 1, '$.shared'),
                     redis.call('HPERSIST', KEYS[2], 'FIELDS', 1, 'shared')}
         """, 2, 'doc', 'hash')
-        env.assertEqual(boundary, [[-2], [-2], [1], [1]])
+        env.assertEqual(boundary, [[now], [now], [1], [1]])
     finally:
         replica.config_set('replica-read-only', original)
 
@@ -190,32 +191,37 @@ def test_persist_survives_aof_reload_without_reviving_rejected_paths():
         env.skip()
     env.skipOnVersionSmaller('8.6')
     env.expect('JSON.SET', 'doc', '$', '{"keep":1,"gone":2,"solo":3}').ok()
-    # Do not compare against HFE yet: AOF replay can lose a successful HPERSIST.
-    # Uncomment the hash setup and assertions when the RED-231601 is fixed.
-    # env.cmd('HSET', 'hash', 'keep', 1, 'gone', 2, 'solo', 3)
-    # env.expect('HPEXPIRE', 'hash', 1000, 'FIELDS', 2, 'keep', 'solo').equal([1, 1])
-    # env.expect('HPEXPIRE', 'hash', 25, 'FIELDS', 1, 'gone').equal([1])
-    env.expect('EVAL', """
-        local t = redis.call('TIME')
-        local now = t[1] * 1000 + math.floor(t[2] / 1000)
-        redis.call('JSON.PEXPIREAT', KEYS[1], now + 1000, 'PATHS', 2, '$.keep', '$.solo')
-        return redis.call('JSON.PEXPIREAT', KEYS[1], now + 25, 'PATHS', 1, '$.gone')
-    """, 1, 'doc').equal([1])
-    env.expect('JSON.PERSIST', 'doc', 'PATHS', 1, '$.solo').equal([1])
-    # env.expect('HPERSIST', 'hash', 'FIELDS', 1, 'solo').equal([1])
-    sleep(0.05)
-    env.expect('JSON.PERSIST', 'doc', 'PATHS', 2, '$.keep', '$.gone').equal([1, -2])
-    # env.expect('HPERSIST', 'hash', 'FIELDS', 2, 'keep', 'gone').equal([1, -2])
-    env.expect('JSON.MGET', 'doc', '$.gone').equal(['[2]'])
-    sleep(1)
-    env.expect('DEBUG', 'LOADAOF').ok()
-    deadlines = env.cmd('JSON.PEXPIRETIME', 'doc', 'PATHS', 3, '$.solo', '$.keep', '$.gone')
-    env.assertEqual(deadlines, [-1, -1, -2])
-    env.expect('JSON.GET', 'doc', '$.keep').equal('[1]')
-    env.expect('JSON.GET', 'doc', '$.solo').equal('[3]')
-    env.expect('JSON.GET', 'doc', '$.gone').equal('[]')
-    # env.expect('HPEXPIRETIME', 'hash', 'FIELDS', 3, 'solo', 'keep', 'gone').equal(deadlines)
-    # env.expect('HMGET', 'hash', 'keep', 'solo', 'gone').equal(['1', '3', None])
+    env.expect('HSET', 'hash', 'keep', 1, 'gone', 2, 'solo', 3).equal(3)
+    env.expect('DEBUG', 'SET-ACTIVE-EXPIRE', 0).ok()
+    try:
+        env.expect('EVAL', """
+            local t = redis.call('TIME')
+            local now = t[1] * 1000 + math.floor(t[2] / 1000)
+            return {
+                redis.call('JSON.PEXPIREAT', KEYS[1], now + 1000, 'PATHS', 2, '$.keep', '$.solo'),
+                redis.call('HPEXPIREAT', KEYS[2], now + 1000, 'FIELDS', 2, 'keep', 'solo'),
+                redis.call('JSON.PEXPIREAT', KEYS[1], now + 25, 'PATHS', 1, '$.gone'),
+                redis.call('HPEXPIREAT', KEYS[2], now + 25, 'FIELDS', 1, 'gone')
+            }
+        """, 2, 'doc', 'hash').equal([[1, 1], [1, 1], [1], [1]])
+        env.expect('JSON.PERSIST', 'doc', 'PATHS', 1, '$.solo').equal([1])
+        env.expect('HPERSIST', 'hash', 'FIELDS', 1, 'solo').equal([1])
+        sleep(0.05)
+        env.expect('JSON.PERSIST', 'doc', 'PATHS', 2, '$.keep', '$.gone').equal([1, -2])
+        env.expect('HPERSIST', 'hash', 'FIELDS', 2, 'keep', 'gone').equal([1, -2])
+        env.expect('JSON.MGET', 'doc', '$.gone').equal(['[2]'])
+        env.expect('HLEN', 'hash').equal(3)
+        sleep(1)
+        env.expect('DEBUG', 'LOADAOF').ok()
+        deadlines = env.cmd('JSON.PEXPIRETIME', 'doc', 'PATHS', 3, '$.solo', '$.keep', '$.gone')
+        env.assertEqual(deadlines, [-1, -1, -2])
+        env.expect('HPEXPIRETIME', 'hash', 'FIELDS', 3, 'solo', 'keep', 'gone').equal(deadlines)
+        env.expect('JSON.GET', 'doc', '$.keep').equal('[1]')
+        env.expect('JSON.GET', 'doc', '$.solo').equal('[3]')
+        env.expect('JSON.GET', 'doc', '$.gone').equal('[]')
+        env.expect('HMGET', 'hash', 'keep', 'solo', 'gone').equal(['1', '3', None])
+    finally:
+        env.cmd('DEBUG', 'SET-ACTIVE-EXPIRE', 1)
 
 
 def test_past_deadline_deletes_immediately_in_request_order():
