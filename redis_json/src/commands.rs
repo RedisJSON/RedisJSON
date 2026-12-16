@@ -20,7 +20,7 @@ use crate::manager::{
     compile_readonly, err_invalid_path, err_invalid_path_or, err_projection_readonly, Manager,
     NumOp, ReadHolder, UpdateInfo, WriteHolder, ERR_RECURSION_LIMIT_EXCEEDED,
 };
-use crate::path_expiration::open_visible;
+use crate::path_expiration::open_key_read_view;
 use crate::redisjson::{Format, Path, ReplyFormat, SetOptions, JSON_ROOT_PATH};
 use ijson::FloatType;
 use json_path::select_value::{SelectValue, SelectValueType, ValueRef};
@@ -269,7 +269,7 @@ pub fn json_count_command_impl<M: Manager>(
     let path = Path::new(args.next_str()?);
     args.done()?;
     let query = compile_readonly(path.get_path())?;
-    let key = open_visible(&manager, ctx, &key)?;
+    let key = open_key_read_view(&manager, ctx, &key)?;
     let count = match key.get_value()? {
         Some(value) => json_path::count(query, value),
         None => 0,
@@ -663,7 +663,7 @@ fn json_read_command_impl<M: Manager, const PATHS: bool>(
         ));
     }
 
-    let key = open_visible(&manager, ctx, &key)?;
+    let key = open_key_read_view(&manager, ctx, &key)?;
     let value = match key.get_value()? {
         Some(doc) => KeyValue::new(doc).to_json::<PATHS>(paths, &format_options)?,
         None => RedisValue::Null,
@@ -1950,7 +1950,7 @@ pub fn json_mget_command_impl<M: Manager>(
         let results: RedisResult<Vec<_>> = keys
             .iter()
             .map(|key| {
-                open_visible(&manager, ctx, key).map_or(Ok(RedisValue::Null), |json_key| {
+                open_key_read_view(&manager, ctx, key).map_or(Ok(RedisValue::Null), |json_key| {
                     json_key.get_value().map_or(Ok(RedisValue::Null), |value| {
                         value.map_or(Ok(RedisValue::Null), |doc| {
                             let key_value = KeyValue::new(doc);
@@ -2018,7 +2018,7 @@ pub fn json_type_command_impl<M: Manager>(
     let key = args.next_arg()?;
     let path = parse_optional_path(args.next())?;
 
-    let key = open_visible(&manager, ctx, &key)?;
+    let key = open_key_read_view(&manager, ctx, &key)?;
 
     let value = if path.is_legacy() {
         json_type_legacy::<M>(&key, path.get_path())?
@@ -2787,7 +2787,7 @@ pub fn json_str_len_command_impl<M: Manager>(
     let key = args.next_arg()?;
     let path = parse_optional_path(args.next())?;
 
-    let key = open_visible(&manager, ctx, &key)?;
+    let key = open_key_read_view(&manager, ctx, &key)?;
 
     if path.is_legacy() {
         json_str_len_legacy::<M>(&key, path.get_path())
@@ -3089,7 +3089,7 @@ pub fn json_arr_index_command_impl<M: Manager>(
 
     args.done()?; // TODO: Add to other functions as well to terminate args list
 
-    let key = open_visible(&manager, ctx, &key)?;
+    let key = open_key_read_view(&manager, ctx, &key)?;
 
     let json_value: Value = serde_json::from_str(value)?;
 
@@ -3375,7 +3375,7 @@ pub fn json_arr_len_command_impl<M: Manager>(
     let key = args.next_arg()?;
     let path = parse_optional_path(args.next())?;
     let is_legacy = path.is_legacy();
-    let key = open_visible(&manager, ctx, &key)?;
+    let key = open_key_read_view(&manager, ctx, &key)?;
     let root = match key.get_value()? {
         Some(k) => k,
         None if is_legacy => {
@@ -3874,7 +3874,7 @@ pub fn json_obj_keys_command_impl<M: Manager>(
     let key = args.next_arg()?;
     let path = parse_optional_path(args.next())?;
 
-    let key = open_visible(&manager, ctx, &key)?;
+    let key = open_key_read_view(&manager, ctx, &key)?;
     if path.is_legacy() {
         json_obj_keys_legacy::<M>(&key, path.get_path())
     } else {
@@ -4277,7 +4277,7 @@ pub fn json_resp_command_impl<M: Manager>(
         Some(s) => Path::new(s.try_as_str()?),
     };
 
-    let key = open_visible(&manager, ctx, &key)?;
+    let key = open_key_read_view(&manager, ctx, &key)?;
     key.get_value()?.map_or(Ok(RedisValue::Null), |doc| {
         KeyValue::new(doc).resp_serialize(path)
     })

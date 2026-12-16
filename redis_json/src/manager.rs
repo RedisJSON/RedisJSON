@@ -243,7 +243,7 @@ pub trait Manager {
     where
         Self: Sized,
     {
-        crate::path_expiration::visible_object(self, value, paths)
+        crate::path_expiration::clone_without_members(self, value, paths)
     }
 
     /// Construct an object from unique fields, in the supplied order, taking ownership

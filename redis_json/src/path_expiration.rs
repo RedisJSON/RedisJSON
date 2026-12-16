@@ -10,6 +10,8 @@ use std::sync::atomic::{AtomicI32, Ordering};
 
 pub mod active;
 
+// Match redis HPEXPIREAT's 46-bit limit for absolute Unix timestamps in milliseconds.
+// See redis' SUBEXPIRE_MAX_ABS_TIME_MSEC definition.
 pub(crate) const MAX_TIMESTAMP: u64 = (1 << 46) - 1;
 const VERSION: c_int = 1;
 static CLASS: AtomicI32 = AtomicI32::new(-1);
@@ -251,7 +253,8 @@ pub fn sweep<M: Manager>(manager: &M, ctx: &Context, key: &RedisString) -> Redis
     Ok(result?.unwrap_or(0))
 }
 
-pub(crate) fn visible_object<M: Manager>(
+/// Clones the value, omitting the specified object-member paths without modifying the original.
+pub(crate) fn clone_without_members<M: Manager>(
     manager: &M,
     doc: &M::V,
     paths: &[&[String]],
@@ -269,7 +272,7 @@ pub(crate) fn visible_object<M: Manager>(
     for (name, value) in items {
         let child = match branches.get(name) {
             Some(tails) if tails.iter().any(|tail| tail.is_empty()) => continue,
-            Some(tails) => visible_object(manager, value.as_ref(), tails)?,
+            Some(tails) => clone_without_members(manager, value.as_ref(), tails)?,
             None => manager.clone_value(value.as_ref()),
         };
         fields.push((name.to_owned(), child));
@@ -291,7 +294,9 @@ impl<M: Manager> ReadHolder<M::V> for VisibleRead<M> {
     }
 }
 
-pub(crate) fn open_visible<M: Manager>(
+/// Opens a key for reading. On replicas outside replay or loading, hides expired
+/// members without modifying the stored document.
+pub(crate) fn open_key_read_view<M: Manager>(
     manager: &M,
     ctx: &Context,
     key: &RedisString,
