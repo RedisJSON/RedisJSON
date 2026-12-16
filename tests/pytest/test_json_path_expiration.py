@@ -708,12 +708,15 @@ def test_replica_reads_hide_expired_members_without_sweeping():
     primary = env.getConnection()
     replica = env.getSlaveConnection()
     key = 'replica-expiry'
+    hash_key = 'replica-expiry-hash'
     primary.execute_command('JSON.SET', key, '$', '{"obj":{"a.b":1,"keep":2}}')
+    primary.execute_command('HSET', hash_key, 'a.b', 1, 'keep', 2)
     env.assertEqual(primary.execute_command('WAIT', 1, 10000), 1)
     original = replica.config_get('replica-read-only')['replica-read-only']
     replica.config_set('replica-read-only', 'no')
     try:
-        env.assertEqual(replica.execute_command(CMD, key, 0, 'PATHS', 1, "$.obj['a.b']"), [1])
+        env.assertEqual(replica.execute_command(CMD, key, 1, 'PATHS', 1, "$.obj['a.b']"), [1])
+        env.assertEqual(replica.execute_command('HPEXPIREAT', hash_key, 1, 'FIELDS', 1, 'a.b'), [1])
         payload = replica.execute_command('DUMP', key, NEVER_DECODE=True)
         for read_only in ('no', 'yes'):
             replica.config_set('replica-read-only', read_only)
@@ -724,8 +727,12 @@ def test_replica_reads_hide_expired_members_without_sweeping():
             env.assertEqual(replica.execute_command('JSON.COUNT', key, "$.obj['a.b']"), 0)
             env.assertEqual(replica.execute_command('JSON.COUNT', key, '$.obj.*'), 1)
             env.assertEqual(replica.execute_command('JSON.PATH', key, "$.obj['a.b']"), '[]')
-            env.assertEqual(replica.execute_command('JSON.OBJKEYS', key, '.obj'), ['keep'])
-            env.assertEqual(replica.execute_command('JSON.OBJLEN', key, '.obj'), 2)
+            hkeys = replica.execute_command('HKEYS', hash_key)
+            hlen = replica.execute_command('HLEN', hash_key)
+            env.assertEqual(hkeys, ['keep'])
+            env.assertEqual(hlen, 2)
+            env.assertEqual(replica.execute_command('JSON.OBJKEYS', key, '.obj'), hkeys)
+            env.assertEqual(replica.execute_command('JSON.OBJLEN', key, '.obj'), hlen)
             env.assertEqual(replica.execute_command('DUMP', key, NEVER_DECODE=True), payload)
         replica.config_set('replica-read-only', 'no')
         env.assertEqual(replica.execute_command(CMD, key, 0, 'PATHS', 1, '$.obj'), [1])
