@@ -218,7 +218,8 @@ pub fn sweep<M: Manager>(manager: &M, ctx: &Context, key: &RedisString) -> Redis
     if id < 0 || ctx.get_flags().intersects(ContextFlags::SLAVE | REPLAY) {
         return Ok(0);
     }
-    let result = with_due_entries(ctx, key, id, |entries, now, read_key| {
+    let mut empty_key = None;
+    let result = with_due_entries(ctx, key, id, |entries, now, _read_key| {
         let mut holder = manager.open_key_write(ctx, key.safe_clone(ctx))?;
         let mut deleted = HashSet::new();
         let result = sweep_due(entries, now, |path| {
@@ -233,8 +234,7 @@ pub fn sweep<M: Manager>(manager: &M, ctx: &Context, key: &RedisString) -> Redis
                 .get_value()?
                 .is_some_and(|v| v.is_empty() == Some(true))
             {
-                drop(read_key);
-                holder.delete()?;
+                empty_key = Some(holder);
             } else {
                 entries.retain(|entry| {
                     !(1..entry.path.len()).any(|n| deleted.contains(&entry.path[..n]))
@@ -244,7 +244,9 @@ pub fn sweep<M: Manager>(manager: &M, ctx: &Context, key: &RedisString) -> Redis
         result
     });
     if !matches!(result, Ok(None)) {
+        let delete_result = empty_key.map_or(Ok(()), |mut holder| holder.delete());
         refresh_index(ctx, key);
+        delete_result?;
     }
     Ok(result?.unwrap_or(0))
 }
