@@ -1861,7 +1861,16 @@ pub fn json_del_command_impl<M: Manager>(
     let mut redis_key = manager.open_key_write(ctx, key.safe_clone(ctx))?;
     let deleted = if let Some(doc) = redis_key.get_value()? {
         if path != JSON_ROOT_PATH {
-            let mut paths = find_paths(path.get_path(), doc, |_| true)?;
+            let query = compile_readonly(path.get_path())?;
+            let mut paths = find_paths_compiled(query.clone(), doc, |_| true);
+            if paths.is_empty() {
+                if root_key_chain(query)?
+                    .is_some_and(|path| crate::path_expiration::forget_deadline(ctx, &key, &path))
+                {
+                    manager.apply_changes(ctx);
+                }
+                return Ok(RedisValue::Integer(0));
+            }
             prepare_paths_for_updating(&mut paths);
             crate::path_expiration::delete_paths::<M>(ctx, &key, &mut redis_key, paths)?
         } else {

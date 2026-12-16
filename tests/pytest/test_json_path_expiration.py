@@ -308,13 +308,35 @@ def test_json_del_forgets_only_deadlines_in_deleted_subtrees():
     env.expect(CMD, 'doc', FUTURE, 'NX', 'PATHS', 1, "$['a.b']").equal([1])
 
 
+def test_json_del_missing_literal_forgets_only_its_exact_deadline():
+    env = _lazy_only_env()
+    env.skipOnVersionSmaller('8.6')
+    env.expect('JSON.SET', 'doc', '$', '{"user":{"name":1}}').ok()
+    paths = ['$.user', '$.user.name']
+    env.expect(CMD, 'doc', FUTURE, 'PATHS', 2, *paths).equal([1, 1])
+    env.expect('JSON.SET', 'doc', '$', '{}').ok()
+    if env.useSlaves and not env.isCluster():
+        env.expect('WAIT', 1, 10000).equal(1)
+    env.expect('JSON.DEL', 'doc', '$..name').equal(0)
+    env.expect('JSON.DEL', 'doc', '.user').equal(0)
+    env.expect('EXISTS', 'doc').equal(1)
+    env.expect('JSON.SET', 'doc', '$.user', '{"name":2}').ok()
+    if env.useAof and not env.isCluster():
+        env.expect('DEBUG', 'LOADAOF').ok()
+    env.expect('JSON.PEXPIRETIME', 'doc', 'PATHS', 2, *paths).equal([-1, FUTURE])
+    if env.useSlaves and not env.isCluster():
+        env.expect('WAIT', 1, 10000).equal(1)
+        replica = env.getSlaveConnection()
+        env.assertEqual(replica.execute_command('JSON.PEXPIRETIME', 'doc', 'PATHS', 2, *paths), [-1, FUTURE])
+
+
 def test_json_del_does_not_confuse_array_indices_with_member_deadlines():
     env = Env(decodeResponses=True)
     env.skipOnVersionSmaller('8.6')
     env.expect('JSON.SET', 'doc', '$', '{"a":{"0":1}}').ok()
     env.expect(CMD, 'doc', FUTURE, 'PATHS', 1, "$.a['0']").equal([1])
     env.expect('JSON.SET', 'doc', '$.a', '[2]').ok()
-    env.expect('JSON.DEL', 'doc', "$.a['0']").equal(0)
+    env.expect('JSON.DEL', 'doc', '$.a[1]').equal(0)
     env.expect('JSON.DEL', 'doc', '$.a[0]').equal(1)
     env.expect('JSON.SET', 'doc', '$.a', '{"0":3}').ok()
     env.expect(CMD, 'doc', FUTURE, 'XX', 'PATHS', 1, "$.a['0']").equal([1])
@@ -815,7 +837,27 @@ def test_past_deadline_replays_deletions_not_the_assignment():
         replica.config_set('replica-read-only', original)
 
 
-def test_lazy_deletion_replicates_only_actual_member_removals():
+def test_swept_missing_member_stays_visible_when_recreated():
+    env = _lazy_only_env()
+    env.skipOnVersionSmaller('8.6')
+    conn = env.getClusterConnectionIfNeeded()
+    env.expect('JSON.SET', 'doc', '$', '{"user":{"name":1}}').ok()
+    env.expect(CMD, 'doc', FUTURE, 'PATHS', 1, '$.user.name').equal([1])
+    _expire_soon(env, 'doc', '$.user', conn=conn)
+    if env.useSlaves and not env.isCluster():
+        env.expect('WAIT', 1, 10000).equal(1)
+    env.expect('JSON.MSET', 'doc', '$', '{}').ok()
+    env.expect('JSON.SET', 'doc', '$.user', '{"name":2}').ok()
+    if env.useAof and not env.isCluster():
+        env.expect('DEBUG', 'LOADAOF').ok()
+    if env.useSlaves and not env.isCluster():
+        env.expect('WAIT', 1, 10000).equal(1)
+        conn = env.getSlaveConnection()
+    env.assertEqual(conn.execute_command('JSON.GET', 'doc', '$.user.name'), '[2]')
+    env.assertEqual(conn.execute_command('JSON.PEXPIRETIME', 'doc', 'PATHS', 2, '$.user', '$.user.name'), [-1, FUTURE])
+
+
+def test_lazy_deletion_replicates_missing_members_to_writable_replica():
     env = _lazy_only_env()
     if not env.useSlaves or env.isCluster():
         env.skip()
@@ -831,10 +873,11 @@ def test_lazy_deletion_replicates_only_actual_member_removals():
     replica.config_set('replica-read-only', 'no')
     try:
         replica.execute_command('JSON.SET', key, '$.stale', '3')
+        replica.execute_command('JSON.SET', key, '$.keep', '5')
         env.assertEqual(replica.execute_command(CMD, key, FUTURE, 'XX', 'PATHS', 2, path, '$.stale'), [1, 1])
         env.assertEqual(primary.execute_command('JSON.GET', key), None)
         env.assertEqual(primary.execute_command('WAIT', 1, 10000), 1)
-        env.assertEqual(replica.execute_command('JSON.GET', key), '{"stale":3}')
+        env.assertEqual(replica.execute_command('JSON.GET', key), '{"keep":5}')
         replica.execute_command('JSON.SET', key, path, '4')
         env.assertEqual(replica.execute_command(CMD, key, FUTURE, 'XX', 'PATHS', 1, path), [0])
     finally:

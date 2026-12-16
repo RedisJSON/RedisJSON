@@ -152,6 +152,22 @@ fn with_due_entries<T>(
     })
 }
 
+pub(crate) fn forget_deadline(ctx: &Context, key: &RedisString, path: &[String]) -> bool {
+    with_entries(ctx, key, CLASS.load(Ordering::Relaxed), |metadata| {
+        let Some((entries, _read_key)) = metadata else {
+            return false;
+        };
+        let Some(i) = entries.iter().position(|entry| entry.path == path) else {
+            return false;
+        };
+        entries.remove(i);
+        if i == 0 {
+            active::set_next(ctx, key, entries.first().map(|entry| entry.deadline_ms));
+        }
+        true
+    })
+}
+
 pub(crate) fn delete_paths<M: Manager>(
     ctx: &Context,
     key: &RedisString,
@@ -227,9 +243,8 @@ pub fn sweep<M: Manager>(manager: &M, ctx: &Context, key: &RedisString) -> Redis
         let result = sweep_due(entries, now, |path| {
             if holder.delete_member_path(path)? {
                 deleted.insert(path.to_vec());
-                propagate_deletion(ctx, key, path)?;
             }
-            Ok(())
+            propagate_deletion(ctx, key, path)
         });
         if !deleted.is_empty() {
             if holder
