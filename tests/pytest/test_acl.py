@@ -16,6 +16,7 @@ def test_acl_json_commands(env):
         'json.nummultby', 'json.numpowby', 'json.strappend', 'json.strlen', 'json.arrappend', 'json.arrindex',
         'json.arrinsert', 'json.arrlen', 'json.arrpop', 'json.arrtrim', 'json.objkeys', 'json.objlen', 'json.clear',
         'json.debug', 'json.forget', 'json.resp', 'json.merge', 'json.count', 'json.path', 'json.copy',
+        'json.pexpireat', 'json.pexpiretime', 'json.persist',
     ]
 
     # Use a set since the order of the response is not consistent.
@@ -45,7 +46,7 @@ def test_acl_non_default_user(env):
 
     READ_JSON_COMMANDS = [
         'json.get', 'json.type', 'json.strlen', 'json.arrlen', 'json.objlen',
-        'json.debug', 'json.arrindex', 'json.objkeys', 'json.count', 'json.path',
+        'json.debug', 'json.arrindex', 'json.objkeys', 'json.count', 'json.path', 'json.pexpiretime',
     ]
 
     # `testusr` should now be able to run `read` commands like `json.get'
@@ -64,7 +65,7 @@ def test_acl_non_default_user(env):
 
     WRITE_JSON_COMMANDS = [
         'json.copy', 'json.del', 'json.set', 'json.merge', 'json.clear', 'json.forget', 'json.strappend',
-        'json.arrappend', 'json.arrinsert', 'json.arrpop', 'json.arrtrim',
+        'json.arrappend', 'json.arrinsert', 'json.arrpop', 'json.arrtrim', 'json.pexpireat', 'json.persist',
     ]
 
     # `testusr` should now be able to run `write` commands

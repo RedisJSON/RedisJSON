@@ -20,6 +20,7 @@ use crate::manager::{
     compile_readonly, err_invalid_path, err_invalid_path_or, err_projection_readonly, Manager,
     NumOp, ReadHolder, UpdateInfo, WriteHolder, ERR_RECURSION_LIMIT_EXCEEDED,
 };
+use crate::path_expiration::open_key_read_view;
 use crate::redisjson::{Format, Path, ReplyFormat, SetOptions, JSON_ROOT_PATH};
 use ijson::FloatType;
 use json_path::select_value::{SelectValue, SelectValueType, ValueRef};
@@ -268,7 +269,7 @@ pub fn json_count_command_impl<M: Manager>(
     let path = Path::new(args.next_str()?);
     args.done()?;
     let query = compile_readonly(path.get_path())?;
-    let key = manager.open_key_read(ctx, &key)?;
+    let key = open_key_read_view(&manager, ctx, &key)?;
     let count = match key.get_value()? {
         Some(value) => json_path::count(query, value),
         None => 0,
@@ -381,6 +382,209 @@ macro_rules! json_path_command {
     };
 }
 
+#[macro_export]
+#[rustfmt::skip]
+macro_rules! json_pexpireat_command {
+    ($item:item) => {
+        #[::redis_module_macros::command({
+            name: "json.pexpireat",
+            flags: [Write, DenyOOM],
+            acl_categories: [Write, Single("json")],
+            arity: -6,
+            since: "99.99.99",
+            summary: "Set expiry for JSON path using an absolute Unix timestamp (milliseconds)",
+            key_spec: [{
+                flags: [ReadWrite, Update],
+                begin_search: Index({ index: 1 }),
+                find_keys: Range({ last_key: 0, steps: 1, limit: 0 }),
+            }],
+            args: [
+                { name: "key", arg_type: Key, key_spec_index: 0 },
+                { name: "unix-time-milliseconds", arg_type: UnixTime },
+                {
+                    name: "condition", arg_type: OneOf, flags: [Optional],
+                    subargs: [
+                        { name: "nx", arg_type: PureToken, token: "NX" },
+                        { name: "xx", arg_type: PureToken, token: "XX" },
+                        { name: "gt", arg_type: PureToken, token: "GT" },
+                        { name: "lt", arg_type: PureToken, token: "LT" },
+                    ]
+                },
+                {
+                    name: "paths", arg_type: Block, token: "PATHS",
+                    subargs: [
+                        { name: "numpaths", arg_type: Integer },
+                        { name: "path", arg_type: String, flags: [Multiple] },
+                    ]
+                },
+            ]
+        })]
+        $item
+    };
+}
+
+fn parse_expiration_paths<'a>(
+    args: &mut impl ExactSizeIterator<Item = &'a RedisString>,
+    doc: Option<&impl SelectValue>,
+    paths: &mut Vec<Option<Vec<String>>>,
+) -> RedisResult<()> {
+    if !paths.is_empty() {
+        return Err(RedisError::Str(
+            "ERR PATHS keyword specified multiple times",
+        ));
+    }
+    let count = args.next().ok_or(RedisError::WrongArity)?.parse_integer()?;
+    if !(1..=i64::from(i32::MAX)).contains(&count) {
+        return Err(RedisError::Str("ERR invalid number of paths"));
+    }
+    if count as usize > args.len() {
+        return Err(RedisError::WrongArity);
+    }
+    for arg in args.take(count as usize) {
+        let path = Path::new(arg.try_as_str()?);
+        let query = compile(path.get_path())?;
+        // Array indexes and slices shift after deletion/expiration and therefore are not idempotent:
+        // repeating the same deletion can remove other elements. We reject such paths to avoid confusion.
+        // Idempotent wildcards and content filters may be supported later (note: not all filters stay idempotent).
+        // Like an invalid HPEXPIREAT argument, an unsupported selector rejects the whole command
+        // before any expiry is recorded; only a valid path with no match gets -2.
+        let members = root_key_chain(query)?.ok_or(RedisError::Str(
+            "ERR path expiration requires a non-empty chain of object member names",
+        ))?;
+        paths.push(
+            doc.is_some_and(|doc| crate::manager::member_exists(doc, &members))
+                .then_some(members),
+        );
+    }
+    Ok(())
+}
+
+pub fn json_pexpireat_command_impl<M: Manager>(
+    manager: M,
+    ctx: &Context,
+    args: Vec<RedisString>,
+) -> RedisResult {
+    use crate::path_expiration::{self, Condition};
+
+    if args.len() < 6 {
+        return Err(RedisError::WrongArity);
+    }
+    let key = &args[1];
+    let timestamp = args[2].parse_integer()?;
+    if !(0..=path_expiration::MAX_TIMESTAMP as i64).contains(&timestamp) {
+        return Err(RedisError::Str("ERR invalid expire time"));
+    }
+
+    let holder = manager.open_key_read(ctx, key)?;
+    let doc = holder.get_value()?;
+    let mut paths = Vec::new();
+    let mut condition = None;
+    let mut options = args[3..].iter();
+    let mut count_index = 0;
+    while let Some(arg) = options.next() {
+        let token = arg.try_as_str()?;
+        if token.eq_ignore_ascii_case("PATHS") {
+            count_index = args.len() - options.len();
+            parse_expiration_paths(&mut options, doc, &mut paths)?;
+        } else if let Some(flag) = Condition::parse(token) {
+            if condition.is_some_and(|prev| prev != flag) {
+                return Err(RedisError::Str("ERR multiple condition flags specified"));
+            }
+            condition = Some(flag);
+        } else {
+            return Err(RedisError::Str("ERR syntax error"));
+        }
+    }
+    if paths.is_empty() {
+        return Err(RedisError::Str("ERR missing PATHS argument"));
+    }
+    drop(holder);
+    let replies = path_expiration::apply(&manager, ctx, key, paths, timestamp as u64, condition)?;
+    let accepted = replies.iter().filter(|&&reply| reply == 1).count();
+    if accepted == replies.len() {
+        manager.apply_changes(ctx);
+    } else if accepted != 0 {
+        let count = ctx.create_string(accepted.to_string());
+        let (selectors, suffix) = args[count_index + 1..].split_at(replies.len());
+        let mut replay: Vec<_> = args[1..count_index].iter().collect();
+        replay.push(&count);
+        replay.extend(
+            selectors
+                .iter()
+                .zip(&replies)
+                .filter_map(|(path, &reply)| (reply == 1).then_some(path)),
+        );
+        replay.extend(suffix);
+        if redis_module::raw::replicate(ctx.get_raw(), "JSON.PEXPIREAT", replay.as_slice())
+            != redis_module::Status::Ok
+        {
+            return Err(RedisError::Str(
+                "ERR could not propagate JSON path deadlines",
+            ));
+        }
+    }
+    Ok(replies.into())
+}
+
+#[macro_export]
+macro_rules! json_deadline_command {
+    ($name:literal, $summary:literal, $flag:ident, $acl:ident, [$($key_flag:ident),+], $item:item) => {
+        #[::redis_module_macros::command({
+            name: $name,
+            summary: $summary,
+            flags: [$flag],
+            acl_categories: [$acl, Single("json")],
+            arity: -5,
+            since: "99.99.99",
+            key_spec: [{
+                flags: [$($key_flag),+],
+                begin_search: Index({ index: 1 }),
+                find_keys: Range({ last_key: 0, steps: 1, limit: 0 }),
+            }],
+            args: [
+                { name: "key", arg_type: Key, key_spec_index: 0 },
+                { name: "paths", arg_type: Block, token: "PATHS", subargs: [
+                    { name: "numpaths", arg_type: Integer },
+                    { name: "path", arg_type: String, flags: [Multiple] },
+                ] },
+            ]
+        })]
+        $item
+    };
+}
+
+pub fn json_deadline_command_impl<M: Manager, const PERSIST: bool>(
+    manager: M,
+    ctx: &Context,
+    args: Vec<RedisString>,
+) -> RedisResult {
+    if args.len() < 5 {
+        return Err(RedisError::WrongArity);
+    }
+    let key = &args[1];
+    let holder = manager.open_key_read(ctx, key)?;
+    let doc = holder.get_value()?;
+    if !args[2].try_as_str()?.eq_ignore_ascii_case("PATHS") {
+        return Err(RedisError::Str("ERR expected PATHS"));
+    }
+    let mut options = args[3..].iter();
+    let mut paths = Vec::new();
+    parse_expiration_paths(&mut options, doc, &mut paths)?;
+    if options.len() != 0 {
+        return Err(RedisError::WrongArity);
+    }
+    drop(holder);
+    let replies = crate::path_expiration::deadlines(ctx, key, paths, PERSIST)?;
+    if PERSIST && replies.contains(&1) {
+        if replies.iter().all(|&r| r == 1) {
+            manager.apply_changes(ctx);
+        } else {
+            crate::path_expiration::propagate_partial_persist(ctx, &args[1..], &replies)?;
+        }
+    }
+    Ok(replies.into())
+}
+
 pub fn json_get_command_impl<M: Manager>(
     manager: M,
     ctx: &Context,
@@ -459,7 +663,7 @@ fn json_read_command_impl<M: Manager, const PATHS: bool>(
         ));
     }
 
-    let key = manager.open_key_read(ctx, &key)?;
+    let key = open_key_read_view(&manager, ctx, &key)?;
     let value = match key.get_value()? {
         Some(doc) => KeyValue::new(doc).to_json::<PATHS>(paths, &format_options)?,
         None => RedisValue::Null,
@@ -541,6 +745,10 @@ pub fn json_copy_command_impl<M: Manager>(
         return Err(err_projection_readonly());
     }
     let same_key = source_key == destination_key;
+    crate::path_expiration::sweep(&manager, ctx, &source_key)?;
+    if !same_key {
+        crate::path_expiration::sweep(&manager, ctx, &destination_key)?;
+    }
     // Detach the selected value and close the source handle before opening a
     // writable handle: the destination may replace the source or an ancestor.
     let (value, source_location) = {
@@ -1650,14 +1858,21 @@ pub fn json_del_command_impl<M: Manager>(
         Some(s) => Path::new(s.try_as_str()?),
     };
 
-    let mut redis_key = manager.open_key_write(ctx, key)?;
+    let mut redis_key = manager.open_key_write(ctx, key.safe_clone(ctx))?;
     let deleted = if let Some(doc) = redis_key.get_value()? {
         if path != JSON_ROOT_PATH {
-            let mut paths = find_paths(path.get_path(), doc, |_| true)?;
+            let query = compile_readonly(path.get_path())?;
+            let mut paths = find_paths_compiled(query.clone(), doc, |_| true);
+            if paths.is_empty() {
+                if root_key_chain(query)?
+                    .is_some_and(|path| crate::path_expiration::forget_deadline(ctx, &key, &path))
+                {
+                    manager.apply_changes(ctx);
+                }
+                return Ok(RedisValue::Integer(0));
+            }
             prepare_paths_for_updating(&mut paths);
-            paths
-                .into_iter()
-                .try_fold(0, |acc, p| redis_key.delete_path(p).map(|v| acc + v as i64))?
+            crate::path_expiration::delete_paths::<M>(ctx, &key, &mut redis_key, paths)?
         } else {
             1
         }
@@ -1744,21 +1959,19 @@ pub fn json_mget_command_impl<M: Manager>(
         let results: RedisResult<Vec<_>> = keys
             .iter()
             .map(|key| {
-                manager
-                    .open_key_read(ctx, key)
-                    .map_or(Ok(RedisValue::Null), |json_key| {
-                        json_key.get_value().map_or(Ok(RedisValue::Null), |value| {
-                            value.map_or(Ok(RedisValue::Null), |doc| {
-                                let key_value = KeyValue::new(doc);
-                                let res = if !path.is_legacy() {
-                                    key_value.to_string_multi(path.get_path(), &format_options)
-                                } else {
-                                    key_value.to_string_single(path.get_path(), &format_options)
-                                };
-                                Ok(res.map_or(RedisValue::Null, |v| v.into()))
-                            })
+                open_key_read_view(&manager, ctx, key).map_or(Ok(RedisValue::Null), |json_key| {
+                    json_key.get_value().map_or(Ok(RedisValue::Null), |value| {
+                        value.map_or(Ok(RedisValue::Null), |doc| {
+                            let key_value = KeyValue::new(doc);
+                            let res = if !path.is_legacy() {
+                                key_value.to_string_multi(path.get_path(), &format_options)
+                            } else {
+                                key_value.to_string_single(path.get_path(), &format_options)
+                            };
+                            Ok(res.map_or(RedisValue::Null, |v| v.into()))
                         })
                     })
+                })
             })
             .collect();
 
@@ -1814,7 +2027,7 @@ pub fn json_type_command_impl<M: Manager>(
     let key = args.next_arg()?;
     let path = parse_optional_path(args.next())?;
 
-    let key = manager.open_key_read(ctx, &key)?;
+    let key = open_key_read_view(&manager, ctx, &key)?;
 
     let value = if path.is_legacy() {
         json_type_legacy::<M>(&key, path.get_path())?
@@ -1830,7 +2043,7 @@ pub fn json_type_command_impl<M: Manager>(
     }
 }
 
-pub fn json_type_impl<M: Manager>(redis_key: &M::ReadHolder, path: &str) -> RedisResult {
+pub fn json_type_impl<M: Manager>(redis_key: &impl ReadHolder<M::V>, path: &str) -> RedisResult {
     let root = redis_key.get_value()?;
     let value = match root {
         Some(root) => KeyValue::new(root)
@@ -1844,7 +2057,7 @@ pub fn json_type_impl<M: Manager>(redis_key: &M::ReadHolder, path: &str) -> Redi
     Ok(value)
 }
 
-fn json_type_legacy<M: Manager>(redis_key: &M::ReadHolder, path: &str) -> RedisResult {
+fn json_type_legacy<M: Manager>(redis_key: &impl ReadHolder<M::V>, path: &str) -> RedisResult {
     // A legacy path that normalizes to a projection (e.g. `a + 1` -> `$.a + 1`) addresses no
     // node; reject it explicitly instead of letting the lenient `map_or(Null)` swallow the
     // projection error into a silent nil.
@@ -2583,7 +2796,7 @@ pub fn json_str_len_command_impl<M: Manager>(
     let key = args.next_arg()?;
     let path = parse_optional_path(args.next())?;
 
-    let key = manager.open_key_read(ctx, &key)?;
+    let key = open_key_read_view(&manager, ctx, &key)?;
 
     if path.is_legacy() {
         json_str_len_legacy::<M>(&key, path.get_path())
@@ -2593,7 +2806,7 @@ pub fn json_str_len_command_impl<M: Manager>(
 }
 
 fn json_str_len_impl<M: Manager>(
-    redis_key: &M::ReadHolder,
+    redis_key: &impl ReadHolder<M::V>,
     ctx: &Context,
     path: &str,
 ) -> RedisResult {
@@ -2615,7 +2828,7 @@ fn json_str_len_impl<M: Manager>(
     Ok(res.into())
 }
 
-fn json_str_len_legacy<M: Manager>(redis_key: &M::ReadHolder, path: &str) -> RedisResult {
+fn json_str_len_legacy<M: Manager>(redis_key: &impl ReadHolder<M::V>, path: &str) -> RedisResult {
     match redis_key.get_value()? {
         Some(doc) => Ok(RedisValue::Integer(KeyValue::new(doc).str_len(path)? as i64)),
         None => Ok(RedisValue::Null),
@@ -2885,7 +3098,7 @@ pub fn json_arr_index_command_impl<M: Manager>(
 
     args.done()?; // TODO: Add to other functions as well to terminate args list
 
-    let key = manager.open_key_read(ctx, &key)?;
+    let key = open_key_read_view(&manager, ctx, &key)?;
 
     let json_value: Value = serde_json::from_str(value)?;
 
@@ -3171,7 +3384,7 @@ pub fn json_arr_len_command_impl<M: Manager>(
     let key = args.next_arg()?;
     let path = parse_optional_path(args.next())?;
     let is_legacy = path.is_legacy();
-    let key = manager.open_key_read(ctx, &key)?;
+    let key = open_key_read_view(&manager, ctx, &key)?;
     let root = match key.get_value()? {
         Some(k) => k,
         None if is_legacy => {
@@ -3670,15 +3883,15 @@ pub fn json_obj_keys_command_impl<M: Manager>(
     let key = args.next_arg()?;
     let path = parse_optional_path(args.next())?;
 
-    let mut key = manager.open_key_read(ctx, &key)?;
+    let key = open_key_read_view(&manager, ctx, &key)?;
     if path.is_legacy() {
-        json_obj_keys_legacy::<M>(&mut key, path.get_path())
+        json_obj_keys_legacy::<M>(&key, path.get_path())
     } else {
-        json_obj_keys_impl::<M>(&mut key, path.get_path())
+        json_obj_keys_impl::<M>(&key, path.get_path())
     }
 }
 
-fn json_obj_keys_impl<M: Manager>(redis_key: &mut M::ReadHolder, path: &str) -> RedisResult {
+fn json_obj_keys_impl<M: Manager>(redis_key: &impl ReadHolder<M::V>, path: &str) -> RedisResult {
     let root = redis_key
         .get_value()?
         .ok_or_else(RedisError::nonexistent_key)?;
@@ -3697,7 +3910,7 @@ fn json_obj_keys_impl<M: Manager>(redis_key: &mut M::ReadHolder, path: &str) -> 
     Ok(res)
 }
 
-fn json_obj_keys_legacy<M: Manager>(redis_key: &mut M::ReadHolder, path: &str) -> RedisResult {
+fn json_obj_keys_legacy<M: Manager>(redis_key: &impl ReadHolder<M::V>, path: &str) -> RedisResult {
     // Reject a legacy-normalized projection rather than swallowing the error to nil (see
     // `json_type_legacy`).
     if compile(path).is_ok_and(|q| q.is_projection()) {
@@ -3982,6 +4195,7 @@ pub fn json_debug_command_impl<M: Manager>(
     match args.next_str()?.to_uppercase().as_str() {
         "MEMORY" => {
             let key = args.next_arg()?;
+            crate::path_expiration::sweep(&manager, ctx, &key)?;
             let path = parse_optional_path(args.next())?;
 
             let key = manager.open_key_read(ctx, &key)?;
@@ -4072,7 +4286,7 @@ pub fn json_resp_command_impl<M: Manager>(
         Some(s) => Path::new(s.try_as_str()?),
     };
 
-    let key = manager.open_key_read(ctx, &key)?;
+    let key = open_key_read_view(&manager, ctx, &key)?;
     key.get_value()?.map_or(Ok(RedisValue::Null), |doc| {
         KeyValue::new(doc).resp_serialize(path)
     })
