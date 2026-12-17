@@ -1787,6 +1787,25 @@ mod tests {
     }
 
     #[test]
+    fn generic_clone_without_members_filters_only_requested_object_members() {
+        let original = r#"{"obj":{"a.b":1,"a":{"b":2},"drop":3},"arr":[4]}"#;
+        let doc: IValue = serde_json::from_str(original).unwrap();
+        let visible = crate::path_expiration::clone_without_members(
+            &manager(),
+            &doc,
+            &[
+                &keys(&["obj", "a.b"]),
+                &keys(&["obj", "drop"]),
+                &keys(&["arr", "0"]),
+            ],
+        )
+        .unwrap();
+        let expected: IValue = serde_json::from_str(r#"{"obj":{"a":{"b":2}},"arr":[4]}"#).unwrap();
+        assert_eq!(visible, expected);
+        assert_eq!(serde_json::to_string(&doc).unwrap(), original);
+    }
+
+    #[test]
     fn nest_in_objects_returns_the_value_when_there_are_no_keys() {
         let value: IValue = serde_json::from_str("5").unwrap();
         let nested = nest_in_objects(&manager(), &[], value.clone()).unwrap();
