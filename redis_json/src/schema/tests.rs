@@ -42,13 +42,13 @@ fn reuse_schema_for_root_and_subtree() {
     assert_eq!(error.schema_path().as_str(), "/properties/age/minimum");
     schema.validate(&iv(json!({"age":18}))).unwrap();
     schema
-        .validate_at(&[Key("age".into())], &iv(json!(21)))
+        .validate_at(&[Key("age".into())], Change::Replace, Some(&iv(json!(21))))
         .unwrap();
     assert!(schema
-        .validate_at(&[Key("age".into())], &iv(json!(17)))
+        .validate_at(&[Key("age".into())], Change::Replace, Some(&iv(json!(17))))
         .is_err());
     assert!(matches!(
-        schema.validate_at(&[Key("missing".into())], &doc),
+        schema.validate_at(&[Key("missing".into())], Change::Replace, Some(&doc)),
         Err(CheckError::UnknownSchemaPath)
     ));
 }
@@ -63,8 +63,12 @@ fn nested_arrays_and_escaped_property_paths() {
         .collect::<Vec<_>>();
     assert_eq!(paths, ["/0/a~1b~0c", "/1/a~1b~0c"]);
     let path = &[Index(1), Key("a/b~c".into())];
-    schema.validate_at(path, &iv(json!(0))).unwrap();
-    assert!(schema.validate_at(path, &iv(json!(-1))).is_err());
+    schema
+        .validate_at(path, Change::Replace, Some(&iv(json!(0))))
+        .unwrap();
+    assert!(schema
+        .validate_at(path, Change::Replace, Some(&iv(json!(-1))))
+        .is_err());
 }
 
 #[test]
@@ -129,7 +133,11 @@ fn property_names_and_literal_data_are_not_keywords() {
     let doc = iv(json!({"pattern":{"$ref":"data"},"type":[1,2]}));
     schema.validate(&doc).unwrap();
     assert!(matches!(
-        schema.validate_at(&[Key("pattern".into()), Key("const".into())], &doc),
+        schema.validate_at(
+            &[Key("pattern".into()), Key("const".into())],
+            Change::Replace,
+            Some(&doc)
+        ),
         Err(CheckError::UnknownSchemaPath)
     ));
     assert!(schema.validate(&iv(json!({"pattern":{}}))).is_err());
@@ -161,7 +169,7 @@ fn boolean_schemas_and_additional_properties() {
     assert!(compile(json!(false)).validate(&doc).is_err());
     let schema = compile(json!({"additionalProperties":false}));
     assert!(matches!(
-        schema.validate_at(&[Key("other".into())], &doc),
+        schema.validate_at(&[Key("other".into())], Change::Replace, Some(&doc)),
         Err(CheckError::Violation(_))
     ));
 }
@@ -224,15 +232,23 @@ fn nested_properties_use_resolved_document_keys() {
         }
     }));
     let path = [Key("address".into()), Key("street".into())];
-    schema.validate_at(&path, &iv(json!("Oxford"))).unwrap();
-    let short = iv(json!("Ox"));
-    assert!(matches!(schema.validate_at(&path, &short),
-        Err(CheckError::Violation(e)) if e.kind().keyword() == "minLength"));
     schema
-        .validate_at(&[Key("street".into())], &iv(json!(7)))
+        .validate_at(&path, Change::Replace, Some(&iv(json!("Oxford"))))
+        .unwrap();
+    let short = iv(json!("Ox"));
+    assert!(
+        matches!(schema.validate_at(&path, Change::Replace, Some(&short)),
+        Err(CheckError::Violation(e)) if e.kind().keyword() == "minLength")
+    );
+    schema
+        .validate_at(
+            &[Key("street".into())],
+            Change::Replace,
+            Some(&iv(json!(7))),
+        )
         .unwrap();
     assert!(
-        matches!(schema.validate_at(&[], &iv(json!({"address":{"street":"Ox"}}))),
+        matches!(schema.validate_at(&[], Change::Replace, Some(&iv(json!({"address":{"street":"Ox"}})))),
         Err(CheckError::Violation(e)) if e.instance_path().as_str() == "/address/street")
     );
 }
@@ -246,16 +262,20 @@ fn numeric_keys_and_array_indices_select_different_rules() {
     }));
     let key = [Key("0".into())];
     let text = iv(json!("zero"));
-    schema.validate_at(&key, &text).unwrap();
+    schema
+        .validate_at(&key, Change::Replace, Some(&text))
+        .unwrap();
     for index in [0, 42] {
-        schema.validate_at(&[Index(index)], &iv(json!(7))).unwrap();
+        schema
+            .validate_at(&[Index(index)], Change::Replace, Some(&iv(json!(7))))
+            .unwrap();
         assert!(matches!(
-            schema.validate_at(&[Index(index)], &text),
+            schema.validate_at(&[Index(index)], Change::Replace, Some(&text)),
             Err(CheckError::Violation(_))
         ));
     }
     assert!(matches!(
-        schema.validate_at(&[Key("42".into())], &text),
+        schema.validate_at(&[Key("42".into())], Change::Replace, Some(&text)),
         Err(CheckError::Violation(_))
     ));
 }
@@ -267,12 +287,20 @@ fn additional_properties_can_contain_nested_rules() {
         "additionalProperties":{"items":{"properties":{"age":{"minimum":18}}}}
     }));
     let path = [Key("guest".into()), Index(2), Key("age".into())];
-    assert!(matches!(schema.validate_at(&path, &iv(json!(15))),
-        Err(CheckError::Violation(e)) if e.kind().keyword() == "minimum"));
-    schema.validate_at(&path, &iv(json!(21))).unwrap();
+    assert!(
+        matches!(schema.validate_at(&path, Change::Replace, Some(&iv(json!(15)))),
+        Err(CheckError::Violation(e)) if e.kind().keyword() == "minimum")
+    );
+    schema
+        .validate_at(&path, Change::Replace, Some(&iv(json!(21))))
+        .unwrap();
     // A named field never inherits the fallback, even if a deeper rule is missing.
     assert!(matches!(
-        schema.validate_at(&[Key("known".into()), Index(2)], &iv(json!(15))),
+        schema.validate_at(
+            &[Key("known".into()), Index(2)],
+            Change::Replace,
+            Some(&iv(json!(15)))
+        ),
         Err(CheckError::UnknownSchemaPath)
     ));
 }
@@ -284,7 +312,135 @@ fn nested_items_below_depth_limit() {
     let schema = Schema::compile(input.as_bytes()).unwrap();
     let path = vec![Index(0); depth];
     assert!(matches!(
-        schema.validate_at(&path, &iv(json!(0))),
+        schema.validate_at(&path, Change::Replace, Some(&iv(json!(0)))),
         Err(CheckError::Violation(_))
     ));
+}
+
+#[test]
+fn structural_rules_are_stored_only_on_the_declaring_node() {
+    let schema = compile(json!({
+        "required": ["name"], "minProperties": 1, "maxProperties": 3.0,
+        "properties": {
+            "name": {"type": "string"},
+            "scores": {"minItems": 2, "maxItems": 4, "items": {"type":"integer"}}
+        },
+        "additionalProperties": false
+    }));
+    let root = schema.local_rules.as_ref().unwrap();
+    assert_eq!(root.required.as_ref(), &[Box::<str>::from("name")]);
+    assert_eq!((root.min_properties, root.max_properties), (1, 3));
+    assert_eq!((root.min_items, root.max_items), (0, u64::MAX));
+
+    let scores = &schema.properties["scores"];
+    let rules = scores.local_rules.as_ref().unwrap();
+    assert!(rules.required.is_empty());
+    assert_eq!((rules.min_items, rules.max_items), (2, 4));
+    assert_eq!((rules.min_properties, rules.max_properties), (0, u64::MAX));
+
+    assert!(schema.properties["name"].local_rules.is_none());
+    assert!(scores.items.as_ref().unwrap().local_rules.is_none());
+    assert!(schema
+        .additional_properties
+        .as_ref()
+        .unwrap()
+        .local_rules
+        .is_none());
+}
+
+#[test]
+fn empty_constraints_need_no_storage_but_zero_maximum_does() {
+    let empty = compile(json!({"required": [], "minItems": 0, "minProperties": 0}));
+    assert!(empty.local_rules.is_none());
+    let bounded = compile(json!({"maxItems": 0, "maxProperties": 0}));
+    let rules = bounded.local_rules.unwrap();
+    assert_eq!((rules.max_items, rules.max_properties), (0, 0));
+}
+
+#[test]
+fn parent_checks_only_affected_object_rules() {
+    use Change::{Insert, Remove, Replace};
+    let schema = compile(json!({"required":["name"],"minProperties":2,"maxProperties":3}));
+    let name = Key("name".into());
+    let other = Key("extra".into());
+    for (field, change, expected) in [
+        (&name, Replace, None),
+        (&other, Insert { final_len: 1 }, None),
+        (&other, Insert { final_len: 3 }, None),
+        (&other, Insert { final_len: 4 }, Some("maxProperties")),
+        (&other, Remove { final_len: 2 }, None),
+        (&other, Remove { final_len: 1 }, Some("minProperties")),
+        (&name, Remove { final_len: 2 }, Some("required")),
+        (&name, Remove { final_len: 1 }, Some("required")),
+    ] {
+        assert_eq!(schema.parent_violation(field, change), expected);
+    }
+}
+
+#[test]
+fn parent_checks_array_bounds_using_final_length() {
+    use Change::{Insert, Remove, Replace};
+    let schema = compile(json!({"minItems":1,"maxItems":2,"required":["0"]}));
+    for (change, expected) in [
+        (Replace, None),
+        (Insert { final_len: 2 }, None),
+        (Insert { final_len: 3 }, Some("maxItems")),
+        (Remove { final_len: 1 }, None),
+        (Remove { final_len: 0 }, Some("minItems")),
+    ] {
+        assert_eq!(schema.parent_violation(&Index(0), change), expected);
+    }
+    let unrestricted = compile(json!({}));
+    assert_eq!(
+        unrestricted.parent_violation(&Index(0), Remove { final_len: 0 }),
+        None
+    );
+}
+
+#[test]
+fn validate_at_checks_the_immediate_parent_before_the_new_value() {
+    let schema = compile(json!({
+        "maxProperties": 1,
+        "properties": {"address": {
+            "maxProperties": 2, "required": ["city"],
+            "properties": {"city": {"type": "string"}}
+        }}
+    }));
+    let path = [Key("address".into()), Key("city".into())];
+    let valid = iv(json!("Paris"));
+    let invalid = iv(json!(42));
+    schema
+        .validate_at(&path, Change::Insert { final_len: 2 }, Some(&valid))
+        .unwrap();
+    assert!(matches!(
+        schema.validate_at(&path, Change::Insert { final_len: 3 }, Some(&invalid)),
+        Err(CheckError::ParentViolation("maxProperties"))
+    ));
+    assert!(matches!(
+        schema.validate_at(&path, Change::Insert { final_len: 2 }, Some(&invalid)),
+        Err(CheckError::Violation(_))
+    ));
+    assert!(matches!(
+        schema.validate_at(&path, Change::Remove { final_len: 1 }, None),
+        Err(CheckError::ParentViolation("required"))
+    ));
+    assert!(matches!(
+        schema.validate_at(&path, Change::Replace, None),
+        Err(CheckError::MissingValue)
+    ));
+}
+
+#[test]
+fn validate_at_removal_does_not_need_a_child_schema() {
+    let schema = compile(json!({"minItems":1}));
+    schema
+        .validate_at(&[Index(0)], Change::Remove { final_len: 1 }, None)
+        .unwrap();
+    assert!(matches!(
+        schema.validate_at(&[Index(0)], Change::Remove { final_len: 0 }, None),
+        Err(CheckError::ParentViolation("minItems"))
+    ));
+    schema
+        .validate_at(&[], Change::Remove { final_len: 0 }, None)
+        .unwrap();
 }

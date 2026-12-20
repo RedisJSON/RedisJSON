@@ -35,6 +35,8 @@ pub(crate) enum DefinitionError {
 #[derive(Debug)]
 pub(crate) enum CheckError<'a> {
     UnknownSchemaPath,
+    MissingValue,
+    ParentViolation(&'static str),
     Violation(ValidationError<'a>),
 }
 
@@ -44,9 +46,92 @@ pub(crate) struct Schema {
     properties: HashMap<String, Self>,
     items: Option<Box<Self>>,
     additional_properties: Option<Box<Self>>,
+    local_rules: Option<Box<LocalRules>>,
+}
+
+/// The final length is the parent container's size after the proposed change.
+#[derive(Clone, Copy)]
+pub(crate) enum Change {
+    Replace,
+    Insert { final_len: usize },
+    Remove { final_len: usize },
+}
+
+struct LocalRules {
+    required: Box<[Box<str>]>,
+    min_properties: u64,
+    max_properties: u64,
+    min_items: u64,
+    max_items: u64,
+}
+
+impl LocalRules {
+    fn from_schema(schema: &Value) -> Option<Box<Self>> {
+        let object = schema.as_object()?;
+        // The validator has checked the bounds. Draft 2020-12 also accepts 2.0.
+        let bound = |key: &str, default| {
+            object
+                .get(key)
+                .and_then(|v| v.as_u64().or_else(|| v.as_f64().map(|n| n as u64)))
+                .unwrap_or(default)
+        };
+        let min_properties = bound("minProperties", 0);
+        let max_properties = bound("maxProperties", u64::MAX);
+        let min_items = bound("minItems", 0);
+        let max_items = bound("maxItems", u64::MAX);
+        let required = object.get("required").and_then(Value::as_array);
+        if required.is_none_or(Vec::is_empty)
+            && min_properties == 0
+            && max_properties == u64::MAX
+            && min_items == 0
+            && max_items == u64::MAX
+        {
+            return None;
+        }
+
+        Some(Box::new(Self {
+            required: required
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .map(Box::from)
+                .collect(),
+            min_properties,
+            max_properties,
+            min_items,
+            max_items,
+        }))
+    }
 }
 
 impl Schema {
+    /// Return the first structural keyword violated by an edit to a direct child.
+    fn parent_violation(&self, child: &PTrackerElement, change: Change) -> Option<&'static str> {
+        use PTrackerElement::{Index, Key};
+
+        let rules = self.local_rules.as_deref()?;
+        match (child, change) {
+            (Key(_), Change::Insert { final_len }) if final_len as u64 > rules.max_properties => {
+                Some("maxProperties")
+            }
+            (Key(name), Change::Remove { .. })
+                if rules.required.iter().any(|key| key.as_ref() == name) =>
+            {
+                Some("required")
+            }
+            (Key(_), Change::Remove { final_len }) if (final_len as u64) < rules.min_properties => {
+                Some("minProperties")
+            }
+            (Index(_), Change::Insert { final_len }) if final_len as u64 > rules.max_items => {
+                Some("maxItems")
+            }
+            (Index(_), Change::Remove { final_len }) if (final_len as u64) < rules.min_items => {
+                Some("minItems")
+            }
+            _ => None,
+        }
+    }
+
     pub(crate) fn compile(input: &[u8]) -> Result<Self, DefinitionError> {
         let schema: Value = serde_json::from_slice(input).map_err(DefinitionError::Json)?;
         // Reject unsupported rules anywhere before handing the root to the compiler.
@@ -87,6 +172,7 @@ impl Schema {
             properties,
             items: child("items")?,
             additional_properties: child("additionalProperties")?,
+            local_rules: LocalRules::from_schema(schema),
         })
     }
 
@@ -97,14 +183,24 @@ impl Schema {
     }
 
     /// Walk a resolved document path without encoding a JSON Pointer.
-    /// An empty path selects the root. Errors are relative to the supplied value.
+    /// Only the immediate parent changes size. Removal needs no child validator
+    /// or replacement value, and removing the root has no parent constraints.
     pub(crate) fn validate_at<'a>(
         &self,
         path: &[PTrackerElement],
-        value: &'a IValue,
+        change: Change,
+        value: Option<&'a IValue>,
     ) -> Result<(), CheckError<'a>> {
         let mut node = self;
-        for step in path {
+        for (index, step) in path.iter().enumerate() {
+            if index + 1 == path.len() {
+                if let Some(keyword) = node.parent_violation(step, change) {
+                    return Err(CheckError::ParentViolation(keyword));
+                }
+                if matches!(change, Change::Remove { .. }) {
+                    return Ok(());
+                }
+            }
             node = match step {
                 PTrackerElement::Key(name) => node
                     .properties
@@ -114,7 +210,12 @@ impl Schema {
             }
             .ok_or(CheckError::UnknownSchemaPath)?;
         }
-        node.validate(value)
+        match change {
+            Change::Remove { .. } => Ok(()),
+            Change::Replace | Change::Insert { .. } => {
+                node.validate(value.ok_or(CheckError::MissingValue)?)
+            }
+        }
     }
 
     pub(crate) fn errors<'a>(
