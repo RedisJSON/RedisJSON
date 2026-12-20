@@ -10,6 +10,7 @@
 use std::borrow::Cow;
 
 use ijson::IValue;
+use json_path::json_path::PTrackerElement;
 use json_path::select_value::{SelectValue, SelectValueType as Kind, ValueRef};
 use jsonschema::{
     json::{Array, Json, Node, NodeIdentity, Object},
@@ -25,6 +26,20 @@ pub(super) struct NodeRef<'a>(ValueRef<'a, IValue>);
 
 pub(super) fn view(v: &IValue) -> NodeRef<'_> {
     NodeRef(ValueRef::Borrowed(v))
+}
+
+impl<'a> NodeRef<'a> {
+    pub(super) fn child(&self, step: &PTrackerElement) -> Option<Self> {
+        // Owned values are packed numbers and cannot have children.
+        let ValueRef::Borrowed(parent) = self.0 else {
+            return None;
+        };
+        match step {
+            PTrackerElement::Key(name) => parent.get_key(name),
+            PTrackerElement::Index(index) => parent.get_index(*index),
+        }
+        .map(Self)
+    }
 }
 
 impl Json for Model {

@@ -42,13 +42,23 @@ fn reuse_schema_for_root_and_subtree() {
     assert_eq!(error.schema_path().as_str(), "/properties/age/minimum");
     schema.validate(&iv(json!({"age":18}))).unwrap();
     schema
-        .validate_at(&[Key("age".into())], Change::Replace, Some(&iv(json!(21))))
+        .validate_at(
+            &[Key("age".into())],
+            Change::Replace,
+            Some(&iv(json!(21))),
+            None,
+        )
         .unwrap();
     assert!(schema
-        .validate_at(&[Key("age".into())], Change::Replace, Some(&iv(json!(17))))
+        .validate_at(
+            &[Key("age".into())],
+            Change::Replace,
+            Some(&iv(json!(17))),
+            None
+        )
         .is_err());
     assert!(matches!(
-        schema.validate_at(&[Key("missing".into())], Change::Replace, Some(&doc)),
+        schema.validate_at(&[Key("missing".into())], Change::Replace, Some(&doc), None),
         Err(CheckError::UnknownSchemaPath)
     ));
 }
@@ -64,10 +74,10 @@ fn nested_arrays_and_escaped_property_paths() {
     assert_eq!(paths, ["/0/a~1b~0c", "/1/a~1b~0c"]);
     let path = &[Index(1), Key("a/b~c".into())];
     schema
-        .validate_at(path, Change::Replace, Some(&iv(json!(0))))
+        .validate_at(path, Change::Replace, Some(&iv(json!(0))), None)
         .unwrap();
     assert!(schema
-        .validate_at(path, Change::Replace, Some(&iv(json!(-1))))
+        .validate_at(path, Change::Replace, Some(&iv(json!(-1))), None)
         .is_err());
 }
 
@@ -80,6 +90,7 @@ fn rejects_unsupported_rules_in_all_schema_positions() {
             "/properties/a~1b~0c/pattern",
         ),
         (json!({"items":{"not":true}}), "/items/not"),
+        (json!({"if":true,"then":{"not":true}}), "/then/not"),
         (
             json!({"additionalProperties":{"format":"email"}}),
             "/additionalProperties/format",
@@ -136,7 +147,8 @@ fn property_names_and_literal_data_are_not_keywords() {
         schema.validate_at(
             &[Key("pattern".into()), Key("const".into())],
             Change::Replace,
-            Some(&doc)
+            Some(&doc),
+            None
         ),
         Err(CheckError::UnknownSchemaPath)
     ));
@@ -169,7 +181,7 @@ fn boolean_schemas_and_additional_properties() {
     assert!(compile(json!(false)).validate(&doc).is_err());
     let schema = compile(json!({"additionalProperties":false}));
     assert!(matches!(
-        schema.validate_at(&[Key("other".into())], Change::Replace, Some(&doc)),
+        schema.validate_at(&[Key("other".into())], Change::Replace, Some(&doc), None),
         Err(CheckError::Violation(_))
     ));
 }
@@ -233,11 +245,11 @@ fn nested_properties_use_resolved_document_keys() {
     }));
     let path = [Key("address".into()), Key("street".into())];
     schema
-        .validate_at(&path, Change::Replace, Some(&iv(json!("Oxford"))))
+        .validate_at(&path, Change::Replace, Some(&iv(json!("Oxford"))), None)
         .unwrap();
     let short = iv(json!("Ox"));
     assert!(
-        matches!(schema.validate_at(&path, Change::Replace, Some(&short)),
+        matches!(schema.validate_at(&path, Change::Replace, Some(&short), None),
         Err(CheckError::Violation(e)) if e.kind().keyword() == "minLength")
     );
     schema
@@ -245,10 +257,11 @@ fn nested_properties_use_resolved_document_keys() {
             &[Key("street".into())],
             Change::Replace,
             Some(&iv(json!(7))),
+            None,
         )
         .unwrap();
     assert!(
-        matches!(schema.validate_at(&[], Change::Replace, Some(&iv(json!({"address":{"street":"Ox"}})))),
+        matches!(schema.validate_at(&[], Change::Replace, Some(&iv(json!({"address":{"street":"Ox"}}))), None),
         Err(CheckError::Violation(e)) if e.instance_path().as_str() == "/address/street")
     );
 }
@@ -263,19 +276,19 @@ fn numeric_keys_and_array_indices_select_different_rules() {
     let key = [Key("0".into())];
     let text = iv(json!("zero"));
     schema
-        .validate_at(&key, Change::Replace, Some(&text))
+        .validate_at(&key, Change::Replace, Some(&text), None)
         .unwrap();
     for index in [0, 42] {
         schema
-            .validate_at(&[Index(index)], Change::Replace, Some(&iv(json!(7))))
+            .validate_at(&[Index(index)], Change::Replace, Some(&iv(json!(7))), None)
             .unwrap();
         assert!(matches!(
-            schema.validate_at(&[Index(index)], Change::Replace, Some(&text)),
+            schema.validate_at(&[Index(index)], Change::Replace, Some(&text), None),
             Err(CheckError::Violation(_))
         ));
     }
     assert!(matches!(
-        schema.validate_at(&[Key("42".into())], Change::Replace, Some(&text)),
+        schema.validate_at(&[Key("42".into())], Change::Replace, Some(&text), None),
         Err(CheckError::Violation(_))
     ));
 }
@@ -288,18 +301,19 @@ fn additional_properties_can_contain_nested_rules() {
     }));
     let path = [Key("guest".into()), Index(2), Key("age".into())];
     assert!(
-        matches!(schema.validate_at(&path, Change::Replace, Some(&iv(json!(15)))),
+        matches!(schema.validate_at(&path, Change::Replace, Some(&iv(json!(15))), None),
         Err(CheckError::Violation(e)) if e.kind().keyword() == "minimum")
     );
     schema
-        .validate_at(&path, Change::Replace, Some(&iv(json!(21))))
+        .validate_at(&path, Change::Replace, Some(&iv(json!(21))), None)
         .unwrap();
     // A named field never inherits the fallback, even if a deeper rule is missing.
     assert!(matches!(
         schema.validate_at(
             &[Key("known".into()), Index(2)],
             Change::Replace,
-            Some(&iv(json!(15)))
+            Some(&iv(json!(15))),
+            None
         ),
         Err(CheckError::UnknownSchemaPath)
     ));
@@ -312,7 +326,7 @@ fn nested_items_below_depth_limit() {
     let schema = Schema::compile(input.as_bytes()).unwrap();
     let path = vec![Index(0); depth];
     assert!(matches!(
-        schema.validate_at(&path, Change::Replace, Some(&iv(json!(0)))),
+        schema.validate_at(&path, Change::Replace, Some(&iv(json!(0))), None),
         Err(CheckError::Violation(_))
     ));
 }
@@ -410,22 +424,22 @@ fn validate_at_checks_the_immediate_parent_before_the_new_value() {
     let valid = iv(json!("Paris"));
     let invalid = iv(json!(42));
     schema
-        .validate_at(&path, Change::Insert { final_len: 2 }, Some(&valid))
+        .validate_at(&path, Change::Insert { final_len: 2 }, Some(&valid), None)
         .unwrap();
     assert!(matches!(
-        schema.validate_at(&path, Change::Insert { final_len: 3 }, Some(&invalid)),
+        schema.validate_at(&path, Change::Insert { final_len: 3 }, Some(&invalid), None),
         Err(CheckError::ParentViolation("maxProperties"))
     ));
     assert!(matches!(
-        schema.validate_at(&path, Change::Insert { final_len: 2 }, Some(&invalid)),
+        schema.validate_at(&path, Change::Insert { final_len: 2 }, Some(&invalid), None),
         Err(CheckError::Violation(_))
     ));
     assert!(matches!(
-        schema.validate_at(&path, Change::Remove { final_len: 1 }, None),
+        schema.validate_at(&path, Change::Remove { final_len: 1 }, None, None),
         Err(CheckError::ParentViolation("required"))
     ));
     assert!(matches!(
-        schema.validate_at(&path, Change::Replace, None),
+        schema.validate_at(&path, Change::Replace, None, None),
         Err(CheckError::MissingValue)
     ));
 }
@@ -434,13 +448,132 @@ fn validate_at_checks_the_immediate_parent_before_the_new_value() {
 fn validate_at_removal_does_not_need_a_child_schema() {
     let schema = compile(json!({"minItems":1}));
     schema
-        .validate_at(&[Index(0)], Change::Remove { final_len: 1 }, None)
+        .validate_at(&[Index(0)], Change::Remove { final_len: 1 }, None, None)
         .unwrap();
     assert!(matches!(
-        schema.validate_at(&[Index(0)], Change::Remove { final_len: 0 }, None),
+        schema.validate_at(&[Index(0)], Change::Remove { final_len: 0 }, None, None),
         Err(CheckError::ParentViolation("minItems"))
     ));
     schema
-        .validate_at(&[], Change::Remove { final_len: 0 }, None)
+        .validate_at(&[], Change::Remove { final_len: 0 }, None, None)
+        .unwrap();
+}
+
+#[test]
+fn conditional_dependencies_are_local_to_the_object() {
+    let schema = compile(json!({"items":{
+        "if":{"properties":{"country":{"const":"US"}},"required":["country"]},
+        "then":{"required":["zipCode"]},
+        "else":{"properties":{"address":{"required":["city"]}}}
+    }}));
+    assert!(schema.conditional.is_none());
+    let item = schema.items.as_deref().unwrap();
+    let ConditionalDependencies::Fields(fields) = &item.conditional.as_ref().unwrap().dependencies
+    else {
+        panic!("expected named dependencies")
+    };
+    assert_eq!(
+        fields.iter().map(AsRef::as_ref).collect::<Vec<&str>>(),
+        ["address", "country", "zipCode"]
+    );
+}
+
+#[test]
+fn nested_conditionals_can_depend_on_any_child() {
+    let schema = compile(json!({
+        "if":{"required":["country"]},
+        "then":{"if":{"required":["zipCode"]},"else":{"maxProperties":2}}
+    }));
+    assert!(matches!(
+        schema.conditional.unwrap().dependencies,
+        ConditionalDependencies::AnyChild
+    ));
+}
+
+#[test]
+fn standalone_conditional_keywords_have_no_dependencies() {
+    for keyword in ["if", "then", "else"] {
+        let schema = compile(json!({(keyword):{"required":["unused"]}}));
+        assert!(schema.conditional.is_none());
+    }
+}
+
+#[test]
+fn conditional_validator_checks_only_the_selected_branch() {
+    let schema = compile(json!({
+        "required":["unrelated"],
+        "if":{"required":["country"]},
+        "then":{"maxProperties":5},
+        "else":{"required":["fallback"]}
+    }));
+    let validator = &schema.conditional.as_ref().unwrap().validator;
+    let five = iv(json!({"country":"US","a":1,"b":2,"c":3,"d":4}));
+    assert!(schema.validate(&five).is_err());
+    validator.validate(view(&five)).unwrap();
+    let six = iv(json!({"country":"US","a":1,"b":2,"c":3,"d":4,"e":5}));
+    let error = validator.validate(view(&six)).unwrap_err();
+    assert_eq!(error.kind().keyword(), "maxProperties");
+    assert!(validator.validate(view(&iv(json!({})))).is_err());
+    validator
+        .validate(view(&iv(json!({"fallback":true}))))
+        .unwrap();
+}
+
+#[test]
+fn only_dependent_fields_need_the_post_edit_document() {
+    let schema = compile(json!({
+        "properties":{"name":{"minLength":2},"country":true},
+        "if":{"properties":{"country":{"const":"US"}},"required":["country"]},
+        "then":{"required":["zipCode"]}
+    }));
+    let name = [Key("name".into())];
+    schema
+        .validate_at(&name, Change::Replace, Some(&iv(json!("Tal"))), None)
+        .unwrap();
+    assert!(
+        matches!(schema.validate_at(&name, Change::Replace, Some(&iv(json!("T"))), None),
+        Err(CheckError::Violation(e)) if e.kind().keyword() == "minLength")
+    );
+    let country = [Key("country".into())];
+    let us = iv(json!("US"));
+    assert!(matches!(
+        schema.validate_at(&country, Change::Replace, Some(&us), None),
+        Err(CheckError::MissingValue)
+    ));
+    let doc = iv(json!({"country":"US"}));
+    assert!(
+        matches!(schema.validate_at(&country, Change::Replace, Some(&us), Some(&doc)),
+        Err(CheckError::Violation(e)) if e.kind().keyword() == "required")
+    );
+    assert!(
+        matches!(schema.validate_at(&[Key("zipCode".into())], Change::Remove {final_len:1}, None, Some(&doc)),
+        Err(CheckError::Violation(e)) if e.kind().keyword() == "required")
+    );
+}
+
+#[test]
+fn affected_ancestors_use_their_own_post_edit_values() {
+    let schema = compile(json!({
+        "if":{"required":["users"]},"then":{"required":["active"]},
+        "properties":{"users":{"items":{
+            "if":{"required":["country"]},"then":{"maxProperties":1},
+            "properties":{"name":true}
+        }}}
+    }));
+    let path = [Key("users".into()), Index(1), Key("name".into())];
+    let name = iv(json!("Tal"));
+    let doc = iv(json!({"active":true,"users":[{},{"country":"US","name":"Tal"}]}));
+    assert!(
+        matches!(schema.validate_at(&path, Change::Insert{final_len:2}, Some(&name), Some(&doc)),
+        Err(CheckError::Violation(e)) if e.kind().keyword() == "maxProperties")
+    );
+    let valid = iv(json!({"active":true,"users":[{},{"name":"Tal"}]}));
+    schema
+        .validate_at(
+            &path,
+            Change::Insert { final_len: 1 },
+            Some(&name),
+            Some(&valid),
+        )
         .unwrap();
 }

@@ -47,6 +47,80 @@ pub(crate) struct Schema {
     items: Option<Box<Self>>,
     additional_properties: Option<Box<Self>>,
     local_rules: Option<Box<LocalRules>>,
+    conditional: Option<Box<Conditional>>,
+}
+
+struct Conditional {
+    dependencies: ConditionalDependencies,
+    validator: Validator<Model>,
+}
+
+/// A change to any of these direct children can affect the same conditional.
+enum ConditionalDependencies {
+    Fields(Box<[Box<str>]>),
+    AnyChild,
+}
+
+impl ConditionalDependencies {
+    fn affected_by(&self, step: &PTrackerElement) -> bool {
+        match (self, step) {
+            (Self::AnyChild, _) => true,
+            (Self::Fields(fields), PTrackerElement::Key(name)) => fields
+                .binary_search_by(|field| field.as_ref().cmp(name.as_str()))
+                .is_ok(),
+            (Self::Fields(_), PTrackerElement::Index(_)) => false,
+        }
+    }
+
+    fn from_schema(schema: &Value) -> Option<Self> {
+        let mut fields = Vec::new();
+        if Self::collect(schema, &mut fields) {
+            return Some(Self::AnyChild);
+        }
+        if fields.is_empty() {
+            return None;
+        }
+        fields.sort_unstable();
+        fields.dedup();
+        Some(Self::Fields(fields.into_iter().map(Box::from).collect()))
+    }
+
+    /// Return true when the conditional reads the container as a whole.
+    fn collect<'a>(schema: &'a Value, fields: &mut Vec<&'a str>) -> bool {
+        let Some(condition) = schema.get("if") else {
+            return false;
+        };
+        let then = schema.get("then");
+        let otherwise = schema.get("else");
+        if then.is_none() && otherwise.is_none() {
+            return false;
+        }
+        for branch in [Some(condition), then, otherwise].into_iter().flatten() {
+            let Some(object) = branch.as_object() else {
+                continue;
+            };
+            for (keyword, value) in object {
+                match keyword.as_str() {
+                    "properties" => {
+                        if let Some(properties) = value.as_object() {
+                            fields.extend(properties.keys().map(String::as_str));
+                        }
+                    }
+                    "required" => {
+                        if let Some(required) = value.as_array() {
+                            fields.extend(required.iter().filter_map(Value::as_str));
+                        }
+                    }
+                    "if" if Self::collect(branch, fields) => return true,
+                    "if" | "then" | "else" | "$schema" | "title" | "description" | "type"
+                    | "minimum" | "maximum" | "exclusiveMinimum" | "exclusiveMaximum"
+                    | "multipleOf" | "minLength" | "maxLength" => {}
+                    _ => return true,
+                }
+            }
+        }
+        false
+    }
 }
 
 /// The final length is the parent container's size after the proposed change.
@@ -145,12 +219,30 @@ impl Schema {
         path: Location,
         options: &ValidationOptions<'_, Arc<dyn Retrieve>, Model>,
     ) -> Result<Self, DefinitionError> {
-        let validator = options
-            .build(schema)
-            .map_err(|err| DefinitionError::Invalid {
-                path: format!("{path}{}", err.instance_path()),
-                reason: err.masked().to_string(),
-            })?;
+        let compile = |fragment: &Value| {
+            options
+                .build(fragment)
+                .map_err(|err| DefinitionError::Invalid {
+                    path: format!("{path}{}", err.instance_path()),
+                    reason: err.masked().to_string(),
+                })
+        };
+        let validator = compile(schema)?;
+        let conditional = if let Some(dependencies) = ConditionalDependencies::from_schema(schema) {
+            // Exclude sibling rules so unrelated violations cannot fail a partial check.
+            let fragment = Value::Object(
+                ["if", "then", "else"]
+                    .into_iter()
+                    .filter_map(|key| schema.get(key).map(|value| (key.into(), value.clone())))
+                    .collect(),
+            );
+            Some(Box::new(Conditional {
+                dependencies,
+                validator: compile(&fragment)?,
+            }))
+        } else {
+            None
+        };
 
         let mut properties = HashMap::new();
         if let Some(fields) = schema.get("properties").and_then(Value::as_object) {
@@ -173,6 +265,7 @@ impl Schema {
             items: child("items")?,
             additional_properties: child("additionalProperties")?,
             local_rules: LocalRules::from_schema(schema),
+            conditional,
         })
     }
 
@@ -182,17 +275,36 @@ impl Schema {
             .map_err(CheckError::Violation)
     }
 
-    /// Walk a resolved document path without encoding a JSON Pointer.
-    /// Only the immediate parent changes size. Removal needs no child validator
-    /// or replacement value, and removing the root has no parent constraints.
+    /// Validate the new value directly. Only an affected ancestor conditional
+    /// needs the post-edit document, including for removals.
     pub(crate) fn validate_at<'a>(
         &self,
         path: &[PTrackerElement],
         change: Change,
         value: Option<&'a IValue>,
+        document: Option<&'a IValue>,
     ) -> Result<(), CheckError<'a>> {
         let mut node = self;
+        let mut cursor = None;
         for (index, step) in path.iter().enumerate() {
+            if let Some(rule) = node
+                .conditional
+                .as_ref()
+                .filter(|rule| rule.dependencies.affected_by(step))
+            {
+                // Resume at the last checked ancestor instead of walking from the root again.
+                let (depth, mut parent) = match cursor {
+                    Some(previous) => previous,
+                    None => (0, view(document.ok_or(CheckError::MissingValue)?)),
+                };
+                for segment in &path[depth..index] {
+                    parent = parent.child(segment).ok_or(CheckError::MissingValue)?;
+                }
+                rule.validator
+                    .validate(parent.clone())
+                    .map_err(CheckError::Violation)?;
+                cursor = Some((index, parent));
+            }
             if index + 1 == path.len() {
                 if let Some(keyword) = node.parent_violation(step, change) {
                     return Err(CheckError::ParentViolation(keyword));
@@ -244,7 +356,9 @@ fn check_keywords(schema: &Value, path: Location) -> Result<(), DefinitionError>
                     }
                 }
             }
-            "items" | "additionalProperties" => check_keywords(value, path.join(key.as_str()))?,
+            "items" | "additionalProperties" | "if" | "then" | "else" => {
+                check_keywords(value, path.join(key.as_str()))?
+            }
             "$schema" | "title" | "description" | "type" | "required" | "minProperties"
             | "maxProperties" | "minimum" | "maximum" | "exclusiveMinimum" | "exclusiveMaximum"
             | "multipleOf" | "minLength" | "maxLength" | "enum" | "const" | "minItems"
