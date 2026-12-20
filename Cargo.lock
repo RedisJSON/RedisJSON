@@ -1305,6 +1305,7 @@ dependencies = [
  "redis-module-macros",
  "serde",
  "serde_json",
+ "smallvec",
 ]
 
 [[package]]

@@ -10,6 +10,7 @@
 //! Compiled Draft 2020-12 checks for RedisJSON values. Policy and path selection
 //! belong to the caller, which knows the proposed edit and its document path.
 
+mod refs;
 #[cfg(test)]
 mod tests;
 mod value;
@@ -19,7 +20,9 @@ use std::{collections::HashMap, sync::Arc};
 use ijson::IValue;
 use json_path::json_path::PTrackerElement;
 use jsonschema::{paths::Location, Draft, Retrieve, ValidationError, ValidationOptions, Validator};
+use refs::{Lookup, NodeIndex};
 use serde_json::Value;
+use smallvec::{smallvec, SmallVec};
 use value::{view, Model};
 
 const DIALECT: &str = "https://json-schema.org/draft/2020-12/schema";
@@ -40,12 +43,28 @@ pub(crate) enum CheckError<'a> {
     Violation(ValidationError<'a>),
 }
 
-/// Each node validates the whole subtree rooted at its document path.
+/// Child and reference edges are indices, so recursive schemas have no ownership cycles.
 pub(crate) struct Schema {
+    nodes: Box<[SchemaNode]>,
+}
+
+// One-based IDs keep an optional edge the size of a single machine word.
+type NodeId = std::num::NonZeroUsize;
+
+impl std::ops::Index<NodeId> for Schema {
+    type Output = SchemaNode;
+
+    fn index(&self, id: NodeId) -> &Self::Output {
+        &self.nodes[id.get() - 1]
+    }
+}
+
+pub(crate) struct SchemaNode {
     validator: Validator<Model>,
-    properties: HashMap<String, Self>,
-    items: Option<Box<Self>>,
-    additional_properties: Option<Box<Self>>,
+    properties: HashMap<Box<str>, NodeId>,
+    items: Option<NodeId>,
+    additional_properties: Option<NodeId>,
+    reference: Option<NodeId>,
     local_rules: Option<Box<LocalRules>>,
     conditional: Option<Box<Conditional>>,
 }
@@ -72,30 +91,12 @@ impl ConditionalDependencies {
         }
     }
 
-    fn from_schema(schema: &Value) -> Option<Self> {
+    fn from_schema<'a>(schema: &'a Value, lookup: &Lookup<'a>) -> Option<Self> {
+        schema.get("if")?;
+        let mut pending: SmallVec<[_; 3]> = refs::branches(schema).collect();
         let mut fields = Vec::new();
-        if Self::collect(schema, &mut fields) {
-            return Some(Self::AnyChild);
-        }
-        if fields.is_empty() {
-            return None;
-        }
-        fields.sort_unstable();
-        fields.dedup();
-        Some(Self::Fields(fields.into_iter().map(Box::from).collect()))
-    }
-
-    /// Return true when the conditional reads the container as a whole.
-    fn collect<'a>(schema: &'a Value, fields: &mut Vec<&'a str>) -> bool {
-        let Some(condition) = schema.get("if") else {
-            return false;
-        };
-        let then = schema.get("then");
-        let otherwise = schema.get("else");
-        if then.is_none() && otherwise.is_none() {
-            return false;
-        }
-        for branch in [Some(condition), then, otherwise].into_iter().flatten() {
+        let mut visited = std::collections::HashSet::new();
+        while let Some(branch) = pending.pop() {
             let Some(object) = branch.as_object() else {
                 continue;
             };
@@ -111,15 +112,27 @@ impl ConditionalDependencies {
                             fields.extend(required.iter().filter_map(Value::as_str));
                         }
                     }
-                    "if" if Self::collect(branch, fields) => return true,
-                    "if" | "then" | "else" | "$schema" | "title" | "description" | "type"
+                    "$ref" => {
+                        if let Some(target) = lookup(branch) {
+                            if visited.insert(std::ptr::from_ref(target)) {
+                                pending.push(target);
+                            }
+                        }
+                    }
+                    "if" => pending.extend(refs::branches(branch)),
+                    "then" | "else" | "$defs" | "$schema" | "title" | "description" | "type"
                     | "minimum" | "maximum" | "exclusiveMinimum" | "exclusiveMaximum"
                     | "multipleOf" | "minLength" | "maxLength" => {}
-                    _ => return true,
+                    _ => return Some(Self::AnyChild),
                 }
             }
         }
-        false
+        if fields.is_empty() {
+            return None;
+        }
+        fields.sort_unstable();
+        fields.dedup();
+        Some(Self::Fields(fields.into_iter().map(Box::from).collect()))
     }
 }
 
@@ -178,7 +191,7 @@ impl LocalRules {
     }
 }
 
-impl Schema {
+impl SchemaNode {
     /// Return the first structural keyword violated by an edit to a direct child.
     fn parent_violation(&self, child: &PTrackerElement, change: Change) -> Option<&'static str> {
         use PTrackerElement::{Index, Key};
@@ -206,71 +219,66 @@ impl Schema {
         }
     }
 
-    pub(crate) fn compile(input: &[u8]) -> Result<Self, DefinitionError> {
-        let schema: Value = serde_json::from_slice(input).map_err(DefinitionError::Json)?;
-        // Reject unsupported rules anywhere before handing the root to the compiler.
-        check_keywords(&schema, Location::new())?;
-        let options = jsonschema::options_for::<Model>().with_draft(Draft::Draft202012);
-        Self::build(&schema, Location::new(), &options)
-    }
-
-    fn build(
-        schema: &Value,
-        path: Location,
+    fn build<'a>(
+        schema: &'a Value,
         options: &ValidationOptions<'_, Arc<dyn Retrieve>, Model>,
+        index: &mut NodeIndex<'a>,
+        lookup: &Lookup<'a>,
     ) -> Result<Self, DefinitionError> {
         let compile = |fragment: &Value| {
             options
                 .build(fragment)
                 .map_err(|err| DefinitionError::Invalid {
-                    path: format!("{path}{}", err.instance_path()),
+                    path: err.instance_path().to_string(),
                     reason: err.masked().to_string(),
                 })
         };
         let validator = compile(schema)?;
-        let conditional = if let Some(dependencies) = ConditionalDependencies::from_schema(schema) {
-            // Exclude sibling rules so unrelated violations cannot fail a partial check.
-            let fragment = Value::Object(
-                ["if", "then", "else"]
-                    .into_iter()
-                    .filter_map(|key| schema.get(key).map(|value| (key.into(), value.clone())))
-                    .collect(),
-            );
-            Some(Box::new(Conditional {
-                dependencies,
-                validator: compile(&fragment)?,
-            }))
-        } else {
-            None
-        };
+        let conditional =
+            if let Some(dependencies) = ConditionalDependencies::from_schema(schema, lookup) {
+                // Exclude sibling rules so unrelated violations cannot fail a partial check.
+                let fragment = Value::Object(
+                    ["if", "then", "else"]
+                        .into_iter()
+                        .filter_map(|key| schema.get(key).map(|value| (key.into(), value.clone())))
+                        .collect(),
+                );
+                Some(Box::new(Conditional {
+                    dependencies,
+                    validator: compile(&fragment)?,
+                }))
+            } else {
+                None
+            };
 
         let mut properties = HashMap::new();
         if let Some(fields) = schema.get("properties").and_then(Value::as_object) {
             properties.reserve(fields.len());
-            let parent = path.join("properties");
             for (name, child) in fields {
-                let node = Self::build(child, parent.join(name.as_str()), options)?;
-                properties.insert(name.clone(), node);
+                properties.insert(name.as_str().into(), index.intern(child, lookup));
             }
         }
-        let child = |keyword: &str| {
-            schema
-                .get(keyword)
-                .map(|node| Self::build(node, path.join(keyword), options).map(Box::new))
-                .transpose()
-        };
+        let mut child = |keyword: &str| schema.get(keyword).map(|node| index.intern(node, lookup));
         Ok(Self {
             validator,
             properties,
-            items: child("items")?,
-            additional_properties: child("additionalProperties")?,
+            items: child("items"),
+            additional_properties: child("additionalProperties"),
+            reference: lookup(schema).map(|node| index.intern(node, lookup)),
             local_rules: LocalRules::from_schema(schema),
             conditional,
         })
     }
+}
+
+impl Schema {
+    fn root(&self) -> &SchemaNode {
+        &self.nodes[0]
+    }
 
     pub(crate) fn validate<'a>(&self, document: &'a IValue) -> Result<(), CheckError<'a>> {
-        self.validator
+        self.root()
+            .validator
             .validate(view(document))
             .map_err(CheckError::Violation)
     }
@@ -284,16 +292,16 @@ impl Schema {
         value: Option<&'a IValue>,
         document: Option<&'a IValue>,
     ) -> Result<(), CheckError<'a>> {
-        let mut node = self;
         let mut cursor = None;
-        for (index, step) in path.iter().enumerate() {
+        let mut descend = |node: &SchemaNode, index: usize| {
+            let step = &path[index];
             if let Some(rule) = node
                 .conditional
                 .as_ref()
                 .filter(|rule| rule.dependencies.affected_by(step))
             {
                 // Resume at the last checked ancestor instead of walking from the root again.
-                let (depth, mut parent) = match cursor {
+                let (depth, mut parent) = match cursor.take() {
                     Some(previous) => previous,
                     None => {
                         let mut root = view(document.ok_or(CheckError::MissingValue)?);
@@ -323,61 +331,90 @@ impl Schema {
                     return Err(CheckError::ParentViolation(keyword));
                 }
                 if matches!(change, Change::Remove { .. }) {
-                    return Ok(());
+                    return Ok(None);
                 }
             }
-            node = match step {
+            Ok(match step {
                 PTrackerElement::Key(name) => node
                     .properties
-                    .get(name)
-                    .or(node.additional_properties.as_deref()),
-                PTrackerElement::Index(_) => node.items.as_deref(),
+                    .get(name.as_str())
+                    .copied()
+                    .or(node.additional_properties),
+                PTrackerElement::Index(_) => node.items,
+            })
+        };
+        let finish = |node: &SchemaNode| {
+            if matches!(change, Change::Remove { .. }) {
+                return Ok(());
             }
-            .ok_or(CheckError::UnknownSchemaPath)?;
-        }
-        match change {
-            Change::Remove { .. } => Ok(()),
-            Change::Replace | Change::Insert { .. } => {
-                node.validate(value.ok_or(CheckError::MissingValue)?)
+            node.validator
+                .validate(view(value.ok_or(CheckError::MissingValue)?))
+                .map_err(CheckError::Violation)
+        };
+
+        // Plain references are already direct edges. Only a $ref with sibling
+        // constraints can require multiple validators at one document path.
+        let mut id = NodeId::MIN;
+        for index in 0..path.len() {
+            let node = &self[id];
+            if node.reference.is_some() {
+                return self.validate_siblings(id, index..path.len(), change, descend, finish);
             }
+            let child = descend(node, index)?;
+            if index + 1 == path.len() && matches!(change, Change::Remove { .. }) {
+                return Ok(());
+            }
+            id = child.ok_or(CheckError::UnknownSchemaPath)?;
         }
+        finish(&self[id])
+    }
+
+    fn validate_siblings<'a>(
+        &self,
+        start: NodeId,
+        steps: std::ops::Range<usize>,
+        change: Change,
+        mut descend: impl FnMut(&SchemaNode, usize) -> Result<Option<NodeId>, CheckError<'a>>,
+        finish: impl Fn(&SchemaNode) -> Result<(), CheckError<'a>>,
+    ) -> Result<(), CheckError<'a>> {
+        let mut current: SmallVec<[NodeId; 2]> = smallvec![start];
+        let mut next = SmallVec::new();
+        let end = steps.end;
+        for index in steps {
+            let mut pos = 0;
+            while pos < current.len() {
+                let node = &self[current[pos]];
+                pos += 1;
+                if let Some(target) = node.reference {
+                    if !current.contains(&target) {
+                        current.push(target);
+                    }
+                }
+                if let Some(child) = descend(node, index)? {
+                    if !next.contains(&child) {
+                        next.push(child);
+                    }
+                }
+            }
+            if index + 1 == end && matches!(change, Change::Remove { .. }) {
+                return Ok(());
+            }
+            if next.is_empty() {
+                return Err(CheckError::UnknownSchemaPath);
+            }
+            std::mem::swap(&mut current, &mut next);
+            next.clear();
+        }
+        for id in current {
+            finish(&self[id])?;
+        }
+        Ok(())
     }
 
     pub(crate) fn errors<'a>(
         &'a self,
         document: &'a IValue,
     ) -> impl Iterator<Item = ValidationError<'a>> + 'a {
-        self.validator.iter_errors(view(document))
+        self.root().validator.iter_errors(view(document))
     }
-}
-
-fn check_keywords(schema: &Value, path: Location) -> Result<(), DefinitionError> {
-    // The library checks keyword types and boolean schemas during compilation.
-    let Some(object) = schema.as_object() else {
-        return Ok(());
-    };
-    for (key, value) in object {
-        match key.as_str() {
-            "$schema" if value != DIALECT => {
-                return Err(DefinitionError::UnsupportedDialect(path.join("$schema")))
-            }
-            "properties" => {
-                if let Some(properties) = value.as_object() {
-                    let parent = path.join("properties");
-                    for (name, child) in properties {
-                        check_keywords(child, parent.join(name.as_str()))?;
-                    }
-                }
-            }
-            "items" | "additionalProperties" | "if" | "then" | "else" => {
-                check_keywords(value, path.join(key.as_str()))?
-            }
-            "$schema" | "title" | "description" | "type" | "required" | "minProperties"
-            | "maxProperties" | "minimum" | "maximum" | "exclusiveMinimum" | "exclusiveMaximum"
-            | "multipleOf" | "minLength" | "maxLength" | "enum" | "const" | "minItems"
-            | "maxItems" => {}
-            _ => return Err(DefinitionError::UnsupportedKeyword(path.join(key.as_str()))),
-        }
-    }
-    Ok(())
 }

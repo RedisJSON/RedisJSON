@@ -341,23 +341,22 @@ fn structural_rules_are_stored_only_on_the_declaring_node() {
         },
         "additionalProperties": false
     }));
-    let root = schema.local_rules.as_ref().unwrap();
+    let root = schema.root().local_rules.as_ref().unwrap();
     assert_eq!(root.required.as_ref(), &[Box::<str>::from("name")]);
     assert_eq!((root.min_properties, root.max_properties), (1, 3));
     assert_eq!((root.min_items, root.max_items), (0, u64::MAX));
 
-    let scores = &schema.properties["scores"];
+    let scores = &schema[schema.root().properties["scores"]];
     let rules = scores.local_rules.as_ref().unwrap();
     assert!(rules.required.is_empty());
     assert_eq!((rules.min_items, rules.max_items), (2, 4));
     assert_eq!((rules.min_properties, rules.max_properties), (0, u64::MAX));
 
-    assert!(schema.properties["name"].local_rules.is_none());
-    assert!(scores.items.as_ref().unwrap().local_rules.is_none());
-    assert!(schema
-        .additional_properties
-        .as_ref()
-        .unwrap()
+    assert!(schema[schema.root().properties["name"]]
+        .local_rules
+        .is_none());
+    assert!(schema[scores.items.unwrap()].local_rules.is_none());
+    assert!(schema[schema.root().additional_properties.unwrap()]
         .local_rules
         .is_none());
 }
@@ -365,9 +364,9 @@ fn structural_rules_are_stored_only_on_the_declaring_node() {
 #[test]
 fn empty_constraints_need_no_storage_but_zero_maximum_does() {
     let empty = compile(json!({"required": [], "minItems": 0, "minProperties": 0}));
-    assert!(empty.local_rules.is_none());
+    assert!(empty.root().local_rules.is_none());
     let bounded = compile(json!({"maxItems": 0, "maxProperties": 0}));
-    let rules = bounded.local_rules.unwrap();
+    let rules = bounded.root().local_rules.as_ref().unwrap();
     assert_eq!((rules.max_items, rules.max_properties), (0, 0));
 }
 
@@ -387,7 +386,7 @@ fn parent_checks_only_affected_object_rules() {
         (&name, Remove { final_len: 2 }, Some("required")),
         (&name, Remove { final_len: 1 }, Some("required")),
     ] {
-        assert_eq!(schema.parent_violation(field, change), expected);
+        assert_eq!(schema.root().parent_violation(field, change), expected);
     }
 }
 
@@ -402,11 +401,13 @@ fn parent_checks_array_bounds_using_final_length() {
         (Remove { final_len: 1 }, None),
         (Remove { final_len: 0 }, Some("minItems")),
     ] {
-        assert_eq!(schema.parent_violation(&Index(0), change), expected);
+        assert_eq!(schema.root().parent_violation(&Index(0), change), expected);
     }
     let unrestricted = compile(json!({}));
     assert_eq!(
-        unrestricted.parent_violation(&Index(0), Remove { final_len: 0 }),
+        unrestricted
+            .root()
+            .parent_violation(&Index(0), Remove { final_len: 0 }),
         None
     );
 }
@@ -466,8 +467,8 @@ fn conditional_dependencies_are_local_to_the_object() {
         "then":{"required":["zipCode"]},
         "else":{"properties":{"address":{"required":["city"]}}}
     }}));
-    assert!(schema.conditional.is_none());
-    let item = schema.items.as_deref().unwrap();
+    assert!(schema.root().conditional.is_none());
+    let item = &schema[schema.root().items.unwrap()];
     let ConditionalDependencies::Fields(fields) = &item.conditional.as_ref().unwrap().dependencies
     else {
         panic!("expected named dependencies")
@@ -485,7 +486,7 @@ fn nested_conditionals_can_depend_on_any_child() {
         "then":{"if":{"required":["zipCode"]},"else":{"maxProperties":2}}
     }));
     assert!(matches!(
-        schema.conditional.unwrap().dependencies,
+        &schema.root().conditional.as_ref().unwrap().dependencies,
         ConditionalDependencies::AnyChild
     ));
 }
@@ -494,7 +495,7 @@ fn nested_conditionals_can_depend_on_any_child() {
 fn standalone_conditional_keywords_have_no_dependencies() {
     for keyword in ["if", "then", "else"] {
         let schema = compile(json!({(keyword):{"required":["unused"]}}));
-        assert!(schema.conditional.is_none());
+        assert!(schema.root().conditional.is_none());
     }
 }
 
@@ -506,7 +507,7 @@ fn conditional_validator_checks_only_the_selected_branch() {
         "then":{"maxProperties":5},
         "else":{"required":["fallback"]}
     }));
-    let validator = &schema.conditional.as_ref().unwrap().validator;
+    let validator = &schema.root().conditional.as_ref().unwrap().validator;
     let five = iv(json!({"country":"US","a":1,"b":2,"c":3,"d":4}));
     assert!(schema.validate(&five).is_err());
     validator.validate(view(&five)).unwrap();
@@ -706,4 +707,186 @@ fn condition_checks_insert_and_remove_against_the_original_object() {
             Some(&full),
         )
         .unwrap();
+}
+
+#[test]
+fn local_refs_share_one_indexed_target() {
+    let schema = compile(json!({
+        "$defs":{"a/b~c":{"type":"integer","minimum":18}},
+        "properties":{
+            "age":{"$ref":"#/$defs/a~1b~0c"},
+            "encoded":{"$ref":"#/$defs/%61~1b~0c"},
+            "other":{"$ref":"#/properties/age"}
+        }
+    }));
+    assert_eq!(schema.nodes.len(), 2);
+    assert_eq!(
+        schema.root().properties["age"],
+        schema.root().properties["encoded"]
+    );
+    assert_eq!(
+        schema.root().properties["age"],
+        schema.root().properties["other"]
+    );
+    assert!(schema.validate(&iv(json!({"other":12}))).is_err());
+    assert!(
+        matches!(schema.validate_at(&[Key("other".into())],Change::Replace,Some(&iv(json!(12))),None),
+        Err(CheckError::Violation(e)) if e.kind().keyword()=="minimum")
+    );
+}
+
+#[test]
+fn recursive_ref_reuses_root_and_enforces_parent_rules() {
+    let schema = compile(json!({
+        "required":["age"],
+        "properties":{"age":{"minimum":18},"children":{"items":{"$ref":"#"}}}
+    }));
+    assert_eq!(schema.nodes.len(), 3);
+    let path = [
+        Key("children".into()),
+        Index(0),
+        Key("children".into()),
+        Index(1),
+        Key("age".into()),
+    ];
+    assert!(
+        matches!(schema.validate_at(&path, Change::Replace, Some(&iv(json!(10))),None),
+        Err(CheckError::Violation(e)) if e.kind().keyword()=="minimum")
+    );
+    assert!(matches!(
+        schema.validate_at(&path, Change::Remove { final_len: 0 }, None, None),
+        Err(CheckError::ParentViolation("required"))
+    ));
+    schema
+        .validate(&iv(json!({"age":21,"children":[{"age":22}]})))
+        .unwrap();
+    assert!(schema
+        .validate(&iv(json!({"age":21,"children":[{"age":9}]})))
+        .is_err());
+}
+
+#[test]
+fn referenced_and_sibling_rules_both_apply() {
+    let schema = compile(json!({
+        "$defs":{"base":{"properties":{"age":{"minimum":18}}}},
+        "properties":{"user":{"$ref":"#/$defs/base","properties":{"age":{"maximum":100}}}}
+    }));
+    let path = [Key("user".into()), Key("age".into())];
+    for (age, keyword) in [(17, "minimum"), (101, "maximum")] {
+        assert!(
+            matches!(schema.validate_at(&path,Change::Replace,Some(&iv(json!(age))),None),
+            Err(CheckError::Violation(e)) if e.kind().keyword()==keyword)
+        );
+    }
+}
+
+#[test]
+fn rejects_unresolvable_or_nonprogressing_references() {
+    for schema in [
+        json!({"$ref":"#"}),
+        json!({"$ref":"#/$defs/missing"}),
+        json!({"$ref":"#/const", "const":true}),
+        json!({"$ref":12}),
+        json!({"if":{"$ref":"#"},"then":true}),
+        json!({"$defs":{"ok":true,"bad":{"minimum":"invalid"}},"$ref":"#/$defs/ok"}),
+        json!({"$defs":{"bad":{"pattern":"unsupported"}}}),
+        json!({"$defs":{"a":{"$ref":"#/$defs/b"},"b":{"$ref":"#/$defs/a"}}}),
+    ] {
+        assert!(
+            Schema::compile(schema.to_string().as_bytes()).is_err(),
+            "{schema}"
+        );
+    }
+}
+
+#[test]
+fn conditional_refs_use_the_original_schema_and_only_relevant_fields() {
+    let schema = compile(json!({
+        "$defs":{
+            "is US":{"properties":{"country":{"const":"US"}},"required":["country"]},
+            "needsZip":{"required":["zipCode"]},
+            "address":{
+                "properties":{"country":true,"name":true},
+                "if":{"$ref":"#/$defs/is%20US"},
+                "then":{"$ref":"#/$defs/needsZip"}
+            }
+        },
+        "properties":{"billing":{"$ref":"#/$defs/address"}}
+    }));
+    let original = iv(json!({"billing":{"country":"IL"}}));
+    let path = [Key("billing".into()), Key("country".into())];
+    assert!(
+        matches!(schema.validate_at(&path, Change::Replace, Some(&iv(json!("US"))), Some(&original)),
+        Err(CheckError::Violation(e)) if e.kind().keyword()=="required")
+    );
+    schema
+        .validate_at(
+            &[Key("billing".into()), Key("name".into())],
+            Change::Replace,
+            Some(&iv(json!("new"))),
+            None,
+        )
+        .unwrap();
+    assert!(schema
+        .validate(&iv(json!({"billing":{"country":"US"}})))
+        .is_err());
+}
+
+#[test]
+fn root_alias_supports_mutually_recursive_definitions() {
+    let schema = compile(json!({
+        "$ref":"#/$defs/a",
+        "$defs":{
+            "a":{"properties":{"b":{"$ref":"#/$defs/b"},"value":{"minimum":1}}},
+            "b":{"additionalProperties":{"$ref":"#/$defs/a"}}
+        }
+    }));
+    assert_eq!(schema.nodes.len(), 3);
+    let path = [Key("b".into()), Key("any".into()), Key("value".into())];
+    assert!(
+        matches!(schema.validate_at(&path,Change::Replace,Some(&iv(json!(0))),None),
+        Err(CheckError::Violation(e)) if e.kind().keyword()=="minimum")
+    );
+    assert!(schema
+        .validate(&iv(json!({"b":{"any":{"value":0}}})))
+        .is_err());
+}
+
+#[test]
+fn repeated_aliases_share_nodes_but_keep_local_parent_rules() {
+    let schema = compile(json!({
+        "$defs":{"person":{"properties":{"age":{"minimum":18}}}},
+        "properties":{
+            "billing":{"$ref":"#/$defs/person"},
+            "shipping":{"$ref":"#/properties/billing","required":["age"]},
+            "other":{"$ref":"#/properties/shipping"}
+        }
+    }));
+    let fields = &schema.root().properties;
+    assert_eq!(fields["shipping"], fields["other"]);
+    assert_eq!(
+        schema[fields["shipping"]].reference,
+        Some(fields["billing"])
+    );
+    let remove = |name: &str| {
+        let path = [Key(name.into()), Key("age".into())];
+        schema
+            .validate_at(&path, Change::Remove { final_len: 0 }, None, None)
+            .is_ok()
+    };
+    assert!(remove("billing"));
+    assert!(!remove("shipping"));
+    assert!(!remove("other"));
+}
+
+#[test]
+fn many_references_compile_one_shared_subtree() {
+    let fields: serde_json::Map<_, _> = (0..256)
+        .map(|i| (i.to_string(), json!({"$ref":"#/$defs/user"})))
+        .collect();
+    let schema = compile(json!({
+        "$defs":{"user":{"properties":{"age":{"type":"integer"}}}},
+        "properties":fields
+    }));
+    assert_eq!(schema.nodes.len(), 3);
 }
