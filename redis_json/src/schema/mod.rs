@@ -275,11 +275,11 @@ impl Schema {
             .map_err(CheckError::Violation)
     }
 
-    /// Validate the new value directly. Only an affected ancestor conditional
-    /// needs the post-edit document, including for removals.
+    /// Only affected conditionals read the document. For resolved object paths,
+    /// pass the original document. Array paths still require the post-edit document.
     pub(crate) fn validate_at<'a>(
         &self,
-        path: &[PTrackerElement],
+        path: &'a [PTrackerElement],
         change: Change,
         value: Option<&'a IValue>,
         document: Option<&'a IValue>,
@@ -295,7 +295,20 @@ impl Schema {
                 // Resume at the last checked ancestor instead of walking from the root again.
                 let (depth, mut parent) = match cursor {
                     Some(previous) => previous,
-                    None => (0, view(document.ok_or(CheckError::MissingValue)?)),
+                    None => {
+                        let mut root = view(document.ok_or(CheckError::MissingValue)?);
+                        if path
+                            .iter()
+                            .all(|step| matches!(step, PTrackerElement::Key(_)))
+                        {
+                            let proposed = match change {
+                                Change::Remove { .. } => None,
+                                _ => Some(value.ok_or(CheckError::MissingValue)?),
+                            };
+                            root = root.with_edit(path, change, proposed);
+                        }
+                        (0, root)
+                    }
                 };
                 for segment in &path[depth..index] {
                     parent = parent.child(segment).ok_or(CheckError::MissingValue)?;

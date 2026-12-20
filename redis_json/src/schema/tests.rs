@@ -520,7 +520,7 @@ fn conditional_validator_checks_only_the_selected_branch() {
 }
 
 #[test]
-fn only_dependent_fields_need_the_post_edit_document() {
+fn only_dependent_fields_need_the_original_document() {
     let schema = compile(json!({
         "properties":{"name":{"minLength":2},"country":true},
         "if":{"properties":{"country":{"const":"US"}},"required":["country"]},
@@ -545,6 +545,7 @@ fn only_dependent_fields_need_the_post_edit_document() {
         matches!(schema.validate_at(&country, Change::Replace, Some(&us), Some(&doc)),
         Err(CheckError::Violation(e)) if e.kind().keyword() == "required")
     );
+    let doc = iv(json!({"country":"US","zipCode":"10001"}));
     assert!(
         matches!(schema.validate_at(&[Key("zipCode".into())], Change::Remove {final_len:1}, None, Some(&doc)),
         Err(CheckError::Violation(e)) if e.kind().keyword() == "required")
@@ -574,6 +575,135 @@ fn affected_ancestors_use_their_own_post_edit_values() {
             Change::Insert { final_len: 1 },
             Some(&name),
             Some(&valid),
+        )
+        .unwrap();
+}
+
+#[test]
+fn replace_checks_country_before_mutating_the_document() {
+    let schema = compile(json!({
+        "properties":{"country":true},
+        "if":{"properties":{"country":{"const":"US"}}},
+        "then":{"required":["zipCode"]}
+    }));
+    let path = [Key("country".into())];
+    let us = iv(json!("US"));
+    let original = iv(json!({"country":"IL","name":"Tal"}));
+    assert!(matches!(
+        schema.validate_at(&path, Change::Replace, Some(&us), Some(&original)),
+        Err(CheckError::Violation(e)) if e.kind().keyword() == "required"
+            && e.instance().as_ref() == &json!({"country":"US","name":"Tal"})
+    ));
+    assert_eq!(original, iv(json!({"country":"IL","name":"Tal"})));
+
+    let with_zip = iv(json!({"country":"IL","zipCode":"10001"}));
+    schema
+        .validate_at(&path, Change::Replace, Some(&us), Some(&with_zip))
+        .unwrap();
+    assert_eq!(with_zip, iv(json!({"country":"IL","zipCode":"10001"})));
+}
+
+#[test]
+fn nested_replace_is_visible_to_both_ancestor_conditions() {
+    let schema = compile(json!({
+        "if":{"properties":{"address":{"const":{"country":"US"}}}},
+        "then":{"required":["active"]},
+        "properties":{"address":{
+            "properties":{"country":true},
+            "if":{"properties":{"country":{"const":"US"}}},
+            "then":{"required":["zipCode"]}
+        }}
+    }));
+    let path = [Key("address".into()), Key("country".into())];
+    let us = iv(json!("US"));
+    for (doc, missing) in [
+        (json!({"address":{"country":"IL"}}), "active"),
+        (json!({"active":true,"address":{"country":"IL"}}), "zipCode"),
+    ] {
+        let original = iv(doc);
+        let Err(CheckError::Violation(error)) =
+            schema.validate_at(&path, Change::Replace, Some(&us), Some(&original))
+        else {
+            panic!("expected missing {missing}");
+        };
+        assert!(error.to_string().contains(missing));
+    }
+}
+
+#[test]
+fn replacement_view_never_inserts_a_missing_member() {
+    use jsonschema::json::Node;
+    let doc = iv(json!({"name":"Tal"}));
+    let path = [Key("country".into())];
+    let us = iv(json!("US"));
+    let projected = view(&doc).with_edit(&path, Change::Replace, Some(&us));
+    assert!(projected.child(&path[0]).is_none());
+    assert_eq!(projected.to_value().as_ref(), &json!({"name":"Tal"}));
+}
+
+#[test]
+fn nested_insert_and_remove_project_members_and_length_only_on_the_parent() {
+    use jsonschema::json::{Node, Object};
+    let path = [Key("address".into()), Key("zipCode".into())];
+    let zip = iv(json!("10001"));
+    let before = json!({"address":{"country":"US"}});
+    let after = json!({"address":{"country":"US","zipCode":"10001"}});
+    for (original, change, value, expected, len) in [
+        (
+            &before,
+            Change::Insert { final_len: 2 },
+            Some(&zip),
+            &after,
+            2,
+        ),
+        (&after, Change::Remove { final_len: 1 }, None, &before, 1),
+    ] {
+        let doc = iv(original.clone());
+        let root = view(&doc).with_edit(&path, change, value);
+        assert_eq!(root.as_object().unwrap().len(), 1);
+        let address = root.child(&path[0]).unwrap();
+        let object = address.as_object().unwrap();
+        assert_eq!(object.len(), len);
+        assert_eq!(object.members().count(), len);
+        assert_eq!(address.child(&path[1]).is_some(), value.is_some());
+        assert_eq!(root.to_value().as_ref(), expected);
+        assert_eq!(view(&doc).to_value().as_ref(), original);
+    }
+}
+
+#[test]
+fn condition_checks_insert_and_remove_against_the_original_object() {
+    let schema = compile(json!({
+        "properties":{"zipCode":true,"name":true},
+        "if":{"required":["country"]},
+        "then":{"required":["zipCode"],"maxProperties":2}
+    }));
+    let zip = [Key("zipCode".into())];
+    let value = iv(json!("10001"));
+    let empty = iv(json!({"country":"US"}));
+    schema
+        .validate_at(
+            &zip,
+            Change::Insert { final_len: 2 },
+            Some(&value),
+            Some(&empty),
+        )
+        .unwrap();
+    let full = iv(json!({"country":"US","zipCode":"10001"}));
+    assert!(
+        matches!(schema.validate_at(&zip, Change::Remove{final_len:1}, None, Some(&full)),
+        Err(CheckError::Violation(e)) if e.kind().keyword() == "required")
+    );
+    assert!(
+        matches!(schema.validate_at(&[Key("name".into())], Change::Insert{final_len:3}, Some(&value), Some(&full)),
+        Err(CheckError::Violation(e)) if e.kind().keyword() == "maxProperties")
+    );
+    schema
+        .validate_at(
+            &[Key("country".into())],
+            Change::Remove { final_len: 1 },
+            None,
+            Some(&full),
         )
         .unwrap();
 }
