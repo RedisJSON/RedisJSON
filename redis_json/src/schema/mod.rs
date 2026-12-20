@@ -14,10 +14,11 @@
 mod tests;
 mod value;
 
-use std::collections::HashMap;
+use std::{collections::HashMap, sync::Arc};
 
 use ijson::IValue;
-use jsonschema::{paths::Location, Draft, ValidationError, Validator};
+use json_path::json_path::PTrackerElement;
+use jsonschema::{paths::Location, Draft, Retrieve, ValidationError, ValidationOptions, Validator};
 use serde_json::Value;
 use value::{view, Model};
 
@@ -37,65 +38,94 @@ pub(crate) enum CheckError<'a> {
     Violation(ValidationError<'a>),
 }
 
+/// Each node validates the whole subtree rooted at its document path.
 pub(crate) struct Schema {
-    validators: HashMap<String, Validator<Model>>,
+    validator: Validator<Model>,
+    properties: HashMap<String, Self>,
+    items: Option<Box<Self>>,
+    additional_properties: Option<Box<Self>>,
 }
 
 impl Schema {
-    /// Parse with serde_json's default recursion guard, as for ordinary JSON.
     pub(crate) fn compile(input: &[u8]) -> Result<Self, DefinitionError> {
         let schema: Value = serde_json::from_slice(input).map_err(DefinitionError::Json)?;
-        let mut nodes = Vec::new();
-        collect_schemas(&schema, Location::new(), &mut nodes)?;
-
-        // build_map also visits literal objects in enum/const and silently
-        // omits failed compilations. Only compile the checked schema positions.
+        // Reject unsupported rules anywhere before handing the root to the compiler.
+        check_keywords(&schema, Location::new())?;
         let options = jsonschema::options_for::<Model>().with_draft(Draft::Draft202012);
-        let mut validators = HashMap::with_capacity(nodes.len());
-        for (path, node) in nodes {
-            let validator = options
-                .build(node)
-                .map_err(|err| DefinitionError::Invalid {
-                    path: format!("{path}{}", err.instance_path()),
-                    reason: err.masked().to_string(),
-                })?;
-            validators.insert(format!("#{path}"), validator);
+        Self::build(&schema, Location::new(), &options)
+    }
+
+    fn build(
+        schema: &Value,
+        path: Location,
+        options: &ValidationOptions<'_, Arc<dyn Retrieve>, Model>,
+    ) -> Result<Self, DefinitionError> {
+        let validator = options
+            .build(schema)
+            .map_err(|err| DefinitionError::Invalid {
+                path: format!("{path}{}", err.instance_path()),
+                reason: err.masked().to_string(),
+            })?;
+
+        let mut properties = HashMap::new();
+        if let Some(fields) = schema.get("properties").and_then(Value::as_object) {
+            properties.reserve(fields.len());
+            let parent = path.join("properties");
+            for (name, child) in fields {
+                let node = Self::build(child, parent.join(name.as_str()), options)?;
+                properties.insert(name.clone(), node);
+            }
         }
-        Ok(Self { validators })
+        let child = |keyword: &str| {
+            schema
+                .get(keyword)
+                .map(|node| Self::build(node, path.join(keyword), options).map(Box::new))
+                .transpose()
+        };
+        Ok(Self {
+            validator,
+            properties,
+            items: child("items")?,
+            additional_properties: child("additionalProperties")?,
+        })
     }
 
     pub(crate) fn validate<'a>(&self, document: &'a IValue) -> Result<(), CheckError<'a>> {
-        self.validate_at("#", document)
+        self.validator
+            .validate(view(document))
+            .map_err(CheckError::Violation)
     }
 
-    /// The fragment selects a schema, e.g. #/properties/users/items.
-    /// The returned instance path is relative to the supplied value.
+    /// Walk a resolved document path without encoding a JSON Pointer.
+    /// An empty path selects the root. Errors are relative to the supplied value.
     pub(crate) fn validate_at<'a>(
         &self,
-        fragment: &str,
+        path: &[PTrackerElement],
         value: &'a IValue,
     ) -> Result<(), CheckError<'a>> {
-        self.validators
-            .get(fragment)
-            .ok_or(CheckError::UnknownSchemaPath)?
-            .validate(view(value))
-            .map_err(CheckError::Violation)
+        let mut node = self;
+        for step in path {
+            node = match step {
+                PTrackerElement::Key(name) => node
+                    .properties
+                    .get(name)
+                    .or(node.additional_properties.as_deref()),
+                PTrackerElement::Index(_) => node.items.as_deref(),
+            }
+            .ok_or(CheckError::UnknownSchemaPath)?;
+        }
+        node.validate(value)
     }
 
     pub(crate) fn errors<'a>(
         &'a self,
         document: &'a IValue,
     ) -> impl Iterator<Item = ValidationError<'a>> + 'a {
-        self.validators["#"].iter_errors(view(document))
+        self.validator.iter_errors(view(document))
     }
 }
 
-fn collect_schemas<'a>(
-    schema: &'a Value,
-    path: Location,
-    nodes: &mut Vec<(Location, &'a Value)>,
-) -> Result<(), DefinitionError> {
-    nodes.push((path.clone(), schema));
+fn check_keywords(schema: &Value, path: Location) -> Result<(), DefinitionError> {
     // The library checks keyword types and boolean schemas during compilation.
     let Some(object) = schema.as_object() else {
         return Ok(());
@@ -109,13 +139,11 @@ fn collect_schemas<'a>(
                 if let Some(properties) = value.as_object() {
                     let parent = path.join("properties");
                     for (name, child) in properties {
-                        collect_schemas(child, parent.join(name.as_str()), nodes)?;
+                        check_keywords(child, parent.join(name.as_str()))?;
                     }
                 }
             }
-            "items" | "additionalProperties" => {
-                collect_schemas(value, path.join(key.as_str()), nodes)?
-            }
+            "items" | "additionalProperties" => check_keywords(value, path.join(key.as_str()))?,
             "$schema" | "title" | "description" | "type" | "required" | "minProperties"
             | "maxProperties" | "minimum" | "maximum" | "exclusiveMinimum" | "exclusiveMaximum"
             | "multipleOf" | "minLength" | "maxLength" | "enum" | "const" | "minItems"

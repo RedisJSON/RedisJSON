@@ -10,6 +10,7 @@
 use super::*;
 use jsonschema::json::conformance;
 use serde_json::json;
+use PTrackerElement::{Index, Key};
 
 fn iv(value: Value) -> IValue {
     ijson::to_value(value).unwrap()
@@ -41,13 +42,13 @@ fn reuse_schema_for_root_and_subtree() {
     assert_eq!(error.schema_path().as_str(), "/properties/age/minimum");
     schema.validate(&iv(json!({"age":18}))).unwrap();
     schema
-        .validate_at("#/properties/age", &iv(json!(21)))
+        .validate_at(&[Key("age".into())], &iv(json!(21)))
         .unwrap();
     assert!(schema
-        .validate_at("#/properties/age", &iv(json!(17)))
+        .validate_at(&[Key("age".into())], &iv(json!(17)))
         .is_err());
     assert!(matches!(
-        schema.validate_at("#/properties", &doc),
+        schema.validate_at(&[Key("missing".into())], &doc),
         Err(CheckError::UnknownSchemaPath)
     ));
 }
@@ -61,7 +62,7 @@ fn nested_arrays_and_escaped_property_paths() {
         .map(|e| e.instance_path().to_string())
         .collect::<Vec<_>>();
     assert_eq!(paths, ["/0/a~1b~0c", "/1/a~1b~0c"]);
-    let path = "#/items/properties/a~1b~0c";
+    let path = &[Index(1), Key("a/b~c".into())];
     schema.validate_at(path, &iv(json!(0))).unwrap();
     assert!(schema.validate_at(path, &iv(json!(-1))).is_err());
 }
@@ -128,7 +129,7 @@ fn property_names_and_literal_data_are_not_keywords() {
     let doc = iv(json!({"pattern":{"$ref":"data"},"type":[1,2]}));
     schema.validate(&doc).unwrap();
     assert!(matches!(
-        schema.validate_at("#/properties/pattern/const", &doc),
+        schema.validate_at(&[Key("pattern".into()), Key("const".into())], &doc),
         Err(CheckError::UnknownSchemaPath)
     ));
     assert!(schema.validate(&iv(json!({"pattern":{}}))).is_err());
@@ -160,7 +161,7 @@ fn boolean_schemas_and_additional_properties() {
     assert!(compile(json!(false)).validate(&doc).is_err());
     let schema = compile(json!({"additionalProperties":false}));
     assert!(matches!(
-        schema.validate_at("#/additionalProperties", &doc),
+        schema.validate_at(&[Key("other".into())], &doc),
         Err(CheckError::Violation(_))
     ));
 }
@@ -212,4 +213,78 @@ fn object_array_and_number_bounds() {
             keyword
         );
     }
+}
+
+#[test]
+fn nested_properties_use_resolved_document_keys() {
+    let schema = compile(json!({
+        "properties": {
+            "address":{"properties":{"street":{"type":"string","minLength":3}}},
+            "street":{"type":"integer"}
+        }
+    }));
+    let path = [Key("address".into()), Key("street".into())];
+    schema.validate_at(&path, &iv(json!("Oxford"))).unwrap();
+    let short = iv(json!("Ox"));
+    assert!(matches!(schema.validate_at(&path, &short),
+        Err(CheckError::Violation(e)) if e.kind().keyword() == "minLength"));
+    schema
+        .validate_at(&[Key("street".into())], &iv(json!(7)))
+        .unwrap();
+    assert!(
+        matches!(schema.validate_at(&[], &iv(json!({"address":{"street":"Ox"}}))),
+        Err(CheckError::Violation(e)) if e.instance_path().as_str() == "/address/street")
+    );
+}
+
+#[test]
+fn numeric_keys_and_array_indices_select_different_rules() {
+    let schema = compile(json!({
+        "properties":{"0":{"type":"string"}},
+        "items":{"type":"integer"},
+        "additionalProperties":false
+    }));
+    let key = [Key("0".into())];
+    let text = iv(json!("zero"));
+    schema.validate_at(&key, &text).unwrap();
+    for index in [0, 42] {
+        schema.validate_at(&[Index(index)], &iv(json!(7))).unwrap();
+        assert!(matches!(
+            schema.validate_at(&[Index(index)], &text),
+            Err(CheckError::Violation(_))
+        ));
+    }
+    assert!(matches!(
+        schema.validate_at(&[Key("42".into())], &text),
+        Err(CheckError::Violation(_))
+    ));
+}
+
+#[test]
+fn additional_properties_can_contain_nested_rules() {
+    let schema = compile(json!({
+        "properties":{"known":true},
+        "additionalProperties":{"items":{"properties":{"age":{"minimum":18}}}}
+    }));
+    let path = [Key("guest".into()), Index(2), Key("age".into())];
+    assert!(matches!(schema.validate_at(&path, &iv(json!(15))),
+        Err(CheckError::Violation(e)) if e.kind().keyword() == "minimum"));
+    schema.validate_at(&path, &iv(json!(21))).unwrap();
+    // A named field never inherits the fallback, even if a deeper rule is missing.
+    assert!(matches!(
+        schema.validate_at(&[Key("known".into()), Index(2)], &iv(json!(15))),
+        Err(CheckError::UnknownSchemaPath)
+    ));
+}
+
+#[test]
+fn nested_items_below_depth_limit() {
+    let depth = json_path::select_value::MAX_DEPTH - 1;
+    let input = format!("{}false{}", r#"{"items":"#.repeat(depth), "}".repeat(depth));
+    let schema = Schema::compile(input.as_bytes()).unwrap();
+    let path = vec![Index(0); depth];
+    assert!(matches!(
+        schema.validate_at(&path, &iv(json!(0))),
+        Err(CheckError::Violation(_))
+    ));
 }
