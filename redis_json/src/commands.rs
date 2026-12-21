@@ -752,7 +752,7 @@ pub fn json_copy_command_impl<M: Manager>(
     // Detach the selected value and close the source handle before opening a
     // writable handle: the destination may replace the source or an ancestor.
     let (value, source_location) = {
-        let source = manager.open_key_read(ctx, &source_key)?;
+        let source = open_key_read_view(&manager, ctx, &source_key)?;
         let doc = source
             .get_value()?
             .ok_or_else(crate::manager::err_copy_source_key)?;

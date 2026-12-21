@@ -690,6 +690,38 @@ def test_json_copy_sweeps_source_and_destination_before_nx():
             env.assertEqual(env.getSlaveConnection().execute_command('JSON.GET', dst, '$.target'), '[{"live":1}]')
 
 
+def test_json_copy_filters_replica_local_expiry_only_for_client_commands():
+    from unittest import TestCase
+    from redis.exceptions import ResponseError
+    from test_json_copy import copy_response
+
+    env = _lazy_only_env()
+    if not env.useSlaves or env.isCluster():
+        env.skip()
+    env.skipOnVersionSmaller('8.6')
+    primary, replica = env.getConnection(), env.getSlaveConnection()
+    primary.execute_command('JSON.SET', 'src', '$', '{"live":1,"old":2}')
+    env.assertEqual(primary.execute_command('WAIT', 1, 10000), 1)
+    original = replica.config_get('replica-read-only')['replica-read-only']
+    replica.config_set('replica-read-only', 'no')
+    try:
+        env.assertEqual(replica.execute_command(CMD, 'src', 1, 'PATHS', 1, '$.old'), [1])
+        env.assertEqual(replica.execute_command('JSON.GET', 'src'), '{"live":1}')
+        payload = replica.execute_command('DUMP', 'src', NEVER_DECODE=True)
+        reply = replica.execute_command('JSON.COPY', 'src', '$', 'dst', '$')
+        env.assertEqual(reply, copy_response(env, [('$', '{"live":1}')]))
+        env.assertEqual(replica.execute_command('JSON.GET', 'dst'), '{"live":1}')
+        with TestCase().assertRaisesRegex(ResponseError, 'source path does not exist'):
+            replica.execute_command('JSON.COPY', 'src', '$.old', 'missing', '$')
+        env.assertEqual(replica.exists('missing'), 0)
+        env.assertEqual(replica.execute_command('DUMP', 'src', NEVER_DECODE=True), payload)
+        primary.execute_command('JSON.COPY', 'src', '$.old', 'replayed', '$')
+        env.assertEqual(primary.execute_command('WAIT', 1, 10000), 1)
+        env.assertEqual(replica.execute_command('JSON.GET', 'replayed'), '2')
+    finally:
+        replica.config_set('replica-read-only', original)
+
+
 def test_lazy_expiration_skips_multikey_commands_and_only_deletes_object_members():
     env = _lazy_only_env()
     env.skipOnVersionSmaller('8.6')
