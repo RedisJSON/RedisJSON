@@ -641,6 +641,25 @@ def test_lazy_expiration_sweeps_due_siblings_and_keeps_future_deadlines():
     env.expect(CMD, 'doc', FUTURE, 'XX', 'PATHS', 1, '$.a').equal([0])
 
 
+def test_write_pause_hides_expired_members_without_sweeping():
+    env = _lazy_only_env()
+    if env.isCluster() or env.useSlaves or env.useAof:
+        env.skip()
+    env.skipOnVersionSmaller('8.6')
+    env.expect('JSON.SET', 'doc', '$', '{"old":1,"keep":2}').ok()
+    _expire_soon(env, 'doc', '$.old')
+    payload = env.cmd('DUMP', 'doc', NEVER_DECODE=True)
+    env.expect('CLIENT', 'PAUSE', 5000, 'WRITE').ok()
+    try:
+        env.expect('JSON.MGET', 'doc', '$.old').equal(['[]'])
+        env.expect('JSON.GET', 'doc').equal('{"keep":2}')
+        env.assertEqual(env.cmd('DUMP', 'doc', NEVER_DECODE=True), payload)
+    finally:
+        env.cmd('CLIENT', 'UNPAUSE')
+    env.expect('JSON.GET', 'doc').equal('{"keep":2}')
+    env.assertNotEqual(env.cmd('DUMP', 'doc', NEVER_DECODE=True), payload)
+
+
 def test_lazy_expiration_deletes_key_only_when_sweep_empties_root():
     env = _lazy_only_env()
     env.skipOnVersionSmaller('8.6')

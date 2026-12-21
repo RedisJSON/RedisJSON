@@ -233,7 +233,10 @@ const REPLAY: ContextFlags = ContextFlags::REPLICATED.union(ContextFlags::LOADIN
 
 pub fn sweep<M: Manager>(manager: &M, ctx: &Context, key: &RedisString) -> RedisResult<usize> {
     let id = CLASS.load(Ordering::Relaxed);
-    if id < 0 || ctx.get_flags().intersects(ContextFlags::SLAVE | REPLAY) {
+    if id < 0
+        || ctx.get_flags().intersects(ContextFlags::SLAVE | REPLAY)
+        || ctx.avoid_replication_traffic()
+    {
         return Ok(0);
     }
     let mut empty_key = None;
@@ -322,7 +325,9 @@ pub(crate) fn open_key_read_view<M: Manager>(
         return Ok(VisibleRead::Stored(stored));
     }
     let flags = ctx.get_flags();
-    if flags.contains(ContextFlags::SLAVE) && !flags.intersects(REPLAY) {
+    if !flags.intersects(REPLAY)
+        && (flags.contains(ContextFlags::SLAVE) || ctx.avoid_replication_traffic())
+    {
         if let Some(doc) = stored.get_value()? {
             if let Some(filtered) = with_due_entries(ctx, key, id, |entries, now, _| {
                 let paths = entries
