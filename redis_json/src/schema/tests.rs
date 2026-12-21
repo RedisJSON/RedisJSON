@@ -145,12 +145,12 @@ fn property_names_and_literal_data_are_not_keywords() {
     schema.validate(&doc).unwrap();
     assert!(matches!(
         schema.validate_at(
-            &[Key("pattern".into()), Key("const".into())],
+            &[Key("pattern".into()), Key("$ref".into())],
             Change::Replace,
-            Some(&doc),
-            None
+            Some(&iv(json!("changed"))),
+            Some(&doc)
         ),
-        Err(CheckError::UnknownSchemaPath)
+        Err(CheckError::Violation(e)) if e.kind().keyword() == "const"
     ));
     assert!(schema.validate(&iv(json!({"pattern":{}}))).is_err());
 }
@@ -467,10 +467,9 @@ fn conditional_dependencies_are_local_to_the_object() {
         "then":{"required":["zipCode"]},
         "else":{"properties":{"address":{"required":["city"]}}}
     }}));
-    assert!(schema.root().conditional.is_none());
+    assert!(schema.root().rules.is_empty());
     let item = &schema[schema.root().items.unwrap()];
-    let ConditionalDependencies::Fields(fields) = &item.conditional.as_ref().unwrap().dependencies
-    else {
+    let Dependencies::Fields(fields) = &item.rules[0].dependencies else {
         panic!("expected named dependencies")
     };
     assert_eq!(
@@ -486,8 +485,8 @@ fn nested_conditionals_can_depend_on_any_child() {
         "then":{"if":{"required":["zipCode"]},"else":{"maxProperties":2}}
     }));
     assert!(matches!(
-        &schema.root().conditional.as_ref().unwrap().dependencies,
-        ConditionalDependencies::AnyChild
+        &schema.root().rules[0].dependencies,
+        Dependencies::AnyChild
     ));
 }
 
@@ -495,7 +494,7 @@ fn nested_conditionals_can_depend_on_any_child() {
 fn standalone_conditional_keywords_have_no_dependencies() {
     for keyword in ["if", "then", "else"] {
         let schema = compile(json!({(keyword):{"required":["unused"]}}));
-        assert!(schema.root().conditional.is_none());
+        assert!(schema.root().rules.is_empty());
     }
 }
 
@@ -507,7 +506,7 @@ fn conditional_validator_checks_only_the_selected_branch() {
         "then":{"maxProperties":5},
         "else":{"required":["fallback"]}
     }));
-    let validator = &schema.root().conditional.as_ref().unwrap().validator;
+    let validator = &schema.root().rules[0].validator;
     let five = iv(json!({"country":"US","a":1,"b":2,"c":3,"d":4}));
     assert!(schema.validate(&five).is_err());
     validator.validate(view(&five)).unwrap();
@@ -889,4 +888,87 @@ fn many_references_compile_one_shared_subtree() {
         "properties":fields
     }));
     assert_eq!(schema.nodes.len(), 3);
+}
+
+#[test]
+fn modified_only_checks_ancestor_literals_before_the_leaf() {
+    let original = iv(json!({"cfg":{"x":1}}));
+    let path = [Key("cfg".into()), Key("x".into())];
+    for (keyword, allowed, valid, invalid) in [
+        ("const", json!({"x":1}), 1, 2),
+        ("enum", json!([{"x":1},{"x":2}]), 2, 3),
+    ] {
+        let schema = compile(json!({"properties":{"cfg":{
+            (keyword): allowed, "properties":{"x":{"type":"integer"}}
+        }}}));
+        schema
+            .validate_at(
+                &path,
+                Change::Replace,
+                Some(&iv(json!(valid))),
+                Some(&original),
+            )
+            .unwrap();
+        assert!(matches!(
+            schema.validate_at(&path, Change::Replace, Some(&iv(json!(invalid))), Some(&original)),
+            Err(CheckError::Violation(e)) if e.kind().keyword() == keyword
+        ));
+    }
+}
+
+#[test]
+fn ancestor_const_checks_insert_and_remove_without_a_child_schema() {
+    let schema = compile(json!({"const":{"cfg":{"x":1}}}));
+    let doc = iv(json!({"cfg":{"x":1}}));
+    for (field, change, value) in [
+        ("y", Change::Insert { final_len: 2 }, Some(iv(json!(2)))),
+        ("x", Change::Remove { final_len: 0 }, None),
+    ] {
+        let path = [Key("cfg".into()), Key(field.into())];
+        assert!(
+            matches!(schema.validate_at(&path, change, value.as_ref(), Some(&doc)),
+            Err(CheckError::Violation(e)) if e.kind().keyword() == "const")
+        );
+    }
+}
+
+#[test]
+fn ancestor_enum_does_not_activate_an_unrelated_conditional() {
+    let schema = compile(json!({
+        "enum":[{"x":1,"flag":true},{"x":2,"flag":true}],
+        "properties":{"x":true},
+        "if":{"required":["flag"]},"then":{"required":["legacy"]}
+    }));
+    let rules = &schema.root().rules;
+    assert_eq!(rules.len(), 2);
+    assert!(matches!(rules[0].dependencies, Dependencies::AnyChild));
+    assert!(matches!(rules[1].dependencies, Dependencies::Fields(_)));
+    let doc = iv(json!({"x":1,"flag":true}));
+    schema
+        .validate_at(
+            &[Key("x".into())],
+            Change::Replace,
+            Some(&iv(json!(2))),
+            Some(&doc),
+        )
+        .unwrap();
+}
+
+#[test]
+fn matching_rules_check_the_same_proposed_object_in_order() {
+    let schema = compile(json!({
+        "enum":[{"country":"IL"},{"country":"US"}],
+        "properties":{"country":true},
+        "if":{"properties":{"country":{"const":"US"}}},
+        "then":{"required":["zipCode"]}
+    }));
+    let doc = iv(json!({"country":"IL"}));
+    let path = [Key("country".into())];
+    for (country, keyword) in [("CA", "enum"), ("US", "required")] {
+        let value = iv(json!(country));
+        assert!(matches!(
+            schema.validate_at(&path, Change::Replace, Some(&value), Some(&doc)),
+            Err(CheckError::Violation(e)) if e.kind().keyword() == keyword
+        ));
+    }
 }

@@ -66,21 +66,21 @@ pub(crate) struct SchemaNode {
     additional_properties: Option<NodeId>,
     reference: Option<NodeId>,
     local_rules: Option<Box<LocalRules>>,
-    conditional: Option<Box<Conditional>>,
+    rules: Box<[Rule]>,
 }
 
-struct Conditional {
-    dependencies: ConditionalDependencies,
+struct Rule {
+    dependencies: Dependencies,
     validator: Validator<Model>,
 }
 
-/// A change to any of these direct children can affect the same conditional.
-enum ConditionalDependencies {
+/// Direct children whose edits can affect a rule on this node.
+enum Dependencies {
     Fields(Box<[Box<str>]>),
     AnyChild,
 }
 
-impl ConditionalDependencies {
+impl Dependencies {
     fn affected_by(&self, step: &PTrackerElement) -> bool {
         match (self, step) {
             (Self::AnyChild, _) => true,
@@ -91,7 +91,7 @@ impl ConditionalDependencies {
         }
     }
 
-    fn from_schema<'a>(schema: &'a Value, lookup: &Lookup<'a>) -> Option<Self> {
+    fn for_conditional<'a>(schema: &'a Value, lookup: &Lookup<'a>) -> Option<Self> {
         schema.get("if")?;
         let mut pending: SmallVec<[_; 3]> = refs::branches(schema).collect();
         let mut fields = Vec::new();
@@ -234,22 +234,29 @@ impl SchemaNode {
                 })
         };
         let validator = compile(schema)?;
-        let conditional =
-            if let Some(dependencies) = ConditionalDependencies::from_schema(schema, lookup) {
-                // Exclude sibling rules so unrelated violations cannot fail a partial check.
-                let fragment = Value::Object(
-                    ["if", "then", "else"]
-                        .into_iter()
-                        .filter_map(|key| schema.get(key).map(|value| (key.into(), value.clone())))
-                        .collect(),
-                );
-                Some(Box::new(Conditional {
-                    dependencies,
-                    validator: compile(&fragment)?,
-                }))
-            } else {
-                None
-            };
+        // Keep whole-value comparisons separate from field-specific conditions.
+        let compile_rule = |keywords: &[&str], dependencies| {
+            let fragment = Value::Object(
+                keywords
+                    .iter()
+                    .filter_map(|&key| schema.get(key).map(|v| (key.into(), v.clone())))
+                    .collect(),
+            );
+            compile(&fragment).map(|validator| Rule {
+                dependencies,
+                validator,
+            })
+        };
+        let has_literals = schema.get("const").is_some() || schema.get("enum").is_some();
+        let conditional = Dependencies::for_conditional(schema, lookup);
+        let mut rules =
+            Vec::with_capacity(usize::from(has_literals) + usize::from(conditional.is_some()));
+        if has_literals {
+            rules.push(compile_rule(&["const", "enum"], Dependencies::AnyChild)?);
+        }
+        if let Some(dependencies) = conditional {
+            rules.push(compile_rule(&["if", "then", "else"], dependencies)?);
+        }
 
         let mut properties = HashMap::new();
         if let Some(fields) = schema.get("properties").and_then(Value::as_object) {
@@ -266,7 +273,7 @@ impl SchemaNode {
             additional_properties: child("additionalProperties"),
             reference: lookup(schema).map(|node| index.intern(node, lookup)),
             local_rules: LocalRules::from_schema(schema),
-            conditional,
+            rules: rules.into_boxed_slice(),
         })
     }
 }
@@ -283,7 +290,7 @@ impl Schema {
             .map_err(CheckError::Violation)
     }
 
-    /// Only affected conditionals read the document. For resolved object paths,
+    /// Only affected ancestor rules read the document. For resolved object paths,
     /// pass the original document. Array paths still require the post-edit document.
     pub(crate) fn validate_at<'a>(
         &self,
@@ -295,9 +302,9 @@ impl Schema {
         let mut cursor = None;
         let mut descend = |node: &SchemaNode, index: usize| {
             let step = &path[index];
-            if let Some(rule) = node
-                .conditional
-                .as_ref()
+            for rule in node
+                .rules
+                .iter()
                 .filter(|rule| rule.dependencies.affected_by(step))
             {
                 // Resume at the last checked ancestor instead of walking from the root again.
