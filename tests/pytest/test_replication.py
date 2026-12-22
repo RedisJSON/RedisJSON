@@ -55,6 +55,10 @@ ROWS = [
     ('json.expireat', BASE, ['JSON.EXPIREAT', 'k', 4102444800, 'NX', 'PATHS', 2, '$.missing', '$.a'],
      [['JSON.PEXPIRETIME', 'k', 'PATHS', 1, '$.a']]),
     ('json.pexpireat', BASE, ['JSON.PEXPIREAT', 'k', '0', 'PATHS', '1', '$.a'], READ_K),
+    ('json.expire', BASE, ['JSON.EXPIRE', 'k', 60, 'PATHS', 1, '$.a'],
+     [['JSON.PEXPIRETIME', 'k', 'PATHS', 1, '$.a']]),
+    ('json.pexpire', BASE, ['JSON.PEXPIRE', 'k', 60000, 'PATHS', 2, '$.a', '$.missing', 'NX'],
+     [['JSON.PEXPIRETIME', 'k', 'PATHS', 1, '$.a']]),
     ('json.persist', BASE + [['JSON.PEXPIREAT', 'k', 4102444800000, 'PATHS', 1, '$.a']],
      ['JSON.PERSIST', 'k', 'PATHS', 1, '$.a'], [['JSON.PEXPIRETIME', 'k', 'PATHS', 1, '$.a']]),
 ]
@@ -121,7 +125,8 @@ def testWriteCommandsReplicate(env):
     master, slave = env.getConnection(), env.getSlaveConnection()
     _wait_link_up(env)
     for cmd, setup, write, reads in ROWS:
-        if cmd in ('json.expireat', 'json.pexpireat', 'json.persist') and server_version_is_less_than('8.6'):
+        if (cmd in ('json.expireat', 'json.pexpireat', 'json.expire', 'json.pexpire', 'json.persist')
+                and server_version_is_less_than('8.6')):
             # The command uses RedisModule_CreateKeyMetaClass which was introduced in redis 8.6
             continue
         _verify_row(env, master, slave, cmd, setup, write, reads)

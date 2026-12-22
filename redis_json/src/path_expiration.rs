@@ -124,6 +124,14 @@ fn now_ms() -> u64 {
     unsafe { raw::RedisModule_CachedMicroseconds.unwrap()() as u64 / 1000 }
 }
 
+pub(crate) fn time_base_ms(relative: bool) -> RedisResult<u64> {
+    if !relative {
+        return Ok(0);
+    }
+    class_id()?;
+    Ok(now_ms())
+}
+
 fn next_deadline(ctx: &Context, key: &RedisString) -> Option<u64> {
     with_entries(ctx, key, CLASS.load(Ordering::Relaxed), |metadata| {
         metadata.and_then(|(entries, _)| entries.first().map(|e| e.deadline_ms))

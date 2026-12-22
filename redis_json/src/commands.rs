@@ -384,8 +384,8 @@ macro_rules! json_path_command {
 
 #[macro_export]
 #[rustfmt::skip]
-macro_rules! json_expireat_command {
-    ($name:literal, $summary:literal, $timestamp:literal, $item:item) => {
+macro_rules! json_expire_command {
+    ($name:literal, $summary:literal, $time_name:literal, $time_type:ident, $item:item) => {
         #[::redis_module_macros::command({
             name: $name,
             flags: [Write, DenyOOM],
@@ -400,7 +400,7 @@ macro_rules! json_expireat_command {
             }],
             args: [
                 { name: "key", arg_type: Key, key_spec_index: 0 },
-                { name: $timestamp, arg_type: UnixTime },
+                { name: $time_name, arg_type: $time_type },
                 {
                     name: "condition", arg_type: OneOf, flags: [Optional],
                     subargs: [
@@ -459,7 +459,7 @@ fn parse_expiration_paths<'a>(
     Ok(())
 }
 
-pub fn json_expireat_command_impl<M: Manager, const MILLIS_PER_UNIT: i64>(
+pub fn json_expire_command_impl<M: Manager, const MILLIS_PER_UNIT: i64, const RELATIVE: bool>(
     manager: M,
     ctx: &Context,
     mut args: Vec<RedisString>,
@@ -470,11 +470,13 @@ pub fn json_expireat_command_impl<M: Manager, const MILLIS_PER_UNIT: i64>(
         return Err(RedisError::WrongArity);
     }
     let key = &args[1];
-    let timestamp = args[2].parse_integer()?;
-    if !(0..=path_expiration::MAX_TIMESTAMP as i64 / MILLIS_PER_UNIT).contains(&timestamp) {
+    let time = args[2].parse_integer()?;
+    let base_ms = path_expiration::time_base_ms(RELATIVE)? as i64;
+    let max_time = (path_expiration::MAX_TIMESTAMP as i64 - base_ms) / MILLIS_PER_UNIT;
+    if !(0..=max_time).contains(&time) {
         return Err(RedisError::Str("ERR invalid expire time"));
     }
-    let timestamp_ms = (timestamp * MILLIS_PER_UNIT) as u64;
+    let timestamp_ms = (base_ms + time * MILLIS_PER_UNIT) as u64;
 
     let holder = manager.open_key_read(ctx, key)?;
     let doc = holder.get_value()?;
@@ -502,10 +504,11 @@ pub fn json_expireat_command_impl<M: Manager, const MILLIS_PER_UNIT: i64>(
     drop(holder);
     let replies = path_expiration::apply(&manager, ctx, key, paths, timestamp_ms, condition)?;
     let accepted = replies.iter().filter(|&&reply| reply == 1).count();
-    if MILLIS_PER_UNIT == 1 && accepted == replies.len() {
+    let canonical = !RELATIVE && MILLIS_PER_UNIT == 1;
+    if canonical && accepted == replies.len() {
         manager.apply_changes(ctx);
     } else if accepted != 0 {
-        if MILLIS_PER_UNIT != 1 {
+        if !canonical {
             args[2] = ctx.create_string(timestamp_ms.to_string());
         }
         let count = ctx.create_string(accepted.to_string());
@@ -582,17 +585,24 @@ fn deadline_replies<M: Manager>(
     crate::path_expiration::deadlines(ctx, key, paths, persist)
 }
 
-pub fn json_expiretime_command_impl<M: Manager, const MILLIS_PER_UNIT: u64>(
+pub fn json_expiretime_command_impl<
+    M: Manager,
+    const MILLIS_PER_UNIT: u64,
+    const RELATIVE: bool,
+>(
     manager: M,
     ctx: &Context,
     args: Vec<RedisString>,
 ) -> RedisResult {
     let replies = deadline_replies(&manager, ctx, &args, false)?;
+    let base_ms = crate::path_expiration::time_base_ms(RELATIVE)?;
     let values = replies.into_iter().map(|ms| {
         if ms < 0 {
             ms
         } else {
-            (ms as u64).div_ceil(MILLIS_PER_UNIT) as i64
+            (ms as u64)
+                .saturating_sub(base_ms)
+                .div_ceil(MILLIS_PER_UNIT) as i64
         }
     });
     Ok(RedisValue::Array(values.map(RedisValue::Integer).collect()))

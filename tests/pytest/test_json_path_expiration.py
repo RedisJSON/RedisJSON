@@ -52,6 +52,70 @@ def test_json_pexpireat_compared_to_hash():
     env.expect(CMD, 'string', future, 'PATHS', 1, '$.a').raiseError().contains('wrong Redis type')
 
 
+def test_json_pexpire_and_pttl_match_hash():
+    env = _lazy_only_env()
+    env.skipOnVersionSmaller('8.6')
+    doc, hkey = '{ttl}:doc', '{ttl}:hash'
+    env.expect('JSON.PEXPIRE', doc, 1000, 'PATHS', 1, '$.a.b').equal([-2])
+    env.expect('JSON.PTTL', doc, 'PATHS', 1, '$.a.b').equal([-2])
+    env.expect('JSON.SET', doc, '$', '{"a":{"b":null},"plain":1}').ok()
+    env.expect('HSET', hkey, 'a.b', '', 'plain', 1).equal(2)
+    for ttl, flag in [(60001, 'NX'), (120002, 'GT'), (60003, 'LT')]:
+        env.expect('EVAL', """
+            local t = redis.call('TIME')
+            local now = t[1] * 1000 + math.floor(t[2] / 1000)
+            local j = redis.call('JSON.PEXPIRE', KEYS[1], ARGV[1], ARGV[2], 'PATHS', 3, '$.a.b', '$.missing', '.a.b')
+            local h = redis.call('HPEXPIRE', KEYS[2], ARGV[1], ARGV[2], 'FIELDS', 3, 'a.b', 'missing', 'a.b')
+            local deadline = redis.call('JSON.PEXPIRETIME', KEYS[1], 'PATHS', 1, '$.a.b')[1]
+            return {j, h, deadline - now,
+                    redis.call('JSON.PTTL', KEYS[1], 'paths', 3, '$.a.b', '$.plain', '$.missing'),
+                    redis.call('HPTTL', KEYS[2], 'FIELDS', 3, 'a.b', 'plain', 'missing')}
+        """, 2, doc, hkey, ttl, flag).equal([[1, -2, 0], [1, -2, 0], ttl, [ttl, -1, -2], [ttl, -1, -2]])
+    env.expect('JSON.PEXPIRE', doc, 0, 'XX', 'PATHS', 2, '$.a.b', '$.plain').equal([2, 0])
+    env.expect('JSON.PTTL', doc, 'PATHS', 2, '$.a.b', '$.plain').equal([-2, -1])
+    env.expect('JSON.GET', doc, '$.a').equal('[{}]')
+
+
+def test_json_expire_and_ttl_match_hash():
+    env = _lazy_only_env()
+    env.skipOnVersionSmaller('8.6')
+    doc, hkey = '{ttl}:doc', '{ttl}:hash'
+    env.expect('JSON.EXPIRE', doc, 60, 'PATHS', 1, '$.a').equal([-2])
+    env.expect('JSON.TTL', doc, 'PATHS', 1, '$.a').equal([-2])
+    env.expect('JSON.SET', doc, '$', '{"a":1,"b":2,"plain":3}').ok()
+    env.expect('HSET', hkey, 'a', 1, 'b', 2, 'plain', 3).equal(3)
+    env.expect('EVAL', """
+        local j = redis.call('JSON.EXPIRE', KEYS[1], 60, 'NX', 'PATHS', 2, '$.a', '$.a')
+        local h = redis.call('HEXPIRE', KEYS[2], 60, 'NX', 'FIELDS', 2, 'a', 'a')
+        redis.call('JSON.PEXPIRE', KEYS[1], 60001, 'PATHS', 1, '$.b')
+        redis.call('HPEXPIRE', KEYS[2], 60001, 'FIELDS', 1, 'b')
+        return {j, h, redis.call('JSON.PTTL', KEYS[1], 'PATHS', 2, '$.a', '$.b'),
+                redis.call('JSON.TTL', KEYS[1], 'PATHS', 4, '$.a', '$.b', '$.plain', '$.missing'),
+                redis.call('HTTL', KEYS[2], 'FIELDS', 4, 'a', 'b', 'plain', 'missing')}
+    """, 2, doc, hkey).equal([[1, 0], [1, 0], [60000, 60001], [60, 61, -1, -2], [60, 61, -1, -2]])
+    env.expect('JSON.EXPIRE', doc, 0, 'XX', 'PATHS', 2, '$.a', '$.plain').equal([2, 0])
+    env.expect('JSON.TTL', doc, 'PATHS', 2, '$.a', '$.plain').equal([-2, -1])
+
+
+def test_json_pexpire_validates_absolute_limit_before_mutation():
+    env = _lazy_only_env()
+    env.skipOnVersionSmaller('8.6')
+    env.expect('JSON.SET', 'doc', '$', '{"a":1}').ok()
+    script = """
+        local t = redis.call('TIME')
+        local now = t[1] * 1000 + math.floor(t[2] / 1000)
+        return redis.call('JSON.PEXPIRE', KEYS[1], ARGV[1] - now, 'PATHS', 1, '$.a')
+    """
+    env.expect('EVAL', script, 1, 'doc', 70368744177663).equal([1])
+    env.expect('EVAL', script, 1, 'doc', 70368744177664).raiseError().contains('invalid expire time')
+    env.expect('JSON.EXPIRE', 'doc', 70368744177, 'PATHS', 1, '$.a').raiseError().contains('invalid expire time')
+    for ttl in (-1, 9223372036854775807, '1.5', 'not-an-integer'):
+        for cmd in ('JSON.EXPIRE', 'JSON.PEXPIRE'):
+            env.expect(cmd, 'doc', ttl, 'PATHS', 1, '$.a').raiseError()
+    env.expect('JSON.PEXPIRE', 'doc', 0, 'PATHS', 2, '$.a', '$[*]').raiseError()
+    env.expect('JSON.PEXPIRETIME', 'doc', 'PATHS', 1, '$.a').equal([70368744177663])
+
+
 def test_json_expireat_matches_hash_and_compares_in_milliseconds():
     env = Env(decodeResponses=True)
     env.skipOnVersionSmaller('8.6')
@@ -119,7 +183,7 @@ def test_expiration_metadata_commands_validate_before_persisting():
     env.expect('JSON.SET', 'doc', '$', '{"a":1}').ok()
     env.expect(CMD, 'doc', FUTURE, 'PATHS', 1, '$.a').equal([1])
     env.expect('SET', 'string', 'not-json').equal(True)
-    for cmd in ('JSON.PERSIST', 'JSON.EXPIRETIME', 'JSON.PEXPIRETIME'):
+    for cmd in ('JSON.PERSIST', 'JSON.EXPIRETIME', 'JSON.PEXPIRETIME', 'JSON.TTL', 'JSON.PTTL'):
         for args in [('FIELDS', 1, '$.a'), ('PATHS', 0, '$.a'), ('PATHS', 1, '$.a', '$.a'),
                      ('PATHS', 2, '$.a'), ('PATHS', 2, '$.a', '$[*]'), ('PATHS', 1, '$')]:
             env.expect(cmd, 'doc', *args).raiseError()
@@ -134,7 +198,7 @@ def test_expiration_metadata_commands_hide_due_ancestors_without_sweeping():
     env.expect('JSON.SET', 'doc', '$', '{"a":{"b":1}}').ok()
     env.expect(CMD, 'doc', FUTURE, 'PATHS', 1, '$.a.b').equal([1])
     _expire_soon(env, 'doc', '$.a')
-    for cmd in ('JSON.EXPIRETIME', 'JSON.PEXPIRETIME', 'JSON.PERSIST'):
+    for cmd in ('JSON.EXPIRETIME', 'JSON.PEXPIRETIME', 'JSON.TTL', 'JSON.PTTL', 'JSON.PERSIST'):
         env.expect(cmd, 'doc', 'PATHS', 2, '$.a', '$.a.b').equal([-2, -2])
         env.expect('EXISTS', 'doc').equal(1)
     env.expect('CONFIG', 'SET', TIME_PERCENT, 5).ok()
@@ -211,10 +275,12 @@ def test_persist_replay_matches_hash_on_writable_replica():
             redis.call('HPEXPIREAT', KEYS[2], now, 'FIELDS', 1, 'shared')
             return {now, redis.call('JSON.PEXPIRETIME', KEYS[1], 'PATHS', 1, '$.shared'),
                     redis.call('HPEXPIRETIME', KEYS[2], 'FIELDS', 1, 'shared'),
+                    redis.call('JSON.PTTL', KEYS[1], 'PATHS', 1, '$.shared'),
+                    redis.call('HPTTL', KEYS[2], 'FIELDS', 1, 'shared'),
                     redis.call('JSON.PERSIST', KEYS[1], 'PATHS', 1, '$.shared'),
                     redis.call('HPERSIST', KEYS[2], 'FIELDS', 1, 'shared')}
         """, 2, 'doc', 'hash')
-        env.assertEqual(boundary, [[now], [now], [1], [1]])
+        env.assertEqual(boundary, [[now], [now], [0], [0], [1], [1]])
     finally:
         replica.config_set('replica-read-only', original)
 
@@ -385,12 +451,7 @@ def _wait_for_active_deletion(env, conn, key):
 
 def _expire_soon(env, key, *paths, conn=None):
     conn = conn or env.getClusterConnectionIfNeeded()
-    script = """
-        local t = redis.call('TIME')
-        local deadline = t[1] * 1000 + math.floor(t[2] / 1000) + 25
-        return redis.call('JSON.PEXPIREAT', KEYS[1], deadline, 'PATHS', #ARGV, unpack(ARGV))
-    """
-    env.assertEqual(conn.eval(script, 1, key, *paths), [1] * len(paths))
+    env.assertEqual(conn.execute_command('JSON.PEXPIRE', key, 25, 'PATHS', len(paths), *paths), [1] * len(paths))
     sleep(0.05)
 
 
@@ -897,15 +958,22 @@ def test_partial_deadline_assignment_writes_only_accepted_paths_to_aof():
         env.expect(CMD, 'doc', FUTURE, 'PATHS', 4, '$.b', '$.missing', "$['a.b']", '$.b').equal([1, -2, 1, 1])
         env.expect(CMD, 'doc', FUTURE, 'NX', 'PATHS', 1, '$.b').equal([0])
         env.expect('JSON.EXPIREAT', 'doc', FUTURE // 1000 + 1, 'PATHS', 1, '$.b', 'XX').equal([1])
+        deadlines = []
+        for cmd, ttl in [('JSON.PEXPIRE', 60000), ('JSON.EXPIRE', 120)]:
+            env.expect(cmd, 'doc', ttl, 'PATHS', 1, "$['a.b']").equal([1])
+            deadlines.append(env.cmd('JSON.PEXPIRETIME', 'doc', 'PATHS', 1, "$['a.b']")[0])
         env.expect('WAITAOF', 1, 0, 5000).equal([1, 0])
         payload = fd.read()
     expected = Connection().pack_command(CMD, 'doc', FUTURE, 'PATHS', 3, '$.b', "$['a.b']", '$.b')
     env.assertContains(b''.join(expected), payload)
     expected = Connection().pack_command(CMD, 'doc', FUTURE + 1000, 'PATHS', 1, '$.b', 'XX')
     env.assertContains(b''.join(expected), payload)
-    env.assertEqual(payload.upper().count(CMD.encode()), 2)
+    for deadline in deadlines:
+        expected = Connection().pack_command(CMD, 'doc', deadline, 'PATHS', 1, "$['a.b']")
+        env.assertContains(b''.join(expected), payload)
+    env.assertEqual(payload.upper().count(CMD.encode()), 4)
     env.expect('DEBUG', 'LOADAOF').ok()
-    env.expect('JSON.PEXPIRETIME', 'doc', 'PATHS', 2, '$.b', "$['a.b']").equal([FUTURE + 1000, FUTURE])
+    env.expect('JSON.PEXPIRETIME', 'doc', 'PATHS', 2, '$.b', "$['a.b']").equal([FUTURE + 1000, deadlines[-1]])
 
 
 def test_past_deadline_replays_deletions_not_the_assignment():
@@ -1013,7 +1081,8 @@ def test_deadline_query_and_persist_command_info():
     env = Env(decodeResponses=True)
     if server_version_is_less_than('7.0.0'):
         env.skip()
-    for cmd, flag in [('JSON.EXPIRETIME', 'readonly'), ('JSON.PEXPIRETIME', 'readonly'), ('JSON.PERSIST', 'write')]:
+    for cmd, flag in [('JSON.EXPIRETIME', 'readonly'), ('JSON.PEXPIRETIME', 'readonly'),
+                      ('JSON.TTL', 'readonly'), ('JSON.PTTL', 'readonly'), ('JSON.PERSIST', 'write')]:
         env.expect('COMMAND GETKEYS', cmd, 'doc', 'PATHS', 1, '$.a').equal(['doc'])
         info = env.cmd('COMMAND INFO ' + cmd)[0]
         env.assertEqual(info[1], -5)
@@ -1024,14 +1093,22 @@ def test_deadline_query_and_persist_command_info():
 
 
 def test_json_pexpireat_command_info():
-    _check_expireat_command_info(CMD, 'unix-time-milliseconds')
+    _check_expire_command_info(CMD, 'unix-time-milliseconds', 'unix-time')
 
 
 def test_json_expireat_command_info():
-    _check_expireat_command_info('JSON.EXPIREAT', 'unix-time-seconds')
+    _check_expire_command_info('JSON.EXPIREAT', 'unix-time-seconds', 'unix-time')
 
 
-def _check_expireat_command_info(cmd, timestamp_name):
+def test_json_expire_command_info():
+    _check_expire_command_info('JSON.EXPIRE', 'seconds', 'integer')
+
+
+def test_json_pexpire_command_info():
+    _check_expire_command_info('JSON.PEXPIRE', 'milliseconds', 'integer')
+
+
+def _check_expire_command_info(cmd, time_name, time_type):
     env = Env(decodeResponses=True)
     if server_version_is_less_than('7.0.0'):
         env.skip()
@@ -1042,8 +1119,8 @@ def _check_expireat_command_info(cmd, timestamp_name):
     env.assertEqual(info[3:6], [1, 1, 1])
     docs = _extract_docs_for_command(env.cmd('COMMAND DOCS ' + cmd), cmd.lower())
     key, timestamp, condition, paths = map(_kv_list_to_dict, docs['arguments'])
-    env.assertEqual((key['type'], timestamp['type']), ('key', 'unix-time'))
-    env.assertEqual(timestamp['name'], timestamp_name)
+    env.assertEqual((key['type'], timestamp['type']), ('key', time_type))
+    env.assertEqual(timestamp['name'], time_name)
     env.assertContains('optional', condition['flags'])
     env.assertEqual([_kv_list_to_dict(c)['token'] for c in condition['arguments']],
                     ['NX', 'XX', 'GT', 'LT'])
