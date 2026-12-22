@@ -787,6 +787,7 @@ pub fn json_set_command_impl<M: Manager<V = ijson::IValue>>(
         (Some(doc), op) => {
             if path == JSON_ROOT_PATH {
                 if op != SetOptions::NotExists {
+                    crate::schema::validate_document(ctx, redis_key.key_name(), val.borrow())?;
                     redis_key.set_value(vec![], val)?;
                     redis_key.notify_keyspace_event(ctx, "json.set")?;
                     manager.apply_changes(ctx);

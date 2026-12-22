@@ -27,3 +27,24 @@ def test_schema_set_new_document_deep_path():
     env.expect('EXISTS', 'user:1').equal(0)
     env.expect('JSON.SET', 'user:1', '$.age', '18').ok()
     env.expect('JSON.GET', 'user:1').equal('{"age":18}')
+
+
+def test_schema_set_root_replacement(env):
+    schema = '{"properties":{"age":{"minimum":18}}}'
+    env.expect('JSON.SCHEMA.CREATE', 'adult', schema, 'PREFIX', 1, 'user:').ok()
+    env.expect('JSON.SCHEMA.BIND', 'adult', 'PREFIX', 1, 'admin:', 'POLICY', 'ALWAYS').ok()
+
+    for key in ('user:1', 'admin:1'):
+        env.expect('JSON.SET', key, '$', '{"age":21}').ok()
+        env.expect('EXPIRE', key, 600).true()
+        deadline = env.cmd('PEXPIRETIME', key)
+
+        env.expect('JSON.SET', key, '$', '{"age":15}', 'NX').equal(None)
+        for path, options in [('$', ()), ('.', ('XX',))]:
+            env.expect('JSON.SET', key, path, '{"age":15}', *options).error().contains(
+                "Schema 'adult' failed at $['age']")
+            env.expect('JSON.GET', key).equal('{"age":21}')
+            env.expect('PEXPIRETIME', key).equal(deadline)
+
+        env.expect('JSON.SET', key, '$', '{"age":18}', 'XX').ok()
+        env.expect('JSON.GET', key).equal('{"age":18}')
