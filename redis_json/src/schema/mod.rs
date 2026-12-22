@@ -22,7 +22,9 @@ mod value;
 
 use std::{collections::HashMap, sync::Arc};
 
+use crate::manager::TypedUpdate;
 use ijson::IValue;
+use itertools::Itertools;
 use json_path::json_path::PTrackerElement;
 use jsonschema::{paths::Location, Draft, Retrieve, ValidationError, ValidationOptions, Validator};
 use redis_module::{Context, ContextFlags, RedisError, RedisResult};
@@ -450,35 +452,105 @@ fn violation(name: &str, path: &str, error: impl std::fmt::Display) -> RedisErro
     RedisError::String(format!("ERR Schema '{name}' failed at {path}: {error}"))
 }
 
-/// Validate a single object-field edit. Only removals have no proposed value.
+/// Validate a single object-field update or a batch of replacements before JSON.SET.
 pub(crate) fn validate_change(
     ctx: &Context,
     key: &[u8],
     document: &IValue,
-    path: &[PTrackerElement],
-    change: Change,
-    value: Option<&IValue>,
+    updates: &[TypedUpdate],
+    value: &IValue,
 ) -> RedisResult<()> {
-    if replaying(ctx)
-        || path
-            .iter()
-            .any(|step| matches!(step, PTrackerElement::Index(_)))
-    {
+    if updates.is_empty() || replaying(ctx) {
         return Ok(());
     }
-    if path.is_empty() || matches!(change, Change::Remove { .. }) != value.is_none() {
-        return Err(RedisError::Str("ERR invalid schema change"));
-    }
     registry::with_registry(ctx, |registry, db| {
-        for binding in registry.matching_schemas(db, key) {
-            validate_binding(binding, document, path, change, value)?;
+        let bindings = registry.matching_schemas(db, key);
+        match updates {
+            [update] => validate_single_change(bindings, document, update, value),
+            _ => validate_multiple_replacements(bindings, document, updates, value),
         }
-        Ok(())
     })
 }
 
+type Binding<'a> = (&'a str, &'a Schema, registry::ValidationPolicy);
+
+fn validate_single_change<'a>(
+    bindings: impl Iterator<Item = Binding<'a>>,
+    document: &IValue,
+    update: &TypedUpdate,
+    value: &IValue,
+) -> RedisResult<()> {
+    let (path, change) = match update {
+        TypedUpdate::Set(update) => (&update.path, Change::Replace),
+        TypedUpdate::Add(update) => {
+            let Some(len) = update.final_len else {
+                return Ok(());
+            };
+            (
+                &update.path,
+                Change::Insert {
+                    final_len: len.get(),
+                },
+            )
+        }
+    };
+    let path = path.elements.as_slice();
+    if path.is_empty() {
+        return Err(RedisError::Str("ERR invalid schema change"));
+    }
+    if path
+        .iter()
+        .any(|step| matches!(step, PTrackerElement::Index(_)))
+    {
+        return Ok(());
+    }
+    for binding in bindings {
+        validate_binding(binding, document, path, change, Some(value))?;
+    }
+    Ok(())
+}
+
+fn validate_multiple_replacements<'a>(
+    bindings: impl Iterator<Item = Binding<'a>>,
+    document: &IValue,
+    updates: &[TypedUpdate],
+    value: &IValue,
+) -> RedisResult<()> {
+    let mut bindings = bindings
+        .filter(|(_, _, policy)| *policy == registry::ValidationPolicy::Always)
+        .peekable();
+    if bindings.peek().is_none() {
+        return Ok(());
+    }
+
+    // Sort borrowed paths in the view, preserving the original mutation order.
+    let mut paths = SmallVec::<[&[PTrackerElement]; 4]>::with_capacity(updates.len());
+    for update in updates {
+        let TypedUpdate::Set(update) = update else {
+            return Ok(());
+        };
+        paths.push(&update.path.elements);
+    }
+    let Some(projected) = view(document).with_replacements(&mut paths, value) else {
+        return Ok(()); // Array paths are not supported by the view yet.
+    };
+    for (name, schema, _) in bindings.unique_by(|(name, _, _)| *name) {
+        schema
+            .root()
+            .validator
+            .validate(projected.clone())
+            .map_err(|error| {
+                let path = projected
+                    .clone()
+                    .error_path(&[], error.instance_path().as_str());
+                violation(name, &path, error)
+            })?;
+    }
+    Ok(())
+}
+
 fn validate_binding(
-    (name, schema, policy): (&str, &Schema, registry::ValidationPolicy),
+    (name, schema, policy): Binding<'_>,
     document: &IValue,
     path: &[PTrackerElement],
     change: Change,

@@ -83,7 +83,8 @@ use crate::commands::prepare_typed_paths_for_updating;
 use crate::key_value::KeyValue;
 use crate::manager::{
     err_copy_target_not_found, err_invalid_path, err_json, err_projection_readonly,
-    err_recursion_limit_exceeded, Manager, SetUpdateInfo, TypedUpdate, UpdateInfo, WriteHolder,
+    err_recursion_limit_exceeded, Manager, SetUpdateInfo, TypedAddUpdateInfo, TypedUpdate,
+    UpdateInfo, WriteHolder,
 };
 use crate::redisjson::{Format, Path, SetOptions, JSON_ROOT_PATH};
 
@@ -169,7 +170,7 @@ pub(crate) struct PreparedSet<O, U = UpdateInfo> {
     /// Recorded by auto-creation traversal, including matches omitted by NX.
     pub has_existing_targets: bool,
     /// Auto-create additions are separate from typed updates. Retain their resolved path.
-    pub insert: Option<(PTracker, usize)>,
+    pub insert: Option<U>,
 }
 
 /// Prepare SET writes without mutating the document: existing-target updates
@@ -254,7 +255,10 @@ pub(crate) fn prepare_set_with<M: Manager>(
             if target.value_type.is_some() && option != SetOptions::NotExists {
                 updates.push(target.path);
             } else if let Some(len) = target.insert_len {
-                insert = Some((target.path, len.get()));
+                insert = Some(TypedUpdate::Add(TypedAddUpdateInfo {
+                    path: target.path,
+                    final_len: Some(len),
+                }));
             }
         },
     )?;

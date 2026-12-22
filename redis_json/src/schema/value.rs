@@ -118,10 +118,9 @@ impl<'a> NodeRef<'a> {
 
     /// Project a shared replacement over existing object fields. Sort only borrowed
     /// paths: mutation order can interleave distinct numeric keys like "1" and "01".
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub(super) fn with_replacements(
+    pub(super) fn with_replacements<'p: 'a>(
         mut self,
-        paths: &'a mut [&'a [PTrackerElement]],
+        paths: &'a mut [&'p [PTrackerElement]],
         value: &'a IValue,
     ) -> Option<Self> {
         if paths

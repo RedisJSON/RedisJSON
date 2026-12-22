@@ -131,3 +131,44 @@ def test_schema_set_insert_unrelated_field(env):
     env.expect('JSON.SET', 'user:1', '$.name', '"Sam"').ok()
     env.expect('JSON.SET', 'admin:1', '$.name', '"Sam"').error().contains("failed at $['age']")
     env.expect('JSON.GET', 'admin:1').equal('{"age":15}')
+
+
+def test_schema_set_multiple_replacements_always(env):
+    key = 'user:vip:1'
+    original = '{"user":{"age":21},"admin":{"age":30}}'
+    env.expect('JSON.SET', key, '$', original).ok()
+    env.expect('EXPIRE', key, 600).true()
+    deadline = env.cmd('PEXPIRETIME', key)
+
+    # The first schema accepts 20, but the second requires admin.age >= 21.
+    user = '{"properties":{"user":{"properties":{"age":{"minimum":18}}}}}'
+    admin = '{"properties":{"admin":{"properties":{"age":{"minimum":21}}}}}'
+    env.expect('JSON.SCHEMA.CREATE', 'user', user, 'PREFIX', 1, 'user:', 'POLICY', 'ALWAYS').ok()
+    env.expect('JSON.SCHEMA.CREATE', 'admin', admin, 'PREFIX', 1, 'user:').ok()
+    env.expect('JSON.SCHEMA.BIND', 'admin', 'PREFIX', 2, 'user:v', 'user:vip:', 'POLICY', 'ALWAYS').ok()
+
+    env.expect('JSON.SET', key, '$..age', '20', 'XX').error().contains("Schema 'admin' failed at $['admin']['age']")
+    env.expect('JSON.GET', key).equal(original)
+    env.expect('PEXPIRETIME', key).equal(deadline)
+    env.expect('JSON.SET', key, '$..age', '25').ok()
+    env.expect('JSON.GET', key, '$..age').equal('[25,25]')
+
+
+def test_schema_set_multiple_replacements_final_state(env):
+    # Neither intermediate document is valid. The two replacements must be checked together.
+    schema = '{"enum":[{"a":1,"b":1},{"a":2,"b":2}]}'
+    env.expect('JSON.SCHEMA.CREATE', 'pair', schema, 'PREFIX', 1, 'pair:', 'POLICY', 'ALWAYS').ok()
+    env.expect('JSON.SET', 'pair:1', '$', '{"a":1,"b":1}').ok()
+    env.expect('JSON.SET', 'pair:1', '$.*', '2').ok()
+    env.expect('JSON.SET', 'pair:1', '$.*', '3').error().contains("Schema 'pair' failed at $:")
+    env.expect('JSON.GET', 'pair:1').equal('{"a":2,"b":2}')
+
+
+def test_schema_set_multiple_replacements_only_always(env):
+    schema = '{"properties":{"old":{"minimum":1}}}'
+    for key in ('strict:1', 'partial:1'):
+        env.expect('JSON.SET', key, '$', '{"old":0,"a":1,"b":1}').ok()
+    env.expect('JSON.SCHEMA.CREATE', 'legacy', schema, 'PREFIX', 1, 'partial:').ok()
+    env.expect('JSON.SCHEMA.BIND', 'legacy', 'PREFIX', 1, 'strict:', 'POLICY', 'ALWAYS').ok()
+    env.expect('JSON.SET', 'strict:1', '$["a","b"]', '2').error().contains("failed at $['old']")
+    env.expect('JSON.SET', 'partial:1', '$["a","b"]', '2').ok()
