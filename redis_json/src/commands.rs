@@ -18,7 +18,7 @@ use crate::formatter::ReplyFormatOptions;
 use crate::key_value::KeyValue;
 use crate::manager::{
     compile_readonly, err_invalid_path, err_invalid_path_or, err_projection_readonly, Manager,
-    NumOp, ReadHolder, UpdateInfo, WriteHolder, ERR_RECURSION_LIMIT_EXCEEDED,
+    NumOp, ReadHolder, TypedUpdate, UpdateInfo, WriteHolder, ERR_RECURSION_LIMIT_EXCEEDED,
 };
 use crate::redisjson::{Format, Path, ReplyFormat, SetOptions, JSON_ROOT_PATH};
 pub use crate::schema::commands::{
@@ -813,9 +813,18 @@ pub fn json_set_command_impl<M: Manager<V = ijson::IValue>>(
                 )?;
                 use crate::schema::Change;
                 let edit = match (update_info.as_slice(), additions.as_deref(), &insert) {
-                    ([UpdateInfo::SUI(update)], Ok([]), _) => Some((&update.path, Change::Replace)),
-                    ([UpdateInfo::AUI(_)], Ok([]), Some((path, len)))
-                    | ([], Ok([_]), Some((path, len))) => {
+                    ([TypedUpdate::Set(update)], Ok([]), _) => {
+                        Some((&update.path, Change::Replace))
+                    }
+                    ([TypedUpdate::Add(update)], Ok([]), _) => update.final_len.map(|len| {
+                        (
+                            &update.path,
+                            Change::Insert {
+                                final_len: len.get(),
+                            },
+                        )
+                    }),
+                    ([], Ok([_]), Some((path, len))) => {
                         Some((path, Change::Insert { final_len: *len }))
                     }
                     _ => None,
@@ -852,10 +861,7 @@ pub fn json_set_command_impl<M: Manager<V = ijson::IValue>>(
                     let result: ApplyUpdatesResult = if update_info.is_empty() {
                         ApplyUpdatesResult::AllUpdated
                     } else {
-                        let updates = update_info
-                            .into_iter()
-                            .map(UpdateInfo::into_concrete)
-                            .collect();
+                        let updates = update_info.into_iter().map(TypedUpdate::into_concrete);
                         apply_updates::<M>(&mut redis_key, val, updates)
                     };
                     // If anything changed, notify the keyspace event.
@@ -1360,11 +1366,12 @@ impl From<bool> for ApplyUpdatesResult {
 fn apply_updates<M: Manager>(
     redis_key: &mut M::WriteHolder,
     value: M::O,
-    mut update_info: Vec<UpdateInfo>,
+    updates: impl IntoIterator<Item = UpdateInfo, IntoIter: ExactSizeIterator>,
 ) -> ApplyUpdatesResult {
+    let mut update_info = updates.into_iter();
     // If there is only one update info, we can avoid cloning the value
     if update_info.len() == 1 {
-        match update_info.pop().unwrap() {
+        match update_info.next().unwrap() {
             UpdateInfo::SUI(sui) => redis_key.set_value(sui.path, value),
             UpdateInfo::AUI(aui) => redis_key.dict_add(aui.path, &aui.key, value),
         }
@@ -1372,7 +1379,6 @@ fn apply_updates<M: Manager>(
         .into()
     } else {
         update_info
-            .into_iter()
             .map(|ui| {
                 match ui {
                     UpdateInfo::SUI(sui) => redis_key.set_value(sui.path, value.clone()),

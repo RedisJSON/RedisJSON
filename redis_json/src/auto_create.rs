@@ -83,7 +83,7 @@ use crate::commands::prepare_typed_paths_for_updating;
 use crate::key_value::KeyValue;
 use crate::manager::{
     err_copy_target_not_found, err_invalid_path, err_json, err_projection_readonly,
-    err_recursion_limit_exceeded, Manager, SetUpdateInfo, UpdateInfo, WriteHolder,
+    err_recursion_limit_exceeded, Manager, SetUpdateInfo, TypedUpdate, UpdateInfo, WriteHolder,
 };
 use crate::redisjson::{Format, Path, SetOptions, JSON_ROOT_PATH};
 
@@ -163,12 +163,12 @@ pub(crate) struct Addition<O> {
 // MSET preserves existing-target updates even if preparing new branches fails.
 pub(crate) type PreparedAdditions<O> = RedisResult<Vec<Addition<O>>>;
 
-pub(crate) struct PreparedSet<O, P = ConcretePath> {
-    pub updates: Vec<UpdateInfo<P>>,
+pub(crate) struct PreparedSet<O, U = UpdateInfo> {
+    pub updates: Vec<U>,
     pub additions: PreparedAdditions<O>,
     /// Recorded by auto-creation traversal, including matches omitted by NX.
     pub has_existing_targets: bool,
-    /// Full path and resulting parent size for a single new field.
+    /// Auto-create additions are separate from typed updates. Retain their resolved path.
     pub insert: Option<(PTracker, usize)>,
 }
 
@@ -202,7 +202,7 @@ pub(crate) fn prepare_set<M: Manager>(
         updates: prepared
             .updates
             .into_iter()
-            .map(UpdateInfo::into_concrete)
+            .map(TypedUpdate::into_concrete)
             .collect(),
         additions: prepared.additions,
         has_existing_targets: prepared.has_existing_targets,
@@ -219,20 +219,13 @@ pub(crate) fn prepare_set_with<M: Manager>(
     option: SetOptions,
     auto_create: bool,
     mut destinations: Option<&mut Vec<PTracker>>,
-) -> RedisResult<PreparedSet<M::O, PTracker>> {
-    let mut insert = None;
+) -> RedisResult<PreparedSet<M::O, TypedUpdate>> {
     if !auto_create || option == SetOptions::AlreadyExists {
         // Disabled mode skips missing intermediate objects, including over-deep chains.
-        let capture_insert = destinations.is_none() && option != SetOptions::MergeExisting;
-        let updates = KeyValue::new(doc).find_typed_paths(
-            query,
-            option,
-            destinations,
-            capture_insert.then_some(&mut insert),
-        )?;
+        let updates = KeyValue::new(doc).find_typed_paths(query, option, destinations)?;
         return Ok(PreparedSet {
             has_existing_targets: false,
-            insert,
+            insert: None,
             updates,
             additions: Ok(Vec::new()),
         });
@@ -243,6 +236,7 @@ pub(crate) fn prepare_set_with<M: Manager>(
             || value.borrow().get_type() != SelectValueType::Object);
     let mut updates = Vec::new();
     let mut has_existing_targets = false;
+    let mut insert = None;
     let capture_destinations = destinations.is_some();
     let additions = prepare_paths(
         manager,
@@ -270,7 +264,7 @@ pub(crate) fn prepare_set_with<M: Manager>(
     Ok(PreparedSet {
         updates: updates
             .into_iter()
-            .map(|path| UpdateInfo::SUI(SetUpdateInfo { path }))
+            .map(|path| TypedUpdate::Set(SetUpdateInfo { path }))
             .collect(),
         additions,
         has_existing_targets,
@@ -327,7 +321,7 @@ pub(crate) fn prepare_copy<M: Manager>(
     let mut seen = HashSet::new();
     for update in prepared.updates {
         match update {
-            UpdateInfo::SUI(update) => {
+            TypedUpdate::Set(update) => {
                 // SET already pruned overlaps; skipping a parent must not restore its children.
                 let index = *match_order
                     .get(&update.path)
@@ -338,17 +332,12 @@ pub(crate) fn prepare_copy<M: Manager>(
                     replacement_indices.push(index);
                 }
             }
-            UpdateInfo::AUI(update) => {
-                let mut destination = update.path;
-                destination
-                    .elements
-                    .push(PTrackerElement::Key(update.key.clone()));
+            TypedUpdate::Add(update) => {
                 let index = *match_order
-                    .get(&destination)
+                    .get(&update.path)
                     .ok_or_else(err_copy_target_not_found)?;
-                // Restore the parent after looking up the full destination, then consume it.
-                destination.elements.pop();
-                let parent_path = destination.to_string_path();
+                let update = update.into_concrete();
+                let parent_path = update.path;
                 let parent =
                     node_at(doc, &parent_path).ok_or_else(crate::manager::err_bad_object)?;
                 if parent.get_type() != SelectValueType::Object
@@ -2664,6 +2653,26 @@ mod tests {
             sites,
             vec![addition(&[], "k", "5"), addition(&["a"], "k", "5")]
         );
+    }
+
+    #[test]
+    fn insert_reuses_the_resolved_field_name_for_the_write() {
+        let root = doc(r#"{"profile":{"name":"Sam"}}"#);
+        let mut updates = KeyValue::new(&root)
+            .find_typed_paths(compile("$.profile.age").unwrap(), SetOptions::None, None)
+            .unwrap();
+        let Some(TypedUpdate::Add(update)) = updates.pop() else {
+            panic!("expected an object addition");
+        };
+        assert_eq!(update.final_len.unwrap().get(), 2);
+        let Some(PTrackerElement::Key(field)) = update.path.elements.last() else {
+            panic!("expected the field in the validation path");
+        };
+        let original = field.as_ptr();
+        let write = update.into_concrete();
+        assert_eq!(write.path, ["profile"]);
+        assert_eq!(write.key, "age");
+        assert_eq!(write.key.as_ptr(), original);
     }
 
     #[test]

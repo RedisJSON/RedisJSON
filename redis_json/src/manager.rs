@@ -12,7 +12,7 @@ use json_path::json_path::WriteStep;
 use json_path::select_value::SelectValue;
 use json_path::{
     compile,
-    json_path::{PTracker, Query, UserPathTracker},
+    json_path::{PTracker, PTrackerElement, Query, UserPathTracker},
 };
 use redis_module::key::KeyFlags;
 use serde_json::Number;
@@ -38,16 +38,36 @@ pub enum UpdateInfo<P = Vec<String>> {
     AUI(AddUpdateInfo<P>),
 }
 
-impl UpdateInfo<PTracker> {
+/// Keep the final field in the typed path until validation has finished.
+pub(crate) struct TypedAddUpdateInfo {
+    pub path: PTracker,
+    pub final_len: Option<std::num::NonZeroUsize>,
+}
+
+impl TypedAddUpdateInfo {
+    pub(crate) fn into_concrete(mut self) -> AddUpdateInfo {
+        let Some(PTrackerElement::Key(key)) = self.path.elements.pop() else {
+            unreachable!("an object addition always ends in a field name");
+        };
+        AddUpdateInfo {
+            path: self.path.to_string_path(),
+            key,
+        }
+    }
+}
+
+pub(crate) enum TypedUpdate {
+    Set(SetUpdateInfo<PTracker>),
+    Add(TypedAddUpdateInfo),
+}
+
+impl TypedUpdate {
     pub(crate) fn into_concrete(self) -> UpdateInfo {
         match self {
-            Self::SUI(update) => UpdateInfo::SUI(SetUpdateInfo {
+            Self::Set(update) => UpdateInfo::SUI(SetUpdateInfo {
                 path: update.path.to_string_path(),
             }),
-            Self::AUI(update) => UpdateInfo::AUI(AddUpdateInfo {
-                path: update.path.to_string_path(),
-                key: update.key,
-            }),
+            Self::Add(update) => UpdateInfo::AUI(update.into_concrete()),
         }
     }
 }
