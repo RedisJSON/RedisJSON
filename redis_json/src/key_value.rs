@@ -456,7 +456,7 @@ impl<'a, V: SelectValue + 'a> KeyValue<'a, V> {
         option: SetOptions,
     ) -> RedisResult<Vec<UpdateInfo>> {
         Ok(self
-            .find_typed_paths(query, option, None)?
+            .find_typed_paths(query, option, None, None)?
             .into_iter()
             .map(UpdateInfo::into_concrete)
             .collect())
@@ -467,6 +467,7 @@ impl<'a, V: SelectValue + 'a> KeyValue<'a, V> {
         query: Query,
         option: SetOptions,
         mut matches: Option<&mut Vec<PTracker>>,
+        insert: Option<&mut Option<(PTracker, usize)>>,
     ) -> RedisResult<Vec<UpdateInfo<PTracker>>> {
         let updates = self.find_existing_targets(query.clone(), option, matches.as_deref_mut())?;
         if option == SetOptions::AlreadyExists || !updates.is_empty() {
@@ -476,7 +477,19 @@ impl<'a, V: SelectValue + 'a> KeyValue<'a, V> {
         validate_legacy_creation_path(query.clone(), self.val.as_ref())?;
         let mut parent_query = query;
         Ok(if let Some(key) = parent_query.pop_last_object_key() {
-            calc_once_with_paths(parent_query, self.val.as_ref())
+            let parents = calc_once_with_paths(parent_query, self.val.as_ref());
+            if let (Some(insert), [matched]) = (insert, parents.as_slice()) {
+                let parent = matched.res.as_ref();
+                // NX bypasses the initial lookup even when the field already exists.
+                if parent.get_type() == SelectValueType::Object
+                    && (option != SetOptions::NotExists || !parent.contains_key(&key))
+                {
+                    let mut path = matched.path_tracker.clone().unwrap();
+                    path.elements.push(PTrackerElement::Key(key.clone()));
+                    *insert = Some((path, parent.len().unwrap() + 1));
+                }
+            }
+            parents
                 .into_iter()
                 .map(|matched| {
                     let path = matched.path_tracker.unwrap();

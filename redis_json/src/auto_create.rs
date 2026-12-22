@@ -64,6 +64,7 @@
 
 use std::borrow::Borrow;
 use std::collections::{HashMap, HashSet};
+use std::num::NonZeroUsize;
 use std::ops::ControlFlow;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -107,6 +108,7 @@ type PathSlice = [String];
 struct WriteTarget {
     path: PTracker,
     value_type: Option<SelectValueType>,
+    insert_len: Option<NonZeroUsize>,
 }
 
 /// Where suffix traversal stopped, and the remaining object keys to create.
@@ -114,6 +116,7 @@ struct SuffixTarget<'a> {
     parent: PTracker,
     missing: &'a PathSlice,
     value_type: Option<SelectValueType>,
+    insert_len: Option<NonZeroUsize>,
 }
 
 struct PendingCreation {
@@ -165,6 +168,8 @@ pub(crate) struct PreparedSet<O, P = ConcretePath> {
     pub additions: PreparedAdditions<O>,
     /// Recorded by auto-creation traversal, including matches omitted by NX.
     pub has_existing_targets: bool,
+    /// Full path and resulting parent size for a single new field.
+    pub insert: Option<(PTracker, usize)>,
 }
 
 /// Prepare SET writes without mutating the document: existing-target updates
@@ -201,6 +206,7 @@ pub(crate) fn prepare_set<M: Manager>(
             .collect(),
         additions: prepared.additions,
         has_existing_targets: prepared.has_existing_targets,
+        insert: None,
     })
 }
 
@@ -214,11 +220,19 @@ pub(crate) fn prepare_set_with<M: Manager>(
     auto_create: bool,
     mut destinations: Option<&mut Vec<PTracker>>,
 ) -> RedisResult<PreparedSet<M::O, PTracker>> {
+    let mut insert = None;
     if !auto_create || option == SetOptions::AlreadyExists {
         // Disabled mode skips missing intermediate objects, including over-deep chains.
-        let updates = KeyValue::new(doc).find_typed_paths(query, option, destinations)?;
+        let capture_insert = destinations.is_none() && option != SetOptions::MergeExisting;
+        let updates = KeyValue::new(doc).find_typed_paths(
+            query,
+            option,
+            destinations,
+            capture_insert.then_some(&mut insert),
+        )?;
         return Ok(PreparedSet {
             has_existing_targets: false,
+            insert,
             updates,
             additions: Ok(Vec::new()),
         });
@@ -245,6 +259,8 @@ pub(crate) fn prepare_set_with<M: Manager>(
             }
             if target.value_type.is_some() && option != SetOptions::NotExists {
                 updates.push(target.path);
+            } else if let Some(len) = target.insert_len {
+                insert = Some((target.path, len.get()));
             }
         },
     )?;
@@ -258,6 +274,7 @@ pub(crate) fn prepare_set_with<M: Manager>(
             .collect(),
         additions,
         has_existing_targets,
+        insert,
     })
 }
 
@@ -528,6 +545,7 @@ fn walk_suffix<'a, V: SelectValue>(
             parent: path,
             missing: &[],
             value_type: Some(node.get_type()),
+            insert_len: None,
         });
     };
     if node.get_type() != SelectValueType::Object {
@@ -545,6 +563,11 @@ fn walk_suffix<'a, V: SelectValue>(
             parent: path,
             missing: keys,
             value_type: None,
+            insert_len: if rest.is_empty() {
+                node.len().and_then(|len| NonZeroUsize::new(len + 1))
+            } else {
+                None
+            },
         }),
     }
 }
@@ -640,6 +663,7 @@ impl ResolvedPaths {
             parent,
             missing,
             value_type,
+            insert_len,
         } = target;
         // Resolve the prefix before checking depth so blocked or unmatched paths
         // keep their replies. MSET handles the depth error explicitly as nil.
@@ -661,7 +685,11 @@ impl ResolvedPaths {
         let mut path = parent;
         path.elements
             .extend(missing.iter().cloned().map(PTrackerElement::Key));
-        self.targets.push(WriteTarget { path, value_type });
+        self.targets.push(WriteTarget {
+            path,
+            value_type,
+            insert_len,
+        });
         Ok(())
     }
 }

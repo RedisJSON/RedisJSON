@@ -801,6 +801,7 @@ pub fn json_set_command_impl<M: Manager<V = ijson::IValue>>(
                     updates: update_info,
                     additions,
                     has_existing_targets,
+                    insert,
                 } = prepare_set_with(
                     &manager,
                     doc,
@@ -810,15 +811,22 @@ pub fn json_set_command_impl<M: Manager<V = ijson::IValue>>(
                     auto_create_enabled(),
                     None,
                 )?;
-                if let ([UpdateInfo::SUI(update)], Ok([])) =
-                    (update_info.as_slice(), additions.as_deref())
-                {
+                use crate::schema::Change;
+                let edit = match (update_info.as_slice(), additions.as_deref(), &insert) {
+                    ([UpdateInfo::SUI(update)], Ok([]), _) => Some((&update.path, Change::Replace)),
+                    ([UpdateInfo::AUI(_)], Ok([]), Some((path, len)))
+                    | ([], Ok([_]), Some((path, len))) => {
+                        Some((path, Change::Insert { final_len: *len }))
+                    }
+                    _ => None,
+                };
+                if let Some((path, change)) = edit {
                     crate::schema::validate_change(
                         ctx,
                         key.as_slice(),
                         doc,
-                        &update.path.elements,
-                        crate::schema::Change::Replace,
+                        &path.elements,
+                        change,
                         Some(val.borrow()),
                     )?;
                 }
