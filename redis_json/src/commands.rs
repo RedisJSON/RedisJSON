@@ -384,15 +384,15 @@ macro_rules! json_path_command {
 
 #[macro_export]
 #[rustfmt::skip]
-macro_rules! json_pexpireat_command {
-    ($item:item) => {
+macro_rules! json_expireat_command {
+    ($name:literal, $summary:literal, $timestamp:literal, $item:item) => {
         #[::redis_module_macros::command({
-            name: "json.pexpireat",
+            name: $name,
             flags: [Write, DenyOOM],
             acl_categories: [Write, Single("json")],
             arity: -6,
             since: "99.99.99",
-            summary: "Set expiry for JSON path using an absolute Unix timestamp (milliseconds)",
+            summary: $summary,
             key_spec: [{
                 flags: [ReadWrite, Update],
                 begin_search: Index({ index: 1 }),
@@ -400,7 +400,7 @@ macro_rules! json_pexpireat_command {
             }],
             args: [
                 { name: "key", arg_type: Key, key_spec_index: 0 },
-                { name: "unix-time-milliseconds", arg_type: UnixTime },
+                { name: $timestamp, arg_type: UnixTime },
                 {
                     name: "condition", arg_type: OneOf, flags: [Optional],
                     subargs: [
@@ -459,10 +459,10 @@ fn parse_expiration_paths<'a>(
     Ok(())
 }
 
-pub fn json_pexpireat_command_impl<M: Manager>(
+pub fn json_expireat_command_impl<M: Manager, const MILLIS_PER_UNIT: i64>(
     manager: M,
     ctx: &Context,
-    args: Vec<RedisString>,
+    mut args: Vec<RedisString>,
 ) -> RedisResult {
     use crate::path_expiration::{self, Condition};
 
@@ -471,9 +471,10 @@ pub fn json_pexpireat_command_impl<M: Manager>(
     }
     let key = &args[1];
     let timestamp = args[2].parse_integer()?;
-    if !(0..=path_expiration::MAX_TIMESTAMP as i64).contains(&timestamp) {
+    if !(0..=path_expiration::MAX_TIMESTAMP as i64 / MILLIS_PER_UNIT).contains(&timestamp) {
         return Err(RedisError::Str("ERR invalid expire time"));
     }
+    let timestamp_ms = (timestamp * MILLIS_PER_UNIT) as u64;
 
     let holder = manager.open_key_read(ctx, key)?;
     let doc = holder.get_value()?;
@@ -499,11 +500,14 @@ pub fn json_pexpireat_command_impl<M: Manager>(
         return Err(RedisError::Str("ERR missing PATHS argument"));
     }
     drop(holder);
-    let replies = path_expiration::apply(&manager, ctx, key, paths, timestamp as u64, condition)?;
+    let replies = path_expiration::apply(&manager, ctx, key, paths, timestamp_ms, condition)?;
     let accepted = replies.iter().filter(|&&reply| reply == 1).count();
-    if accepted == replies.len() {
+    if MILLIS_PER_UNIT == 1 && accepted == replies.len() {
         manager.apply_changes(ctx);
     } else if accepted != 0 {
+        if MILLIS_PER_UNIT != 1 {
+            args[2] = ctx.create_string(timestamp_ms.to_string());
+        }
         let count = ctx.create_string(accepted.to_string());
         let (selectors, suffix) = args[count_index + 1..].split_at(replies.len());
         let mut replay: Vec<_> = args[1..count_index].iter().collect();
@@ -553,11 +557,12 @@ macro_rules! json_deadline_command {
     };
 }
 
-pub fn json_deadline_command_impl<M: Manager, const PERSIST: bool>(
-    manager: M,
+fn deadline_replies<M: Manager>(
+    manager: &M,
     ctx: &Context,
-    args: Vec<RedisString>,
-) -> RedisResult {
+    args: &[RedisString],
+    persist: bool,
+) -> RedisResult<Vec<i64>> {
     if args.len() < 5 {
         return Err(RedisError::WrongArity);
     }
@@ -574,8 +579,32 @@ pub fn json_deadline_command_impl<M: Manager, const PERSIST: bool>(
         return Err(RedisError::WrongArity);
     }
     drop(holder);
-    let replies = crate::path_expiration::deadlines(ctx, key, paths, PERSIST)?;
-    if PERSIST && replies.contains(&1) {
+    crate::path_expiration::deadlines(ctx, key, paths, persist)
+}
+
+pub fn json_expiretime_command_impl<M: Manager, const MILLIS_PER_UNIT: u64>(
+    manager: M,
+    ctx: &Context,
+    args: Vec<RedisString>,
+) -> RedisResult {
+    let replies = deadline_replies(&manager, ctx, &args, false)?;
+    let values = replies.into_iter().map(|ms| {
+        if ms < 0 {
+            ms
+        } else {
+            (ms as u64).div_ceil(MILLIS_PER_UNIT) as i64
+        }
+    });
+    Ok(RedisValue::Array(values.map(RedisValue::Integer).collect()))
+}
+
+pub fn json_persist_command_impl<M: Manager>(
+    manager: M,
+    ctx: &Context,
+    args: Vec<RedisString>,
+) -> RedisResult {
+    let replies = deadline_replies(&manager, ctx, &args, true)?;
+    if replies.contains(&1) {
         if replies.iter().all(|&r| r == 1) {
             manager.apply_changes(ctx);
         } else {

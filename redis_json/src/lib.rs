@@ -45,8 +45,8 @@ use crate::commands::{
     json_merge_command_impl, json_mget_command_impl, json_mset_command_impl,
     json_num_incrby_command_impl, json_num_multby_command_impl, json_num_powby_command_impl,
     json_obj_keys_command_impl, json_obj_len_command_impl, json_path_command_impl,
-    json_pexpireat_command_impl, json_resp_command_impl, json_set_command_impl,
-    json_str_append_command_impl, json_str_len_command_impl, json_type_command_impl,
+    json_resp_command_impl, json_set_command_impl, json_str_append_command_impl,
+    json_str_len_command_impl, json_type_command_impl,
 };
 use crate::redisjson::Format;
 
@@ -267,21 +267,39 @@ macro_rules! redis_json_module_create {
             }
         );
 
-        json_pexpireat_command!(
+        json_expireat_command!(
+            "json.expireat",
+            "Set expiry for JSON path using an absolute Unix timestamp (seconds)",
+            "unix-time-seconds",
+            pub fn json_expireat(ctx: &Context, args: Vec<RedisString>) -> RedisResult {
+                json_command!($crate::commands::json_expireat_command_impl::<_, 1000>, sweep_first_key)(ctx, args)
+            }
+        );
+
+        json_expireat_command!(
+            "json.pexpireat",
+            "Set expiry for JSON path using an absolute Unix timestamp (milliseconds)",
+            "unix-time-milliseconds",
             pub fn json_pexpireat(ctx: &Context, args: Vec<RedisString>) -> RedisResult {
-                json_command!(json_pexpireat_command_impl, sweep_first_key)(ctx, args)
+                json_command!($crate::commands::json_expireat_command_impl::<_, 1>, sweep_first_key)(ctx, args)
+            }
+        );
+
+        $crate::json_deadline_command!("json.expiretime", "Get the absolute path expiration time in seconds", ReadOnly, Read, [ReadOnly, Access],
+            pub fn json_expiretime(ctx: &Context, args: Vec<RedisString>) -> RedisResult {
+                json_command!($crate::commands::json_expiretime_command_impl::<_, 1000>, no_auto_sweep)(ctx, args)
             }
         );
 
         $crate::json_deadline_command!("json.pexpiretime", "Get the absolute path expiration time in milliseconds", ReadOnly, Read, [ReadOnly, Access],
             pub fn json_pexpiretime(ctx: &Context, args: Vec<RedisString>) -> RedisResult {
-                json_command!($crate::commands::json_deadline_command_impl::<_, false>, no_auto_sweep)(ctx, args)
+                json_command!($crate::commands::json_expiretime_command_impl::<_, 1>, no_auto_sweep)(ctx, args)
             }
         );
 
         $crate::json_deadline_command!("json.persist", "Remove path expiration without deleting the value", Write, Write, [ReadWrite, Update],
             pub fn json_persist(ctx: &Context, args: Vec<RedisString>) -> RedisResult {
-                json_command!($crate::commands::json_deadline_command_impl::<_, true>, no_auto_sweep)(ctx, args)
+                json_command!($crate::commands::json_persist_command_impl, no_auto_sweep)(ctx, args)
             }
         );
 
