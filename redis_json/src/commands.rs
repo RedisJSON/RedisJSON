@@ -738,7 +738,7 @@ macro_rules! json_set_command {
         $item
     };
 }
-pub fn json_set_command_impl<M: Manager>(
+pub fn json_set_command_impl<M: Manager<V = ijson::IValue>>(
     manager: M,
     ctx: &Context,
     args: Vec<RedisString>,
@@ -846,6 +846,7 @@ pub fn json_set_command_impl<M: Manager>(
             // the path has a segment we cannot invent.
             // prepare_new_document translates that missing chain into an error.
             let doc = prepare_new_document(&manager, &path, val)?;
+            crate::schema::validate_document(ctx, redis_key.key_name(), doc.borrow())?;
             redis_key.set_value(Vec::new(), doc)?;
             redis_key.notify_keyspace_event(ctx, "json.set")?;
             manager.apply_changes(ctx);

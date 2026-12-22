@@ -33,7 +33,7 @@ fn reuse_schema_for_root_and_subtree() {
         "properties":{"age":{"type":"integer","minimum":18}}
     }));
     let doc = iv(json!({"age":15}));
-    let Err(CheckError::Violation(error)) = schema.validate(&doc) else {
+    let Err(error) = schema.validate(&doc) else {
         panic!("expected violation")
     };
     assert_eq!(error.instance_path().as_str(), "/age");

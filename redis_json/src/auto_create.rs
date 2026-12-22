@@ -1379,6 +1379,9 @@ mod tests {
     }
 
     impl WriteHolder<IValue, IValue> for CopyTestWriter {
+        fn key_name(&self) -> &[u8] {
+            unreachable!()
+        }
         fn get_value(&mut self) -> RedisResult<Option<&mut IValue>> {
             panic!("prepared COPY must not re-read the destination")
         }

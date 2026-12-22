@@ -65,6 +65,7 @@ pub trait ReadHolder<V: SelectValue> {
 }
 
 pub trait WriteHolder<O: Clone, V: SelectValue> {
+    fn key_name(&self) -> &[u8];
     fn delete(&mut self) -> RedisResult<()>;
     fn get_value(&mut self) -> RedisResult<Option<&mut V>>;
     fn set_value(&mut self, path: Vec<String>, v: O) -> RedisResult<bool>;
@@ -316,6 +317,9 @@ mod tests {
     struct PerPathOnly;
 
     impl WriteHolder<IValue, IValue> for PerPathOnly {
+        fn key_name(&self) -> &[u8] {
+            unreachable!()
+        }
         fn delete(&mut self) -> RedisResult<()> {
             unreachable!()
         }

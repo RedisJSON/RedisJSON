@@ -22,9 +22,11 @@ mod value;
 
 use std::{collections::HashMap, sync::Arc};
 
+use crate::key_value::KeyValue;
 use ijson::IValue;
 use json_path::json_path::PTrackerElement;
 use jsonschema::{paths::Location, Draft, Retrieve, ValidationError, ValidationOptions, Validator};
+use redis_module::{Context, ContextFlags, RedisError, RedisResult};
 use refs::{Lookup, NodeIndex};
 use serde_json::Value;
 use smallvec::{smallvec, SmallVec};
@@ -288,11 +290,8 @@ impl Schema {
         &self.nodes[0]
     }
 
-    pub(crate) fn validate<'a>(&self, document: &'a IValue) -> Result<(), CheckError<'a>> {
-        self.root()
-            .validator
-            .validate(view(document))
-            .map_err(CheckError::Violation)
+    pub(crate) fn validate<'a>(&self, document: &'a IValue) -> Result<(), ValidationError<'a>> {
+        self.root().validator.validate(view(document))
     }
 
     /// Only affected ancestor rules read the document. For resolved object paths,
@@ -429,4 +428,23 @@ impl Schema {
     ) -> impl Iterator<Item = ValidationError<'a>> + 'a {
         self.root().validator.iter_errors(view(document))
     }
+}
+
+pub(crate) fn validate_document(ctx: &Context, key: &[u8], document: &IValue) -> RedisResult<()> {
+    // Replayed writes have already been accepted by the primary.
+    if ctx
+        .get_flags()
+        .intersects(ContextFlags::REPLICATED | ContextFlags::LOADING)
+    {
+        return Ok(());
+    }
+    registry::with_registry(ctx, |registry, db| {
+        for (name, schema) in registry.distinct_schemas(db, key) {
+            schema.validate(document).map_err(|error| {
+                let path = KeyValue::format_json_pointer(document, error.instance_path().as_str());
+                RedisError::String(format!("ERR Schema '{name}' failed at {path}: {error}"))
+            })?;
+        }
+        Ok(())
+    })
 }

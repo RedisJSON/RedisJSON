@@ -8,6 +8,7 @@
  */
 
 use super::{DefinitionError, Schema};
+use itertools::Itertools;
 use lazy_static::lazy_static;
 use radix_trie::Trie;
 use redis_module::{raw, Context, RedisGILGuard};
@@ -161,6 +162,17 @@ impl SchemaRegistry {
                     binding.policy,
                 )
             })
+    }
+
+    /// Full-document checks ignore policies and run once per schema.
+    pub(crate) fn distinct_schemas<'a>(
+        &'a self,
+        db: i32,
+        key: &'a [u8],
+    ) -> impl Iterator<Item = (&'a str, &'a Schema)> + 'a {
+        self.matching_schemas(db, key)
+            .unique_by(|(name, _, _)| *name)
+            .map(|(name, schema, _)| (name, schema))
     }
 
     /// Compile before publishing. For repeated prefixes the last policy wins.
@@ -376,6 +388,7 @@ mod tests {
         registry
             .create(0, "other", b"false", &[(b"user:premium:extra", Always)])
             .unwrap();
+        assert_eq!(registry.distinct_schemas(0, b"user:premium:42").count(), 1);
         let mut matches = registry.matching_schemas(0, b"user:premium:42");
         let (name, first, policy) = matches.next().unwrap();
         assert_eq!((name, policy), ("account", ModifiedOnly));

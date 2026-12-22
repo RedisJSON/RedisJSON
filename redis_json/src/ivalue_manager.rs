@@ -879,6 +879,10 @@ impl<'a> IValueKeyHolderWrite<'a> {
 }
 
 impl<'a> WriteHolder<IValue, IValue> for IValueKeyHolderWrite<'a> {
+    fn key_name(&self) -> &[u8] {
+        self.key_name.as_slice()
+    }
+
     fn notify_keyspace_event(&mut self, ctx: &Context, command: &str) -> RedisResult<()> {
         if ctx.notify_keyspace_event(NotifyEvent::MODULE, command, &self.key_name) != Status::Ok {
             Err(RedisError::Str("failed notify key space event"))
