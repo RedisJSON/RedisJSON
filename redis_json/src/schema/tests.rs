@@ -642,6 +642,83 @@ fn replacement_view_never_inserts_a_missing_member() {
 }
 
 #[test]
+fn one_replacement_matches_a_single_edit() {
+    use jsonschema::json::Node;
+    let doc = iv(json!({"user":{"age":20,"name":"Sam"}}));
+    let age = iv(json!(25));
+    let path = [Key("user".into()), Key("age".into())];
+    let single = view(&doc).with_edit(&path, Change::Replace, Some(&age));
+    let mut paths = [&path[..]];
+    let batch = view(&doc).with_replacements(&mut paths, &age).unwrap();
+    assert_eq!(batch.to_value(), single.to_value());
+}
+
+#[test]
+fn replacing_a_parent_supersedes_duplicate_and_nested_targets() {
+    use jsonschema::json::Node;
+    let doc = iv(json!({"user":{"age":20},"admin":{"age":30}}));
+    let value = iv(json!(25));
+    let parent = [Key("user".into())];
+    let nested = [Key("user".into()), Key("age".into())];
+    let other = [Key("admin".into()), Key("age".into())];
+    let mut paths = [&nested[..], &parent[..], &parent[..], &other[..]];
+    let projected = view(&doc).with_replacements(&mut paths, &value).unwrap();
+    assert_eq!(
+        projected.to_value().as_ref(),
+        &json!({"user":25,"admin":{"age":25}})
+    );
+}
+
+#[test]
+fn replacement_view_checks_all_branches_together_without_mutating_the_document() {
+    use jsonschema::json::Node;
+    let before = json!({"user":{"age":20,"name":"Sam"},"admin":{"age":30},"age":10});
+    let doc = iv(before.clone());
+    let age = iv(json!(25));
+    let user = [Key("user".into()), Key("age".into())];
+    let admin = [Key("admin".into()), Key("age".into())];
+    let missing = [Key("missing".into())];
+    let mut paths = [&user[..], &admin[..], &missing[..]];
+    let projected = view(&doc).with_replacements(&mut paths, &age).unwrap();
+    let expected = json!({"user":{"age":25,"name":"Sam"},"admin":{"age":25},"age":10});
+    let schema = compile(json!({"const":expected}));
+    projected.validate(&schema.root().validator, &[]).unwrap();
+    assert_eq!(projected.to_value().as_ref(), &expected);
+    assert_eq!(view(&doc).to_value().as_ref(), &before);
+}
+
+#[test]
+fn replacement_view_keeps_numeric_object_keys_distinct() {
+    use jsonschema::json::Node;
+    let doc = iv(json!({"1":{"a":1,"b":2},"01":{"a":3,"b":4}}));
+    let value = iv(json!(0));
+    let a = [Key("1".into()), Key("a".into())];
+    let other = [Key("01".into()), Key("a".into())];
+    let b = [Key("1".into()), Key("b".into())];
+    let mut paths = [&a[..], &other[..], &b[..]];
+    let projected = view(&doc).with_replacements(&mut paths, &value).unwrap();
+    let child = projected.child(&a[0]).unwrap();
+    assert_eq!(child.child(&b[1]).unwrap().to_value().as_ref(), &json!(0));
+    assert_eq!(
+        projected.to_value().as_ref(),
+        &json!({"1":{"a":0,"b":0},"01":{"a":0,"b":4}})
+    );
+}
+
+#[test]
+fn replacement_view_rejects_unsupported_paths_as_a_batch() {
+    let doc = iv(json!({"age":20,"items":[1]}));
+    let value = iv(json!(25));
+    let age = [Key("age".into())];
+    let item = [Key("items".into()), Index(0)];
+    for unsupported in [&item[..], &[]] {
+        assert!(view(&doc)
+            .with_replacements(&mut [&age[..], unsupported], &value)
+            .is_none());
+    }
+}
+
+#[test]
 fn nested_insert_and_remove_project_members_and_length_only_on_the_parent() {
     use jsonschema::json::{Node, Object};
     let path = [Key("address".into()), Key("zipCode".into())];

@@ -28,9 +28,47 @@ pub(super) struct NodeRef<'a>(ValueRef<'a, IValue>, Option<Edit<'a>>);
 
 #[derive(Clone, Copy)]
 struct Edit<'a> {
-    path: &'a [PTrackerElement],
+    paths: Paths<'a>,
     change: Change,
     value: Option<&'a IValue>,
+}
+
+#[derive(Clone, Copy)]
+enum Paths<'a> {
+    // Borrow the remaining path directly, without a temporary list of references.
+    One(&'a [PTrackerElement]),
+    Many(&'a [&'a [PTrackerElement]], usize),
+}
+
+impl Paths<'_> {
+    fn child(self, key: &str) -> Option<Self> {
+        match self {
+            Self::One([PTrackerElement::Key(name), rest @ ..]) if name == key => {
+                Some(Self::One(rest))
+            }
+            Self::One(_) => None,
+            Self::Many(paths, depth) => {
+                // Paths sharing this prefix are contiguous. Switch to the single-path
+                // lookup as soon as only one target remains in this branch.
+                let start = paths.partition_point(|path| field(&path[depth]) < Some(key));
+                let paths = &paths[start..];
+                let count = paths.partition_point(|path| field(&path[depth]) == Some(key));
+                match &paths[..count] {
+                    [] => None,
+                    [first, ..] if first.len() == depth + 1 => Some(Self::One(&[])),
+                    [path] => Some(Self::One(&path[depth + 1..])),
+                    group => Some(Self::Many(group, depth + 1)),
+                }
+            }
+        }
+    }
+}
+
+fn field(step: &PTrackerElement) -> Option<&str> {
+    match step {
+        PTrackerElement::Key(key) => Some(key),
+        PTrackerElement::Index(_) => None,
+    }
 }
 
 pub(super) struct ObjectRef<'a>(&'a IValue, Option<Edit<'a>>);
@@ -39,7 +77,7 @@ impl<'a> ObjectRef<'a> {
     fn inserted(&self) -> Option<(&'a str, NodeRef<'a>)> {
         match self.1? {
             Edit {
-                path: [PTrackerElement::Key(key)],
+                paths: Paths::One([PTrackerElement::Key(key)]),
                 change: Change::Insert { .. },
                 value: Some(v),
             } => Some((key, view(v))),
@@ -48,18 +86,14 @@ impl<'a> ObjectRef<'a> {
     }
 
     fn member(&self, key: &str, original: ValueRef<'a, IValue>) -> Option<NodeRef<'a>> {
-        if let Some(edit) = self.1 {
-            if let [PTrackerElement::Key(name), rest @ ..] = edit.path {
-                if name == key {
-                    return if rest.is_empty() {
-                        edit.value.map(view)
-                    } else {
-                        Some(NodeRef(original, Some(Edit { path: rest, ..edit })))
-                    };
-                }
-            }
-        }
-        Some(NodeRef(original, None))
+        let edit = match self.1 {
+            Some(edit) => match edit.paths.child(key) {
+                Some(Paths::One([])) => return edit.value.map(view),
+                paths => paths.map(|paths| Edit { paths, ..edit }),
+            },
+            None => None,
+        };
+        Some(NodeRef(original, edit))
     }
 }
 
@@ -75,11 +109,37 @@ impl<'a> NodeRef<'a> {
         value: Option<&'a IValue>,
     ) -> Self {
         self.1 = Some(Edit {
-            path,
+            paths: Paths::One(path),
             change,
             value,
         });
         self
+    }
+
+    /// Project a shared replacement over existing object fields. Sort only borrowed
+    /// paths: mutation order can interleave distinct numeric keys like "1" and "01".
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(super) fn with_replacements(
+        mut self,
+        paths: &'a mut [&'a [PTrackerElement]],
+        value: &'a IValue,
+    ) -> Option<Self> {
+        if paths
+            .iter()
+            .any(|path| path.is_empty() || path.iter().any(|step| field(step).is_none()))
+        {
+            return None;
+        }
+        if let [path] = paths {
+            return Some(self.with_edit(path, Change::Replace, Some(value)));
+        }
+        paths.sort_unstable_by(|a, b| a.iter().map(field).cmp(b.iter().map(field)));
+        self.1 = Some(Edit {
+            paths: Paths::Many(paths, 0),
+            change: Change::Replace,
+            value: Some(value),
+        });
+        Some(self)
     }
 
     pub(super) fn validate(
@@ -88,7 +148,9 @@ impl<'a> NodeRef<'a> {
         base: &[PTrackerElement],
     ) -> Result<(), CheckError<'a>> {
         validator.validate(self.clone()).map_err(|error| {
-            let path = self.clone().error_path(base, error.instance_path().as_str());
+            let path = self
+                .clone()
+                .error_path(base, error.instance_path().as_str());
             CheckError::Violation(error, path)
         })
     }
@@ -225,7 +287,7 @@ impl<'a> Object<'a, Model> for ObjectRef<'a> {
     fn len(&self) -> usize {
         match self.1 {
             Some(Edit {
-                path: [_],
+                paths: Paths::One([_]),
                 change: Change::Insert { final_len } | Change::Remove { final_len },
                 ..
             }) => final_len,
