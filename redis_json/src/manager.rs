@@ -65,9 +65,12 @@ pub trait ReadHolder<V: SelectValue> {
 }
 
 pub trait WriteHolder<O: Clone, V: SelectValue> {
-    fn key_name(&self) -> &[u8];
+    /// Borrow both fields together so validation can read the key without cloning it.
+    fn get_value_with_key(&mut self) -> RedisResult<(&RedisString, Option<&mut V>)>;
     fn delete(&mut self) -> RedisResult<()>;
-    fn get_value(&mut self) -> RedisResult<Option<&mut V>>;
+    fn get_value(&mut self) -> RedisResult<Option<&mut V>> {
+        self.get_value_with_key().map(|(_, value)| value)
+    }
     fn set_value(&mut self, path: Vec<String>, v: O) -> RedisResult<bool>;
     fn merge_value(&mut self, path: Vec<String>, v: O) -> RedisResult<bool>;
     fn dict_add(&mut self, path: Vec<String>, key: &str, v: O) -> RedisResult<bool>;
@@ -317,13 +320,10 @@ mod tests {
     struct PerPathOnly;
 
     impl WriteHolder<IValue, IValue> for PerPathOnly {
-        fn key_name(&self) -> &[u8] {
-            unreachable!()
-        }
         fn delete(&mut self) -> RedisResult<()> {
             unreachable!()
         }
-        fn get_value(&mut self) -> RedisResult<Option<&mut IValue>> {
+        fn get_value_with_key(&mut self) -> RedisResult<(&RedisString, Option<&mut IValue>)> {
             unreachable!()
         }
         fn set_value(&mut self, _: Vec<String>, _: IValue) -> RedisResult<bool> {

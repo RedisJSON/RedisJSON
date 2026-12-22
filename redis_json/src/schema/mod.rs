@@ -22,7 +22,6 @@ mod value;
 
 use std::{collections::HashMap, sync::Arc};
 
-use crate::key_value::KeyValue;
 use ijson::IValue;
 use json_path::json_path::PTrackerElement;
 use jsonschema::{paths::Location, Draft, Retrieve, ValidationError, ValidationOptions, Validator};
@@ -47,7 +46,7 @@ pub(crate) enum CheckError<'a> {
     UnknownSchemaPath,
     MissingValue,
     ParentViolation(&'static str),
-    Violation(ValidationError<'a>),
+    Violation(ValidationError<'a>, String),
 }
 
 /// Child and reference edges are indices, so recursive schemas have no ownership cycles.
@@ -332,9 +331,7 @@ impl Schema {
                 for segment in &path[depth..index] {
                     parent = parent.child(segment).ok_or(CheckError::MissingValue)?;
                 }
-                rule.validator
-                    .validate(parent.clone())
-                    .map_err(CheckError::Violation)?;
+                parent.validate(&rule.validator, &path[..index])?;
                 cursor = Some((index, parent));
             }
             if index + 1 == path.len() {
@@ -358,9 +355,7 @@ impl Schema {
             if matches!(change, Change::Remove { .. }) {
                 return Ok(());
             }
-            node.validator
-                .validate(view(value.ok_or(CheckError::MissingValue)?))
-                .map_err(CheckError::Violation)
+            view(value.ok_or(CheckError::MissingValue)?).validate(&node.validator, path)
         };
 
         // Plain references are already direct edges. Only a $ref with sibling
@@ -430,21 +425,79 @@ impl Schema {
     }
 }
 
+fn replaying(ctx: &Context) -> bool {
+    ctx.get_flags()
+        .intersects(ContextFlags::REPLICATED | ContextFlags::LOADING)
+}
+
 pub(crate) fn validate_document(ctx: &Context, key: &[u8], document: &IValue) -> RedisResult<()> {
     // Replayed writes have already been accepted by the primary.
-    if ctx
-        .get_flags()
-        .intersects(ContextFlags::REPLICATED | ContextFlags::LOADING)
-    {
+    if replaying(ctx) {
         return Ok(());
     }
     registry::with_registry(ctx, |registry, db| {
         for (name, schema) in registry.distinct_schemas(db, key) {
             schema.validate(document).map_err(|error| {
-                let path = KeyValue::format_json_pointer(document, error.instance_path().as_str());
-                RedisError::String(format!("ERR Schema '{name}' failed at {path}: {error}"))
+                let path = view(document).error_path(&[], error.instance_path().as_str());
+                violation(name, &path, error)
             })?;
         }
         Ok(())
     })
+}
+
+fn violation(name: &str, path: &str, error: impl std::fmt::Display) -> RedisError {
+    RedisError::String(format!("ERR Schema '{name}' failed at {path}: {error}"))
+}
+
+/// Validate a single object-field edit. Only removals have no proposed value.
+pub(crate) fn validate_change(
+    ctx: &Context,
+    key: &[u8],
+    document: &IValue,
+    path: &[PTrackerElement],
+    change: Change,
+    value: Option<&IValue>,
+) -> RedisResult<()> {
+    if replaying(ctx)
+        || path
+            .iter()
+            .any(|step| matches!(step, PTrackerElement::Index(_)))
+    {
+        return Ok(());
+    }
+    if path.is_empty() || matches!(change, Change::Remove { .. }) != value.is_none() {
+        return Err(RedisError::Str("ERR invalid schema change"));
+    }
+    registry::with_registry(ctx, |registry, db| {
+        for binding in registry.matching_schemas(db, key) {
+            validate_binding(binding, document, path, change, value)?;
+        }
+        Ok(())
+    })
+}
+
+fn validate_binding(
+    (name, schema, policy): (&str, &Schema, registry::ValidationPolicy),
+    document: &IValue,
+    path: &[PTrackerElement],
+    change: Change,
+    value: Option<&IValue>,
+) -> RedisResult<()> {
+    use registry::ValidationPolicy::{Always, ModifiedOnly};
+    let result = match policy {
+        Always => view(document)
+            .with_edit(path, change, value)
+            .validate(&schema.root().validator, &[]),
+        ModifiedOnly => schema.validate_at(path, change, value, Some(document)),
+    };
+    match result {
+        Ok(()) | Err(CheckError::UnknownSchemaPath) => Ok(()),
+        Err(CheckError::Violation(error, path)) => Err(violation(name, &path, error)),
+        Err(CheckError::ParentViolation(keyword)) => {
+            let parent = view(document).error_path(&path[..path.len() - 1], "");
+            Err(violation(name, &parent, keyword))
+        }
+        Err(CheckError::MissingValue) => Err(RedisError::Str("ERR missing schema change value")),
+    }
 }

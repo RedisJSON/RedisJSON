@@ -7,7 +7,7 @@
  * GNU Affero General Public License v3 (AGPLv3).
  */
 
-use super::Change;
+use super::{Change, CheckError};
 use std::borrow::Cow;
 
 use crate::key_value::KeyValue;
@@ -16,7 +16,7 @@ use json_path::json_path::{PTracker, PTrackerElement};
 use json_path::select_value::{SelectValue, SelectValueType as Kind, ValueRef};
 use jsonschema::{
     json::{Array, Json, Node, NodeIdentity, Object},
-    JsonType,
+    JsonType, Validator,
 };
 use serde_json::{Number, Value};
 
@@ -80,6 +80,17 @@ impl<'a> NodeRef<'a> {
             value,
         });
         self
+    }
+
+    pub(super) fn validate(
+        &self,
+        validator: &Validator<Model>,
+        base: &[PTrackerElement],
+    ) -> Result<(), CheckError<'a>> {
+        validator.validate(self.clone()).map_err(|error| {
+            let path = self.clone().error_path(base, error.instance_path().as_str());
+            CheckError::Violation(error, path)
+        })
     }
 
     /// Resolve a validator's relative JSON Pointer against the same view it checked.

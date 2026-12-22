@@ -10,7 +10,7 @@
 use crate::auto_create::{
     apply_copy, attach_creations, auto_create_enabled, copy_reply, has_write_target,
     needs_creation, nest_in_objects, nothing_to_write, prepare_copy, prepare_new_document,
-    prepare_set, root_key_chain, seed_missing_paths, seed_missing_paths_compiled,
+    prepare_set, prepare_set_with, root_key_chain, seed_missing_paths, seed_missing_paths_compiled,
     validate_legacy_creation_path, validate_set_parent, PreparedSet, Seed,
 };
 use crate::defrag::defrag_info;
@@ -779,7 +779,7 @@ pub fn json_set_command_impl<M: Manager<V = ijson::IValue>>(
     }
 
     let mut redis_key = manager.open_key_write(ctx, key)?;
-    let current = redis_key.get_value()?;
+    let (key, current) = redis_key.get_value_with_key()?;
 
     let val = manager.from_str(value, format, true, fpha_type)?;
 
@@ -787,7 +787,7 @@ pub fn json_set_command_impl<M: Manager<V = ijson::IValue>>(
         (Some(doc), op) => {
             if path == JSON_ROOT_PATH {
                 if op != SetOptions::NotExists {
-                    crate::schema::validate_document(ctx, redis_key.key_name(), val.borrow())?;
+                    crate::schema::validate_document(ctx, key.as_slice(), val.borrow())?;
                     redis_key.set_value(vec![], val)?;
                     redis_key.notify_keyspace_event(ctx, "json.set")?;
                     manager.apply_changes(ctx);
@@ -801,7 +801,27 @@ pub fn json_set_command_impl<M: Manager<V = ijson::IValue>>(
                     updates: update_info,
                     additions,
                     has_existing_targets,
-                } = prepare_set(&manager, doc, query.clone(), &val, op)?;
+                } = prepare_set_with(
+                    &manager,
+                    doc,
+                    query.clone(),
+                    &val,
+                    op,
+                    auto_create_enabled(),
+                    None,
+                )?;
+                if let ([UpdateInfo::SUI(update)], Ok([])) =
+                    (update_info.as_slice(), additions.as_deref())
+                {
+                    crate::schema::validate_change(
+                        ctx,
+                        key.as_slice(),
+                        doc,
+                        &update.path.elements,
+                        crate::schema::Change::Replace,
+                        Some(val.borrow()),
+                    )?;
+                }
                 if update_info.is_empty() && additions.as_ref().is_ok_and(Vec::is_empty) {
                     // NX omits existing targets from the updates, so an empty
                     // creation list can mean that every target already exists.
@@ -824,7 +844,11 @@ pub fn json_set_command_impl<M: Manager<V = ijson::IValue>>(
                     let result: ApplyUpdatesResult = if update_info.is_empty() {
                         ApplyUpdatesResult::AllUpdated
                     } else {
-                        apply_updates::<M>(&mut redis_key, val, update_info)
+                        let updates = update_info
+                            .into_iter()
+                            .map(UpdateInfo::into_concrete)
+                            .collect();
+                        apply_updates::<M>(&mut redis_key, val, updates)
                     };
                     // If anything changed, notify the keyspace event.
                     // But only return OK if all paths are updated, otherwise return null
@@ -847,7 +871,7 @@ pub fn json_set_command_impl<M: Manager<V = ijson::IValue>>(
             // the path has a segment we cannot invent.
             // prepare_new_document translates that missing chain into an error.
             let doc = prepare_new_document(&manager, &path, val)?;
-            crate::schema::validate_document(ctx, redis_key.key_name(), doc.borrow())?;
+            crate::schema::validate_document(ctx, key.as_slice(), doc.borrow())?;
             redis_key.set_value(Vec::new(), doc)?;
             redis_key.notify_keyspace_event(ctx, "json.set")?;
             manager.apply_changes(ctx);

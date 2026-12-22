@@ -205,7 +205,7 @@ pub(crate) fn prepare_set<M: Manager>(
 }
 
 /// Prepare typed SET writes, optionally recording destinations in match order for COPY replies.
-fn prepare_set_with<M: Manager>(
+pub(crate) fn prepare_set_with<M: Manager>(
     manager: &M,
     doc: &M::V,
     query: Query,
@@ -1379,10 +1379,9 @@ mod tests {
     }
 
     impl WriteHolder<IValue, IValue> for CopyTestWriter {
-        fn key_name(&self) -> &[u8] {
-            unreachable!()
-        }
-        fn get_value(&mut self) -> RedisResult<Option<&mut IValue>> {
+        fn get_value_with_key(
+            &mut self,
+        ) -> RedisResult<(&redis_module::RedisString, Option<&mut IValue>)> {
             panic!("prepared COPY must not re-read the destination")
         }
         fn set_value(&mut self, _path: Vec<String>, _value: IValue) -> RedisResult<bool> {

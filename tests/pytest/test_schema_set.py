@@ -48,3 +48,47 @@ def test_schema_set_root_replacement(env):
 
         env.expect('JSON.SET', key, '$', '{"age":18}', 'XX').ok()
         env.expect('JSON.GET', key).equal('{"age":18}')
+
+
+def test_schema_set_replace_field_policies(env):
+    for key in ('user:1', 'user:vip:1'):
+        env.expect('JSON.SET', key, '$', '{"age":15,"name":"Sam","note":0}').ok()
+    schema = '{"properties":{"age":{"minimum":18},"name":{"type":"string"}}}'
+    env.expect('JSON.SCHEMA.CREATE', 'profile', schema, 'PREFIX', 1, 'user:').ok()
+    env.expect('JSON.SCHEMA.BIND', 'profile', 'PREFIX', 1, 'user:vip:', 'POLICY', 'ALWAYS').ok()
+
+    env.expect('JSON.SET', 'user:1', '$.name', '"Tal"').ok()
+    env.expect('JSON.SET', 'user:1', '$.note', '1').ok()
+    env.expect('JSON.SET', 'user:1', '$.age', '12', 'NX').equal(None)
+    env.expect('JSON.SET', 'user:1', '$.age', '12', 'XX').error().contains("profile' failed at $['age']")
+    env.expect('JSON.GET', 'user:1', '.age').equal('15')
+
+    key = 'user:vip:1'
+    env.expect('EXPIRE', key, 600).true()
+    deadline = env.cmd('PEXPIRETIME', key)
+    env.expect('JSON.SET', key, '$.name', '"Tal"').error().contains("profile' failed at $['age']")
+    env.expect('JSON.GET', key, '.name').equal('"Sam"')
+    env.expect('PEXPIRETIME', key).equal(deadline)
+    env.expect('JSON.SET', key, '.age', '19', 'XX').ok()
+    env.expect('JSON.SET', key, '$.name', '"Tal"').ok()
+
+
+def test_schema_set_replace_affected_ancestor(env):
+    schema = '{"properties":{"address":{"if":{"properties":{"country":{"const":"US"}}},"then":{"required":["zipCode"]}}}}'
+    env.expect('JSON.SCHEMA.CREATE', 'shipping', schema, 'PREFIX', 1, 'order:').ok()
+    env.expect('JSON.SET', 'order:1', '$', '{"address":{"country":"IL"}}').ok()
+    env.expect('JSON.SET', 'order:1', '$.address.country', '"US"').error().contains(
+        "shipping' failed at $['address']: \"zipCode\" is a required property")
+    env.expect('JSON.GET', 'order:1', '.address.country').equal('"IL"')
+    env.expect('JSON.SET', 'order:1', '$.address.country', '"CA"').ok()
+
+
+def test_schema_set_replace_subtree(env):
+    schema = '{"properties":{"0":{"properties":{"a/b":{"items":{"minimum":1}}}}}}'
+    for policy in ('ALWAYS', 'MODIFIED_ONLY'):
+        key = policy + ':1'
+        env.expect('JSON.SCHEMA.CREATE', policy, schema, 'PREFIX', 1, policy + ':', 'POLICY', policy).ok()
+        env.expect('JSON.SET', key, '$', '{"0":null}').ok()
+        env.expect('JSON.SET', key, '$["0"]', '{"a/b":[2,0]}').error().contains("$['0']['a/b'][1]")
+        env.expect('JSON.GET', key).equal('{"0":null}')
+        env.expect('JSON.SET', key, '$["0"]', '{"a/b":[2,1]}').ok()
