@@ -20,6 +20,43 @@ fn compile(schema: Value) -> Schema {
     Schema::compile(&serde_json::to_vec(&schema).unwrap()).unwrap()
 }
 
+fn update(path: &[PTrackerElement], change: Change) -> TypedUpdate {
+    use crate::manager::{SetUpdateInfo, TypedAddUpdateInfo};
+    let path = json_path::json_path::PTracker {
+        elements: path.to_vec(),
+    };
+    match change {
+        Change::Replace => TypedUpdate::Set(SetUpdateInfo { path }),
+        Change::Insert { final_len } => TypedUpdate::Add(TypedAddUpdateInfo {
+            path,
+            final_len: std::num::NonZeroUsize::new(final_len),
+        }),
+        Change::Remove { final_len } => TypedUpdate::Remove { path, final_len },
+    }
+}
+
+impl Schema {
+    fn validate_at(
+        &self,
+        path: &[PTrackerElement],
+        change: Change,
+        value: Option<&IValue>,
+        document: Option<&IValue>,
+    ) -> Result<(), CheckError<'static>> {
+        let updates = [(&update(path, change), value)];
+        self.validate_at_with_view(path, change, value, || {
+            Ok(view(document.ok_or(CheckError::MissingValue)?).with_updates(&updates))
+        })
+        .map_err(|err| match err {
+            // The test inspects the error after the local update has gone away.
+            CheckError::Violation(e, path) => CheckError::Violation(e.to_owned(), path),
+            CheckError::UnknownSchemaPath => CheckError::UnknownSchemaPath,
+            CheckError::MissingValue => CheckError::MissingValue,
+            CheckError::ParentViolation(rule) => CheckError::ParentViolation(rule),
+        })
+    }
+}
+
 #[test]
 fn adapter_conforms_to_json_model() {
     conformance::assert_conformance::<Model>(&view(&iv(conformance::document())));
@@ -563,12 +600,12 @@ fn affected_ancestors_use_their_own_post_edit_values() {
     }));
     let path = [Key("users".into()), Index(1), Key("name".into())];
     let name = iv(json!("Tal"));
-    let doc = iv(json!({"active":true,"users":[{},{"country":"US","name":"Tal"}]}));
+    let doc = iv(json!({"active":true,"users":[{},{"country":"US"}]}));
     assert!(
         matches!(schema.validate_at(&path, Change::Insert{final_len:2}, Some(&name), Some(&doc)),
         Err(CheckError::Violation(e, _)) if e.kind().keyword() == "maxProperties")
     );
-    let valid = iv(json!({"active":true,"users":[{},{"name":"Tal"}]}));
+    let valid = iv(json!({"active":true,"users":[{},{}]}));
     schema
         .validate_at(
             &path,
@@ -636,7 +673,8 @@ fn replacement_view_never_inserts_a_missing_member() {
     let doc = iv(json!({"name":"Tal"}));
     let path = [Key("country".into())];
     let us = iv(json!("US"));
-    let projected = view(&doc).with_edit(&path, Change::Replace, Some(&us));
+    let updates = [(&update(&path, Change::Replace), Some(&us))];
+    let projected = view(&doc).with_updates(&updates);
     assert!(projected.child(&path[0]).is_none());
     assert_eq!(projected.to_value().as_ref(), &json!({"name":"Tal"}));
 }
@@ -649,9 +687,11 @@ fn replacing_a_parent_supersedes_duplicate_and_nested_targets() {
     let parent = [Key("user".into())];
     let nested = [Key("user".into()), Key("age".into())];
     let other = [Key("admin".into()), Key("age".into())];
-    let mut paths = [&nested[..], &parent[..], &parent[..], &other[..]];
-    value::sort_replacement_paths(&mut paths);
-    let projected = view(&doc).with_replacements(&paths, &value).unwrap();
+    let targets = [&nested[..], &parent[..], &parent[..], &other[..]]
+        .map(|path| update(path, Change::Replace));
+    let mut updates = targets.each_ref().map(|u| (u, Some(&value)));
+    updates.sort_unstable_by_key(|(u, _)| u.path());
+    let projected = view(&doc).with_updates(&updates);
     assert_eq!(
         projected.to_value().as_ref(),
         &json!({"user":25,"admin":{"age":25}})
@@ -667,9 +707,10 @@ fn replacement_view_checks_all_branches_together_without_mutating_the_document()
     let user = [Key("user".into()), Key("age".into())];
     let admin = [Key("admin".into()), Key("age".into())];
     let missing = [Key("missing".into())];
-    let mut paths = [&user[..], &admin[..], &missing[..]];
-    value::sort_replacement_paths(&mut paths);
-    let projected = view(&doc).with_replacements(&paths, &age).unwrap();
+    let targets = [&user[..], &admin[..], &missing[..]].map(|path| update(path, Change::Replace));
+    let mut updates = targets.each_ref().map(|u| (u, Some(&age)));
+    updates.sort_unstable_by_key(|(u, _)| u.path());
+    let projected = view(&doc).with_updates(&updates);
     let expected = json!({"user":{"age":25,"name":"Sam"},"admin":{"age":25},"age":10});
     let schema = compile(json!({"const":expected}));
     projected.validate(&schema.root().validator, &[]).unwrap();
@@ -685,29 +726,17 @@ fn replacement_view_keeps_numeric_object_keys_distinct() {
     let a = [Key("1".into()), Key("a".into())];
     let other = [Key("01".into()), Key("a".into())];
     let b = [Key("1".into()), Key("b".into())];
-    let mut paths = [&a[..], &other[..], &b[..]];
-    value::sort_replacement_paths(&mut paths);
-    assert_eq!(paths, [&other[..], &a[..], &b[..]]);
-    let projected = view(&doc).with_replacements(&paths, &value).unwrap();
+    let targets = [&a[..], &other[..], &b[..]].map(|path| update(path, Change::Replace));
+    let mut updates = targets.each_ref().map(|u| (u, Some(&value)));
+    updates.sort_unstable_by_key(|(u, _)| u.path());
+    assert_eq!(updates.map(|(u, _)| u.path()), [&other[..], &a[..], &b[..]]);
+    let projected = view(&doc).with_updates(&updates);
     let child = projected.child(&a[0]).unwrap();
     assert_eq!(child.child(&b[1]).unwrap().to_value().as_ref(), &json!(0));
     assert_eq!(
         projected.to_value().as_ref(),
         &json!({"1":{"a":0,"b":0},"01":{"a":0,"b":4}})
     );
-}
-
-#[test]
-fn replacement_view_rejects_unsupported_paths_as_a_batch() {
-    let doc = iv(json!({"age":20,"items":[1]}));
-    let value = iv(json!(25));
-    let age = [Key("age".into())];
-    let item = [Key("items".into()), Index(0)];
-    for unsupported in [&item[..], &[]] {
-        assert!(view(&doc)
-            .with_replacements(&[&age[..], unsupported], &value)
-            .is_none());
-    }
 }
 
 #[test]
@@ -728,7 +757,8 @@ fn nested_insert_and_remove_project_members_and_length_only_on_the_parent() {
         (&after, Change::Remove { final_len: 1 }, None, &before, 1),
     ] {
         let doc = iv(original.clone());
-        let root = view(&doc).with_edit(&path, change, value);
+        let updates = [(&update(&path, change), value)];
+        let root = view(&doc).with_updates(&updates);
         assert_eq!(root.as_object().unwrap().len(), 1);
         let address = root.child(&path[0]).unwrap();
         let object = address.as_object().unwrap();
@@ -1051,23 +1081,11 @@ fn object_changes_report_structural_violations_at_the_parent() {
     for policy in [ModifiedOnly, Always] {
         let binding = ("profile", &schema, policy);
         let extra = [Key("note".into())];
-        validate_binding(
-            binding,
-            &doc,
-            &extra,
-            Change::Insert { final_len: 2 },
-            Some(&value),
-        )
-        .unwrap();
+        let insert = update(&extra, Change::Insert { final_len: 2 });
+        validate_binding(binding, &doc, &[(&insert, Some(&value))]).unwrap();
         let with_note = iv(json!({"address":{"city":"Paris"},"note":"France"}));
-        validate_binding(
-            binding,
-            &with_note,
-            &extra,
-            Change::Remove { final_len: 1 },
-            None,
-        )
-        .unwrap();
+        let remove = update(&extra, Change::Remove { final_len: 1 });
+        validate_binding(binding, &with_note, &[(&remove, None)]).unwrap();
 
         let city = [Key("address".into()), Key("city".into())];
         let country = [Key("address".into()), Key("country".into())];
@@ -1080,7 +1098,7 @@ fn object_changes_report_structural_violations_at_the_parent() {
             ),
             (&city, Change::Remove { final_len: 0 }, None, "required"),
         ] {
-            let err = validate_binding(binding, &doc, path, change, proposed)
+            let err = validate_binding(binding, &doc, &[(&update(path, change), proposed)])
                 .unwrap_err()
                 .to_string();
             assert!(

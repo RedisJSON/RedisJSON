@@ -31,7 +31,7 @@ use redis_module::{Context, ContextFlags, RedisError, RedisResult};
 use refs::{Lookup, NodeIndex};
 use serde_json::Value;
 use smallvec::{smallvec, SmallVec};
-use value::{view, Model};
+use value::{view, Model, Updates};
 
 const DIALECT: &str = "https://json-schema.org/draft/2020-12/schema";
 
@@ -295,31 +295,6 @@ impl Schema {
         self.root().validator.validate(view(document))
     }
 
-    /// Only affected ancestor rules read the document. For resolved object paths,
-    /// pass the original document. Array paths still require the post-edit document.
-    pub(crate) fn validate_at<'a>(
-        &self,
-        path: &'a [PTrackerElement],
-        change: Change,
-        value: Option<&'a IValue>,
-        document: Option<&'a IValue>,
-    ) -> Result<(), CheckError<'a>> {
-        self.validate_at_with_view(path, change, value, || {
-            let root = view(document.ok_or(CheckError::MissingValue)?);
-            if path
-                .iter()
-                .any(|step| matches!(step, PTrackerElement::Index(_)))
-            {
-                return Ok(root);
-            }
-            let proposed = match change {
-                Change::Remove { .. } => None,
-                _ => Some(value.ok_or(CheckError::MissingValue)?),
-            };
-            Ok(root.with_edit(path, change, proposed))
-        })
-    }
-
     fn validate_at_with_view<'a>(
         &self,
         path: &'a [PTrackerElement],
@@ -462,7 +437,7 @@ fn violation(name: &str, path: &str, error: impl std::fmt::Display) -> RedisErro
     RedisError::String(format!("ERR Schema '{name}' failed at {path}: {error}"))
 }
 
-/// Validate a single object-field update or a batch of replacements before JSON.SET.
+/// Validate all JSON.SET targets against the same proposed document.
 pub(crate) fn validate_change(
     ctx: &Context,
     key: &[u8],
@@ -474,101 +449,60 @@ pub(crate) fn validate_change(
         return Ok(());
     }
     registry::with_registry(ctx, |registry, db| {
-        let bindings = registry.matching_schemas(db, key);
-        match updates {
-            [update] => validate_single_change(bindings, document, update, value),
-            _ => validate_multiple_replacements(bindings, document, updates, value),
+        let mut bindings = registry.matching_schemas(db, key).peekable();
+        if bindings.peek().is_none() {
+            return Ok(());
         }
+        let updates = updates.iter().map(|update| (update, value));
+        let mut sorted =
+            SmallVec::<[(&TypedUpdate, Option<&IValue>); 4]>::with_capacity(updates.size_hint().0);
+        for (update, value) in updates {
+            if update.change().is_none() {
+                continue; // NX on an existing field.
+            }
+            if update.path().is_empty() {
+                return Err(RedisError::Str("ERR invalid schema change"));
+            }
+            sorted.push((update, Some(value)));
+        }
+        if sorted.is_empty() {
+            return Ok(());
+        }
+        if sorted.len() == 1 {
+            return bindings.try_for_each(|binding| validate_binding(binding, document, &sorted));
+        }
+        // Mutation order can interleave distinct numeric keys like "1" and "01".
+        sorted.sort_unstable_by_key(|(update, _)| update.path());
+        bindings
+            .unique_by(|(name, _, policy)| (*name, *policy == registry::ValidationPolicy::Always))
+            .try_for_each(|binding| validate_binding(binding, document, &sorted))
     })
 }
 
-type Binding<'a> = (&'a str, &'a Schema, registry::ValidationPolicy);
-
-fn validate_single_change<'a>(
-    bindings: impl Iterator<Item = Binding<'a>>,
-    document: &IValue,
-    update: &TypedUpdate,
-    value: &IValue,
-) -> RedisResult<()> {
-    let Some(change) = update.change() else {
-        return Ok(());
-    };
-    let path = update.path();
-    if path.is_empty() {
-        return Err(RedisError::Str("ERR invalid schema change"));
-    }
-    if path
-        .iter()
-        .any(|step| matches!(step, PTrackerElement::Index(_)))
-    {
-        return Ok(());
-    }
-    for binding in bindings {
-        validate_binding(binding, document, path, change, Some(value))?;
-    }
-    Ok(())
-}
-
-fn validate_multiple_replacements<'a>(
-    bindings: impl Iterator<Item = Binding<'a>>,
-    document: &IValue,
-    updates: &[TypedUpdate],
-    value: &IValue,
-) -> RedisResult<()> {
-    use registry::ValidationPolicy::{Always, ModifiedOnly};
-    let mut bindings = bindings.peekable();
-    if bindings.peek().is_none() {
-        return Ok(());
-    }
-
-    let mut paths = SmallVec::<[&[PTrackerElement]; 4]>::with_capacity(updates.len());
-    for update in updates {
-        if !matches!(update.change(), Some(Change::Replace)) {
-            return Ok(());
-        }
-        paths.push(update.path());
-    }
-    value::sort_replacement_paths(&mut paths);
-    let Some(projected) = view(document).with_replacements(&paths, value) else {
-        return Ok(()); // Array paths are not supported by the view yet.
-    };
-    // Overlapping prefixes may bind the same schema under different policies.
-    for (name, schema, policy) in bindings.unique_by(|(name, _, policy)| (*name, *policy == Always))
-    {
-        match policy {
-            Always => {
-                let result = projected.validate(&schema.root().validator, &[]);
-                check_result(name, document, &[], result)?;
-            }
-            ModifiedOnly => {
-                for &path in &paths {
-                    let result =
-                        schema.validate_at_with_view(path, Change::Replace, Some(value), || {
-                            Ok(projected.clone())
-                        });
-                    check_result(name, document, path, result)?;
-                }
-            }
-        }
-    }
-    Ok(())
-}
-
 fn validate_binding(
-    (name, schema, policy): Binding<'_>,
+    (name, schema, policy): (&str, &Schema, registry::ValidationPolicy),
     document: &IValue,
-    path: &[PTrackerElement],
-    change: Change,
-    value: Option<&IValue>,
+    updates: Updates<'_>,
 ) -> RedisResult<()> {
     use registry::ValidationPolicy::{Always, ModifiedOnly};
-    let result = match policy {
-        Always => view(document)
-            .with_edit(path, change, value)
-            .validate(&schema.root().validator, &[]),
-        ModifiedOnly => schema.validate_at(path, change, value, Some(document)),
-    };
-    check_result(name, document, path, result)
+    let projected = || view(document).with_updates(updates);
+    match policy {
+        Always => check_result(
+            name,
+            document,
+            &[],
+            projected().validate(&schema.root().validator, &[]),
+        ),
+        ModifiedOnly => {
+            for &(update, value) in updates {
+                let path = update.path();
+                let change = update.change().expect("no-op updates were filtered out");
+                let result = schema.validate_at_with_view(path, change, value, || Ok(projected()));
+                check_result(name, document, path, result)?;
+            }
+            Ok(())
+        }
+    }
 }
 
 fn check_result(
