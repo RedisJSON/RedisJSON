@@ -811,19 +811,20 @@ pub fn json_set_command_impl<M: Manager<V = ijson::IValue>>(
                     auto_create_enabled(),
                     None,
                 )?;
-                let updates = match (update_info.as_slice(), additions.as_deref()) {
-                    (updates, Ok([])) => updates,
-                    ([], Ok([_])) => inserts.as_slice(),
-                    // TODO: Validate multiple inserts and mixed writes in one virtual view.
-                    _ => &[],
-                };
-                if !updates.is_empty() {
+                if let Ok(created) = &additions {
+                    if inserts.len() != created.len() {
+                        return Err(RedisError::Str("ERR incomplete JSON.SET insertion plan"));
+                    }
+                    let updates = update_info.iter().map(|u| (u, val.borrow()));
+                    let branches = inserts
+                        .iter()
+                        .zip(created)
+                        .map(|(u, a)| (u, a.value.borrow()));
                     crate::schema::validate_change(
                         ctx,
                         key.as_slice(),
                         doc,
-                        updates,
-                        val.borrow(),
+                        updates.chain(branches),
                     )?;
                 }
                 if update_info.is_empty() && additions.as_ref().is_ok_and(Vec::is_empty) {

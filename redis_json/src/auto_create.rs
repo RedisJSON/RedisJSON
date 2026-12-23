@@ -156,7 +156,7 @@ struct ResolvedPaths {
 pub(crate) struct Addition<O> {
     parent: ConcretePath,
     key: String,
-    value: O,
+    pub(crate) value: O,
     /// Positions in the resolved targets; collected only for COPY replies.
     destination_indices: Vec<usize>,
 }
@@ -556,11 +556,7 @@ fn walk_suffix<'a, V: SelectValue>(
             parent: path,
             missing: keys,
             value_type: None,
-            insert_len: if rest.is_empty() {
-                node.len().and_then(|len| NonZeroUsize::new(len + 1))
-            } else {
-                None
-            },
+            insert_len: node.len().and_then(|len| NonZeroUsize::new(len + 1)),
         }),
     }
 }

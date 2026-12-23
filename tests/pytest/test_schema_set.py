@@ -201,3 +201,19 @@ def test_schema_set_multiple_replacements_shared_condition(env):
     env.expect('JSON.SET', 'item:1', '$', original).ok()
     env.expect('JSON.SET', 'item:1', '$.flags.*', 'true').error().contains("failed at $['flags']['b']")
     env.expect('JSON.GET', 'item:1').equal(original)
+
+
+def test_schema_set_mixed_targets():
+    env = Env(moduleArgs='json-auto-create-deep-paths yes', noDefaultModuleArgs=True)
+    original = '[{"p":{"x":1}},{"p":{}},{}]'
+    expected = '[{"p":{"x":2}},{"p":{"x":2}},{"p":{"x":2}}]'
+    for policy in ('ALWAYS', 'MODIFIED_ONLY'):
+        key = policy + ':mixed'
+        env.expect('JSON.SET', key, '$', original).ok()
+        # Only the final state satisfies the rule, including the new branch.
+        env.expect('JSON.SCHEMA.CREATE', policy, '{"const":' + expected + '}',
+                   'PREFIX', 1, policy + ':', 'POLICY', policy).ok()
+        env.expect('JSON.SET', key, '$[*].p.x', '3').error().contains('failed at $:')
+        env.expect('JSON.GET', key).equal(original)
+        env.expect('JSON.SET', key, '$[*].p.x', '2').ok()
+        env.expect('JSON.GET', key).equal(expected)

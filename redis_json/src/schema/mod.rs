@@ -438,14 +438,13 @@ fn violation(name: &str, path: &str, error: impl std::fmt::Display) -> RedisErro
 }
 
 /// Validate all JSON.SET targets against the same proposed document.
-pub(crate) fn validate_change(
+pub(crate) fn validate_change<'a>(
     ctx: &Context,
     key: &[u8],
     document: &IValue,
-    updates: &[TypedUpdate],
-    value: &IValue,
+    updates: impl Iterator<Item = (&'a TypedUpdate, &'a IValue)>,
 ) -> RedisResult<()> {
-    if updates.is_empty() || replaying(ctx) {
+    if updates.size_hint().1 == Some(0) || replaying(ctx) {
         return Ok(());
     }
     registry::with_registry(ctx, |registry, db| {
@@ -453,7 +452,6 @@ pub(crate) fn validate_change(
         if bindings.peek().is_none() {
             return Ok(());
         }
-        let updates = updates.iter().map(|update| (update, value));
         let mut sorted =
             SmallVec::<[(&TypedUpdate, Option<&IValue>); 4]>::with_capacity(updates.size_hint().0);
         for (update, value) in updates {
