@@ -170,7 +170,7 @@ pub(crate) struct PreparedSet<O, U = UpdateInfo> {
     pub additions: PreparedAdditions<O>,
     /// Recorded by auto-creation traversal, including matches omitted by NX.
     pub has_existing_targets: bool,
-    /// Direct insertions in match order. TODO: handle deep branches and sibling counts.
+    /// One typed path per attachment, in the same order as additions.
     pub inserts: SmallVec<[U; 1]>,
 }
 
@@ -249,6 +249,7 @@ pub(crate) fn prepare_set_with<M: Manager>(
         value,
         replace,
         capture_destinations,
+        (!capture_destinations && option != SetOptions::MergeExisting).then_some(&mut inserts),
         |target| {
             has_existing_targets |= target.value_type.is_some();
             // Keep resolved-target positions stable, including existing NX targets.
@@ -257,15 +258,6 @@ pub(crate) fn prepare_set_with<M: Manager>(
             }
             if target.value_type.is_some() && option != SetOptions::NotExists {
                 updates.push(target.path);
-            } else if let Some(len) = target.insert_len {
-                // TODO: Collect inserts for COPY and MERGE when they enforce schemas.
-                if capture_destinations || option == SetOptions::MergeExisting {
-                    return;
-                }
-                inserts.push(TypedUpdate::Add(TypedAddUpdateInfo {
-                    path: target.path,
-                    final_len: Some(len),
-                }));
             }
         },
     )?;
@@ -588,6 +580,7 @@ fn walk_suffix<'a, V: SelectValue>(
 /// `leaf` is the command's own value for SET/MERGE, or a seed (`[]`, `0`, `""`)
 /// for commands whose operation needs something to act on. Preparation visits
 /// ancestors first to combine overlaps and discard additions below replacements.
+#[allow(clippy::too_many_arguments)]
 fn prepare_paths<M: Manager>(
     manager: &M,
     mut query: Query,
@@ -595,6 +588,7 @@ fn prepare_paths<M: Manager>(
     leaf: &M::O,
     replace: bool,
     capture_destinations: bool,
+    inserts: Option<&mut SmallVec<[TypedUpdate; 1]>>,
     mut visit: impl FnMut(WriteTarget),
 ) -> RedisResult<PreparedAdditions<M::O>> {
     if query.is_projection() {
@@ -609,6 +603,7 @@ fn prepare_paths<M: Manager>(
         leaf.borrow(),
         replace,
         capture_destinations,
+        inserts,
     )
     .and_then(|groups| build_additions(manager, groups, leaf));
     // Historical reason for retaining targets; MSET now skips failed triplets:
@@ -703,6 +698,7 @@ fn group_creations<'a, V: SelectValue>(
     leaf: &V,
     replace: bool,
     capture_destinations: bool,
+    mut inserts: Option<&mut SmallVec<[TypedUpdate; 1]>>,
 ) -> RedisResult<Vec<CreationGroup<'a>>> {
     // Selectors can yield descendants before ancestors. Prepare missing branches
     // in prefix-depth order after all replacement targets are known; otherwise
@@ -753,6 +749,16 @@ fn group_creations<'a, V: SelectValue>(
         } else {
             let index = groups.len();
             siblings.push(index);
+            if let Some(inserts) = inserts.as_deref_mut() {
+                // Project the whole new branch at its first missing key.
+                let target = &mut targets[target_index];
+                let mut elements = std::mem::take(&mut target.path.elements);
+                elements.truncate(parent.len() + 1);
+                inserts.push(TypedUpdate::Add(TypedAddUpdateInfo {
+                    path: PTracker { elements },
+                    final_len: target.insert_len,
+                }));
+            }
             groups.push(CreationGroup {
                 parent,
                 key,
@@ -764,6 +770,18 @@ fn group_creations<'a, V: SelectValue>(
         groups[index].paths.push(&missing[1..]);
         if capture_destinations {
             groups[index].destination_indices.push(target_index);
+        }
+    }
+    // Recursive matches may add siblings. walk_suffix already counted one.
+    if let Some(inserts) = inserts {
+        for siblings in indices.values().filter(|s| s.len() > 1) {
+            for &index in siblings {
+                if let TypedUpdate::Add(info) = &mut inserts[index] {
+                    info.final_len = info
+                        .final_len
+                        .and_then(|n| n.checked_add(siblings.len() - 1));
+                }
+            }
         }
     }
     Ok(groups)
@@ -1297,7 +1315,7 @@ pub(crate) fn seed_missing_paths_compiled<M: Manager>(
     // Parse the seed once for detached preparation; a seed cannot fail to parse.
     let value = manager.from_str(seed.as_json(), Format::JSON, true, None)?;
     let mut paths = Vec::new();
-    let additions = prepare_paths(manager, query, root, &value, false, false, |target| {
+    let additions = prepare_paths(manager, query, root, &value, false, false, None, |target| {
         paths.push(
             target
                 .value_type
@@ -1362,7 +1380,16 @@ mod tests {
     }
 
     fn prepare(path: &str, root: &IValue, leaf: &IValue) -> RedisResult<Vec<Addition<IValue>>> {
-        prepare_paths(&manager(), compile(path)?, root, leaf, false, false, |_| {})?
+        prepare_paths(
+            &manager(),
+            compile(path)?,
+            root,
+            leaf,
+            false,
+            false,
+            None,
+            |_| {},
+        )?
     }
 
     fn copy_plan(
@@ -1669,6 +1696,7 @@ mod tests {
             &doc("5"),
             true,
             false,
+            None,
             |target| {
                 if target.value_type.is_some() {
                     existing.push(target.path.to_string_path());
@@ -2223,6 +2251,7 @@ mod tests {
                     &doc("5"),
                     false,
                     false,
+                    None,
                     |target| {
                         assert!(target.value_type.is_none());
                         targets.push(target.path.to_string_path());
@@ -2249,6 +2278,7 @@ mod tests {
                     &doc("5"),
                     false,
                     false,
+                    None,
                     |_| panic!("blocked paths must not produce targets"),
                 )
                 .unwrap()
@@ -2311,6 +2341,7 @@ mod tests {
                 &doc("5"),
                 false,
                 false,
+                None,
                 |target| {
                     if let Some(value_type) = target.value_type {
                         existing.push((target.path.to_string_path(), value_type));
@@ -2334,6 +2365,7 @@ mod tests {
             &doc("5"),
             false,
             false,
+            None,
             |target| {
                 targets.push((target.path.to_string_path(), target.value_type));
             },
@@ -2777,6 +2809,7 @@ mod tests {
             &doc("42"),
             true,
             false,
+            None,
             |target| targets.push((target.path.to_string_path(), target.value_type.is_some())),
         )
         .unwrap()
@@ -2808,6 +2841,7 @@ mod tests {
                 &doc("5"),
                 false,
                 false,
+                None,
                 |target| {
                     if let Some(value_type) = target.value_type {
                         existing.push((target.path.to_string_path(), value_type));
@@ -2830,6 +2864,7 @@ mod tests {
             &doc("5"),
             false,
             false,
+            None,
             |target| paths.push((target.path.to_string_path(), target.value_type)),
         )
         .unwrap()
@@ -2871,6 +2906,7 @@ mod tests {
             &doc("5"),
             true,
             false,
+            None,
             |target| {
                 if target.value_type.is_some() {
                     updates.push(target.path.to_string_path());
@@ -2901,6 +2937,7 @@ mod tests {
             &doc("5"),
             true,
             false,
+            None,
             |target| {
                 if target.value_type.is_some() {
                     updates.push(target.path.to_string_path());
