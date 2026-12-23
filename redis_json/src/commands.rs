@@ -801,7 +801,7 @@ pub fn json_set_command_impl<M: Manager<V = ijson::IValue>>(
                     updates: update_info,
                     additions,
                     has_existing_targets,
-                    insert,
+                    inserts,
                 } = prepare_set_with(
                     &manager,
                     doc,
@@ -813,7 +813,8 @@ pub fn json_set_command_impl<M: Manager<V = ijson::IValue>>(
                 )?;
                 let updates = match (update_info.as_slice(), additions.as_deref()) {
                     (updates, Ok([])) => updates,
-                    ([], Ok([_])) => insert.as_slice(),
+                    ([], Ok([_])) => inserts.as_slice(),
+                    // TODO: Validate multiple inserts and mixed writes in one virtual view.
                     _ => &[],
                 };
                 if !updates.is_empty() {

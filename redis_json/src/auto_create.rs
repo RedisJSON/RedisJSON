@@ -76,6 +76,7 @@ use json_path::select_value::{SelectValue, SelectValueType, ValueRef, MAX_DEPTH}
 use json_path::{calc_once_paths, calc_once_with_paths, compile, visit_once_with_paths};
 use redis_module::{Context, RedisError, RedisResult, RedisValue};
 use serde_json::Value;
+use smallvec::SmallVec;
 
 #[cfg(test)]
 use crate::commands::prepare_paths_for_updating;
@@ -169,8 +170,8 @@ pub(crate) struct PreparedSet<O, U = UpdateInfo> {
     pub additions: PreparedAdditions<O>,
     /// Recorded by auto-creation traversal, including matches omitted by NX.
     pub has_existing_targets: bool,
-    /// Auto-create additions are separate from typed updates. Retain their resolved path.
-    pub insert: Option<U>,
+    /// Direct insertions in match order. TODO: handle deep branches and sibling counts.
+    pub inserts: SmallVec<[U; 1]>,
 }
 
 /// Prepare SET writes without mutating the document: existing-target updates
@@ -207,7 +208,9 @@ pub(crate) fn prepare_set<M: Manager>(
             .collect(),
         additions: prepared.additions,
         has_existing_targets: prepared.has_existing_targets,
-        insert: None,
+        // TODO: Use the typed inserts before conversion when MSET enforces schemas.
+        // MSET currently passes the same options as plain SET, so it collects them too.
+        inserts: SmallVec::new(),
     })
 }
 
@@ -226,7 +229,7 @@ pub(crate) fn prepare_set_with<M: Manager>(
         let updates = KeyValue::new(doc).find_typed_paths(query, option, destinations)?;
         return Ok(PreparedSet {
             has_existing_targets: false,
-            insert: None,
+            inserts: SmallVec::new(),
             updates,
             additions: Ok(Vec::new()),
         });
@@ -237,7 +240,7 @@ pub(crate) fn prepare_set_with<M: Manager>(
             || value.borrow().get_type() != SelectValueType::Object);
     let mut updates = Vec::new();
     let mut has_existing_targets = false;
-    let mut insert = None;
+    let mut inserts = SmallVec::new();
     let capture_destinations = destinations.is_some();
     let additions = prepare_paths(
         manager,
@@ -255,7 +258,11 @@ pub(crate) fn prepare_set_with<M: Manager>(
             if target.value_type.is_some() && option != SetOptions::NotExists {
                 updates.push(target.path);
             } else if let Some(len) = target.insert_len {
-                insert = Some(TypedUpdate::Add(TypedAddUpdateInfo {
+                // TODO: Collect inserts for COPY and MERGE when they enforce schemas.
+                if capture_destinations || option == SetOptions::MergeExisting {
+                    return;
+                }
+                inserts.push(TypedUpdate::Add(TypedAddUpdateInfo {
                     path: target.path,
                     final_len: Some(len),
                 }));
@@ -272,7 +279,7 @@ pub(crate) fn prepare_set_with<M: Manager>(
             .collect(),
         additions,
         has_existing_targets,
-        insert,
+        inserts,
     })
 }
 
@@ -593,10 +600,10 @@ fn prepare_paths<M: Manager>(
         return Err(err_projection_readonly());
     }
     let suffix = object_suffix(&mut query);
-    let ResolvedPaths { targets, pending } = resolve_paths(query, root, &suffix)?;
+    let mut resolved = resolve_paths(query, root, &suffix)?;
     let additions = group_creations(
-        pending,
-        &targets,
+        resolved.pending,
+        &mut resolved.targets,
         &suffix,
         leaf.borrow(),
         replace,
@@ -605,7 +612,7 @@ fn prepare_paths<M: Manager>(
     .and_then(|groups| build_additions(manager, groups, leaf));
     // Historical reason for retaining targets; MSET now skips failed triplets:
     // MSET still needs existing targets when preparing additions fails.
-    for target in targets {
+    for target in resolved.targets {
         visit(target);
     }
     Ok(additions)
@@ -690,7 +697,7 @@ impl ResolvedPaths {
 /// Discard replaced descendants, validate depth, and group chains by attachment.
 fn group_creations<'a, V: SelectValue>(
     mut pending: Vec<PendingCreation>,
-    targets: &[WriteTarget],
+    targets: &mut [WriteTarget],
     suffix: &'a PathSlice,
     leaf: &V,
     replace: bool,
@@ -721,6 +728,7 @@ fn group_creations<'a, V: SelectValue>(
     {
         // Replacing an existing ancestor discards every creation below it.
         if (0..=parent.len()).any(|len| replacements.contains(&parent[..len])) {
+            targets[target_index].insert_len = None;
             continue;
         }
         let missing = &suffix[suffix.len() - missing_len..];
@@ -746,6 +754,10 @@ fn group_creations<'a, V: SelectValue>(
             });
             groups.len() - 1
         });
+        // Only the first match for an attachment represents a new field.
+        if !groups[index].paths.is_empty() {
+            targets[target_index].insert_len = None;
+        }
         groups[index].paths.push(&missing[1..]);
         if capture_destinations {
             groups[index].destination_indices.push(target_index);
@@ -1871,6 +1883,14 @@ mod tests {
             None,
         )
         .unwrap();
+        assert_eq!(set.inserts.len(), 2);
+        for (insert, expected) in set.inserts.iter().zip(&matches) {
+            let TypedUpdate::Add(info) = insert else {
+                panic!("expected insertion")
+            };
+            assert_eq!(&info.path, expected);
+            assert_eq!(info.final_len.unwrap().get(), 1);
+        }
         for (copy, set) in additions.into_iter().zip(set.additions.unwrap()) {
             assert_eq!(
                 (copy.parent, copy.key, copy.value),
@@ -2851,6 +2871,8 @@ mod tests {
             |target| {
                 if target.value_type.is_some() {
                     updates.push(target.path.to_string_path());
+                } else {
+                    assert!(target.insert_len.is_none());
                 }
             },
         )
