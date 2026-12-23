@@ -166,9 +166,8 @@ def test_json_path_normalized_names():
     for name, expected in cases:
         env.expect('JSON.SET', key, '$', json.dumps({name: 1})).ok()
         env.assertEqual(json.loads(env.cmd('JSON.PATH', key, '$.*')), [expected])
-        # Control-character escapes are not decoded by the current path parser, and it
-        # skips a leading space inside quotes.
-        if not any(ord(c) < 32 for c in name) and not name.startswith(' '):
+        # Control-character escapes are not decoded by the current path parser.
+        if not any(ord(c) < 32 for c in name):
             env.expect('JSON.GET', key, expected).equal('[1]')
 
 
@@ -736,13 +735,15 @@ def test_json_path_wide_documents():
         _assert_paths(env, 'wide', path, expected)
 
 
-# Member names for the random documents: dots, quotes, a backslash, inner and trailing
-# spaces, non-ASCII, `$`, digits, `*` and the empty name. Names with a leading space or a
-# control character are left out: the path parser drops the space and does not decode
-# control-character escapes (see test_json_path_normalized_names).
-FUZZ_NAMES = ['a', 'b', 'price', 'a.b', "it's", 'dq"', 'back\\slash', 'sp ace', 'trail ', 'שלום', '$', '0', '', '*']
-FUZZ_STRINGS = ['', 'a', 'b', 'price']
-FUZZ_LITERALS = [-1, 0, 1, 3, 'a', 'price', None, True]
+# Member names for the random documents: dots, quotes, a backslash, leading, inner and
+# trailing spaces, non-ASCII, `$`, digits, `*` and the empty name. Names with a control
+# character are left out: the path parser does not decode control-character escapes (see
+# test_json_path_normalized_names).
+FUZZ_NAMES = [
+    'a', 'b', 'price', 'a.b', "it's", 'dq"', 'back\\slash', 'sp ace', 'trail ', ' a', 'שלום', '$', '0', '', '*',
+]
+FUZZ_STRINGS = ['', 'a', ' a', 'b', 'price']
+FUZZ_LITERALS = [-1, 0, 1, 3, 'a', ' a', 'price', None, True]
 IDENTIFIER = re.compile(r'[A-Za-z_][A-Za-z0-9_]*')
 _MISSING = object()
 
