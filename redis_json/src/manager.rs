@@ -60,6 +60,12 @@ impl TypedAddUpdateInfo {
 pub(crate) enum TypedUpdate {
     Set(SetUpdateInfo<PTracker>),
     Add(TypedAddUpdateInfo),
+    // TODO: JSON.DEL will supply removals when it starts enforcing schemas.
+    #[cfg_attr(not(test), allow(dead_code))]
+    Remove {
+        path: PTracker,
+        final_len: usize,
+    },
 }
 
 impl TypedUpdate {
@@ -67,12 +73,16 @@ impl TypedUpdate {
         match self {
             Self::Set(update) => &update.path.elements,
             Self::Add(update) => &update.path.elements,
+            Self::Remove { path, .. } => &path.elements,
         }
     }
 
     pub(crate) fn change(&self) -> Option<Change> {
         match self {
             Self::Set(_) => Some(Change::Replace),
+            Self::Remove { final_len, .. } => Some(Change::Remove {
+                final_len: *final_len,
+            }),
             Self::Add(update) => Some(Change::Insert {
                 final_len: update.final_len?.get(),
             }),
@@ -85,6 +95,7 @@ impl TypedUpdate {
                 path: update.path.to_string_path(),
             }),
             Self::Add(update) => UpdateInfo::AUI(update.into_concrete()),
+            Self::Remove { .. } => unreachable!("SET cannot remove a field"),
         }
     }
 }

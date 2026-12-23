@@ -332,6 +332,7 @@ pub(crate) fn prepare_copy<M: Manager>(
     let mut seen = HashSet::new();
     for update in prepared.updates {
         match update {
+            TypedUpdate::Remove { .. } => unreachable!("COPY cannot remove a field"),
             TypedUpdate::Set(update) => {
                 // SET already pruned overlaps; skipping a parent must not restore its children.
                 let index = *match_order
