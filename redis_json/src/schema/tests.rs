@@ -740,6 +740,32 @@ fn replacement_view_keeps_numeric_object_keys_distinct() {
 }
 
 #[test]
+fn mixed_updates_share_one_view_across_array_elements() {
+    use jsonschema::json::Node;
+    let doc = iv(json!([{"age":20},{}]));
+    let value = iv(json!(25));
+    let updates = [
+        (
+            &update(&[Index(0), Key("age".into())], Change::Replace),
+            Some(&value),
+        ),
+        (
+            &update(
+                &[Index(1), Key("age".into())],
+                Change::Insert { final_len: 1 },
+            ),
+            Some(&value),
+        ),
+    ];
+    let projected = view(&doc).with_updates(&updates);
+    assert_eq!(
+        projected.to_value().as_ref(),
+        &json!([{"age":25},{"age":25}])
+    );
+    assert_eq!(doc, iv(json!([{"age":20},{}])));
+}
+
+#[test]
 fn nested_insert_and_remove_project_members_and_length_only_on_the_parent() {
     use jsonschema::json::{Node, Object};
     let path = [Key("address".into()), Key("zipCode".into())];

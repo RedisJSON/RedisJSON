@@ -230,6 +230,14 @@ impl<'a> Node<'a, Model> for NodeRef<'a> {
                         .collect(),
                 ));
             }
+            if let Some(array) = self.as_array() {
+                return Cow::Owned(Value::Array(
+                    array
+                        .elements()
+                        .map(|v| v.to_value().into_owned())
+                        .collect(),
+                ));
+            }
         }
         Cow::Owned(serde_json::to_value(&*self.0).expect("IValue represents JSON"))
     }
