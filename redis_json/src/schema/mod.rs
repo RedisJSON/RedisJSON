@@ -490,21 +490,10 @@ fn validate_single_change<'a>(
     update: &TypedUpdate,
     value: &IValue,
 ) -> RedisResult<()> {
-    let (path, change) = match update {
-        TypedUpdate::Set(update) => (&update.path, Change::Replace),
-        TypedUpdate::Add(update) => {
-            let Some(len) = update.final_len else {
-                return Ok(());
-            };
-            (
-                &update.path,
-                Change::Insert {
-                    final_len: len.get(),
-                },
-            )
-        }
+    let Some(change) = update.change() else {
+        return Ok(());
     };
-    let path = path.elements.as_slice();
+    let path = update.path();
     if path.is_empty() {
         return Err(RedisError::Str("ERR invalid schema change"));
     }
@@ -534,10 +523,10 @@ fn validate_multiple_replacements<'a>(
 
     let mut paths = SmallVec::<[&[PTrackerElement]; 4]>::with_capacity(updates.len());
     for update in updates {
-        let TypedUpdate::Set(update) = update else {
+        if !matches!(update.change(), Some(Change::Replace)) {
             return Ok(());
-        };
-        paths.push(&update.path.elements);
+        }
+        paths.push(update.path());
     }
     value::sort_replacement_paths(&mut paths);
     let Some(projected) = view(document).with_replacements(&paths, value) else {

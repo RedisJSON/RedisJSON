@@ -22,6 +22,7 @@ use redis_module::raw::RedisModuleKey;
 use redis_module::RedisError;
 use redis_module::{Context, RedisResult, RedisString};
 
+use crate::schema::Change;
 use crate::Format;
 
 pub struct SetUpdateInfo<P = Vec<String>> {
@@ -62,6 +63,22 @@ pub(crate) enum TypedUpdate {
 }
 
 impl TypedUpdate {
+    pub(crate) fn path(&self) -> &[PTrackerElement] {
+        match self {
+            Self::Set(update) => &update.path.elements,
+            Self::Add(update) => &update.path.elements,
+        }
+    }
+
+    pub(crate) fn change(&self) -> Option<Change> {
+        match self {
+            Self::Set(_) => Some(Change::Replace),
+            Self::Add(update) => Some(Change::Insert {
+                final_len: update.final_len?.get(),
+            }),
+        }
+    }
+
     pub(crate) fn into_concrete(self) -> UpdateInfo {
         match self {
             Self::Set(update) => UpdateInfo::SUI(SetUpdateInfo {
