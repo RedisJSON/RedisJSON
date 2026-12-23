@@ -717,8 +717,8 @@ fn group_creations<'a, V: SelectValue>(
     } else {
         HashSet::new()
     };
-    let mut groups = Vec::new();
-    let mut indices = HashMap::new();
+    let mut groups: Vec<CreationGroup<'a>> = Vec::new();
+    let mut indices: HashMap<ConcretePath, SmallVec<[usize; 2]>> = HashMap::new();
     let mut leaf_depth = None;
     for PendingCreation {
         target_index,
@@ -746,19 +746,21 @@ fn group_creations<'a, V: SelectValue>(
         }
         // `missing[0]` is added to `parent`; the rest nest inside it.
         let key = missing[0].as_str();
-        let index = *indices.entry((parent.clone(), key)).or_insert_with(|| {
+        let siblings = indices.entry(parent.clone()).or_default();
+        let index = if let Some(&index) = siblings.iter().find(|&&i| groups[i].key == key) {
+            targets[target_index].insert_len = None;
+            index
+        } else {
+            let index = groups.len();
+            siblings.push(index);
             groups.push(CreationGroup {
                 parent,
                 key,
                 paths: Vec::new(),
                 destination_indices: Vec::new(),
             });
-            groups.len() - 1
-        });
-        // Only the first match for an attachment represents a new field.
-        if !groups[index].paths.is_empty() {
-            targets[target_index].insert_len = None;
-        }
+            index
+        };
         groups[index].paths.push(&missing[1..]);
         if capture_destinations {
             groups[index].destination_indices.push(target_index);
