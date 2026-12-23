@@ -642,18 +642,6 @@ fn replacement_view_never_inserts_a_missing_member() {
 }
 
 #[test]
-fn one_replacement_matches_a_single_edit() {
-    use jsonschema::json::Node;
-    let doc = iv(json!({"user":{"age":20,"name":"Sam"}}));
-    let age = iv(json!(25));
-    let path = [Key("user".into()), Key("age".into())];
-    let single = view(&doc).with_edit(&path, Change::Replace, Some(&age));
-    let mut paths = [&path[..]];
-    let batch = view(&doc).with_replacements(&mut paths, &age).unwrap();
-    assert_eq!(batch.to_value(), single.to_value());
-}
-
-#[test]
 fn replacing_a_parent_supersedes_duplicate_and_nested_targets() {
     use jsonschema::json::Node;
     let doc = iv(json!({"user":{"age":20},"admin":{"age":30}}));
@@ -662,7 +650,8 @@ fn replacing_a_parent_supersedes_duplicate_and_nested_targets() {
     let nested = [Key("user".into()), Key("age".into())];
     let other = [Key("admin".into()), Key("age".into())];
     let mut paths = [&nested[..], &parent[..], &parent[..], &other[..]];
-    let projected = view(&doc).with_replacements(&mut paths, &value).unwrap();
+    value::sort_replacement_paths(&mut paths);
+    let projected = view(&doc).with_replacements(&paths, &value).unwrap();
     assert_eq!(
         projected.to_value().as_ref(),
         &json!({"user":25,"admin":{"age":25}})
@@ -679,7 +668,8 @@ fn replacement_view_checks_all_branches_together_without_mutating_the_document()
     let admin = [Key("admin".into()), Key("age".into())];
     let missing = [Key("missing".into())];
     let mut paths = [&user[..], &admin[..], &missing[..]];
-    let projected = view(&doc).with_replacements(&mut paths, &age).unwrap();
+    value::sort_replacement_paths(&mut paths);
+    let projected = view(&doc).with_replacements(&paths, &age).unwrap();
     let expected = json!({"user":{"age":25,"name":"Sam"},"admin":{"age":25},"age":10});
     let schema = compile(json!({"const":expected}));
     projected.validate(&schema.root().validator, &[]).unwrap();
@@ -696,7 +686,9 @@ fn replacement_view_keeps_numeric_object_keys_distinct() {
     let other = [Key("01".into()), Key("a".into())];
     let b = [Key("1".into()), Key("b".into())];
     let mut paths = [&a[..], &other[..], &b[..]];
-    let projected = view(&doc).with_replacements(&mut paths, &value).unwrap();
+    value::sort_replacement_paths(&mut paths);
+    assert_eq!(paths, [&other[..], &a[..], &b[..]]);
+    let projected = view(&doc).with_replacements(&paths, &value).unwrap();
     let child = projected.child(&a[0]).unwrap();
     assert_eq!(child.child(&b[1]).unwrap().to_value().as_ref(), &json!(0));
     assert_eq!(
@@ -713,7 +705,7 @@ fn replacement_view_rejects_unsupported_paths_as_a_batch() {
     let item = [Key("items".into()), Index(0)];
     for unsupported in [&item[..], &[]] {
         assert!(view(&doc)
-            .with_replacements(&mut [&age[..], unsupported], &value)
+            .with_replacements(&[&age[..], unsupported], &value)
             .is_none());
     }
 }

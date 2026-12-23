@@ -157,14 +157,16 @@ def test_schema_set_multiple_replacements_always(env):
 def test_schema_set_multiple_replacements_final_state(env):
     # Neither intermediate document is valid. The two replacements must be checked together.
     schema = '{"enum":[{"a":1,"b":1},{"a":2,"b":2}]}'
-    env.expect('JSON.SCHEMA.CREATE', 'pair', schema, 'PREFIX', 1, 'pair:', 'POLICY', 'ALWAYS').ok()
-    env.expect('JSON.SET', 'pair:1', '$', '{"a":1,"b":1}').ok()
-    env.expect('JSON.SET', 'pair:1', '$.*', '2').ok()
-    env.expect('JSON.SET', 'pair:1', '$.*', '3').error().contains("Schema 'pair' failed at $:")
-    env.expect('JSON.GET', 'pair:1').equal('{"a":2,"b":2}')
+    env.expect('JSON.SCHEMA.CREATE', 'pair', schema, 'PREFIX', 1, 'partial:').ok()
+    env.expect('JSON.SCHEMA.BIND', 'pair', 'PREFIX', 1, 'strict:', 'POLICY', 'ALWAYS').ok()
+    for key in ('strict:1', 'partial:1'):
+        env.expect('JSON.SET', key, '$', '{"a":1,"b":1}').ok()
+        env.expect('JSON.SET', key, '$.*', '2').ok()
+        env.expect('JSON.SET', key, '$.*', '3').error().contains("Schema 'pair' failed at $:")
+        env.expect('JSON.GET', key).equal('{"a":2,"b":2}')
 
 
-def test_schema_set_multiple_replacements_only_always(env):
+def test_schema_set_multiple_replacements_unrelated_violation(env):
     schema = '{"properties":{"old":{"minimum":1}}}'
     for key in ('strict:1', 'partial:1'):
         env.expect('JSON.SET', key, '$', '{"old":0,"a":1,"b":1}').ok()
@@ -172,3 +174,30 @@ def test_schema_set_multiple_replacements_only_always(env):
     env.expect('JSON.SCHEMA.BIND', 'legacy', 'PREFIX', 1, 'strict:', 'POLICY', 'ALWAYS').ok()
     env.expect('JSON.SET', 'strict:1', '$["a","b"]', '2').error().contains("failed at $['old']")
     env.expect('JSON.SET', 'partial:1', '$["a","b"]', '2').ok()
+
+
+def test_schema_set_multiple_replacements_modified_only(env):
+    key = 'user:1'
+    original = '{"a":{"age":10},"b":{"age":25},"old":0}'
+    env.expect('JSON.SET', key, '$', original).ok()
+    schema = '{"properties":{"b":{"properties":{"age":{"minimum":18}}},"old":{"minimum":1}}}'
+    env.expect('JSON.SCHEMA.CREATE', 'adult', schema, 'PREFIX', 1, 'user:').ok()
+    env.expect('EXPIRE', key, 600).true()
+    deadline = env.cmd('PEXPIRETIME', key)
+
+    # The unregulated first match must not hide a later violation.
+    env.expect('JSON.SET', key, '$..age', '15').error().contains("Schema 'adult' failed at $['b']['age']")
+    env.expect('JSON.GET', key).equal(original)
+    env.expect('PEXPIRETIME', key).equal(deadline)
+    env.expect('JSON.SET', key, '$..age', '20').ok()
+    env.expect('JSON.GET', key, '$..age').equal('[20,20]')
+
+
+def test_schema_set_multiple_replacements_shared_condition(env):
+    # Each change alone would be valid, but setting both flags must fail.
+    schema = '{"properties":{"flags":{"if":{"properties":{"a":{"const":true}}},"then":{"properties":{"b":{"const":false}}}}}}'
+    env.expect('JSON.SCHEMA.CREATE', 'flags', schema, 'PREFIX', 1, 'item:').ok()
+    original = '{"flags":{"a":false,"b":false}}'
+    env.expect('JSON.SET', 'item:1', '$', original).ok()
+    env.expect('JSON.SET', 'item:1', '$.flags.*', 'true').error().contains("failed at $['flags']['b']")
+    env.expect('JSON.GET', 'item:1').equal(original)

@@ -304,6 +304,29 @@ impl Schema {
         value: Option<&'a IValue>,
         document: Option<&'a IValue>,
     ) -> Result<(), CheckError<'a>> {
+        self.validate_at_with_view(path, change, value, || {
+            let root = view(document.ok_or(CheckError::MissingValue)?);
+            if path
+                .iter()
+                .any(|step| matches!(step, PTrackerElement::Index(_)))
+            {
+                return Ok(root);
+            }
+            let proposed = match change {
+                Change::Remove { .. } => None,
+                _ => Some(value.ok_or(CheckError::MissingValue)?),
+            };
+            Ok(root.with_edit(path, change, proposed))
+        })
+    }
+
+    fn validate_at_with_view<'a>(
+        &self,
+        path: &'a [PTrackerElement],
+        change: Change,
+        value: Option<&'a IValue>,
+        root: impl Fn() -> Result<value::NodeRef<'a>, CheckError<'a>>,
+    ) -> Result<(), CheckError<'a>> {
         let mut cursor = None;
         let mut descend = |node: &SchemaNode, index: usize| {
             let step = &path[index];
@@ -315,20 +338,7 @@ impl Schema {
                 // Resume at the last checked ancestor instead of walking from the root again.
                 let (depth, mut parent) = match cursor.take() {
                     Some(previous) => previous,
-                    None => {
-                        let mut root = view(document.ok_or(CheckError::MissingValue)?);
-                        if path
-                            .iter()
-                            .all(|step| matches!(step, PTrackerElement::Key(_)))
-                        {
-                            let proposed = match change {
-                                Change::Remove { .. } => None,
-                                _ => Some(value.ok_or(CheckError::MissingValue)?),
-                            };
-                            root = root.with_edit(path, change, proposed);
-                        }
-                        (0, root)
-                    }
+                    None => (0, root()?),
                 };
                 for segment in &path[depth..index] {
                     parent = parent.child(segment).ok_or(CheckError::MissingValue)?;
@@ -516,14 +526,12 @@ fn validate_multiple_replacements<'a>(
     updates: &[TypedUpdate],
     value: &IValue,
 ) -> RedisResult<()> {
-    let mut bindings = bindings
-        .filter(|(_, _, policy)| *policy == registry::ValidationPolicy::Always)
-        .peekable();
+    use registry::ValidationPolicy::{Always, ModifiedOnly};
+    let mut bindings = bindings.peekable();
     if bindings.peek().is_none() {
         return Ok(());
     }
 
-    // Sort borrowed paths in the view, preserving the original mutation order.
     let mut paths = SmallVec::<[&[PTrackerElement]; 4]>::with_capacity(updates.len());
     for update in updates {
         let TypedUpdate::Set(update) = update else {
@@ -531,20 +539,28 @@ fn validate_multiple_replacements<'a>(
         };
         paths.push(&update.path.elements);
     }
-    let Some(projected) = view(document).with_replacements(&mut paths, value) else {
+    value::sort_replacement_paths(&mut paths);
+    let Some(projected) = view(document).with_replacements(&paths, value) else {
         return Ok(()); // Array paths are not supported by the view yet.
     };
-    for (name, schema, _) in bindings.unique_by(|(name, _, _)| *name) {
-        schema
-            .root()
-            .validator
-            .validate(projected.clone())
-            .map_err(|error| {
-                let path = projected
-                    .clone()
-                    .error_path(&[], error.instance_path().as_str());
-                violation(name, &path, error)
-            })?;
+    // Overlapping prefixes may bind the same schema under different policies.
+    for (name, schema, policy) in bindings.unique_by(|(name, _, policy)| (*name, *policy == Always))
+    {
+        match policy {
+            Always => {
+                let result = projected.validate(&schema.root().validator, &[]);
+                check_result(name, document, &[], result)?;
+            }
+            ModifiedOnly => {
+                for &path in &paths {
+                    let result =
+                        schema.validate_at_with_view(path, Change::Replace, Some(value), || {
+                            Ok(projected.clone())
+                        });
+                    check_result(name, document, path, result)?;
+                }
+            }
+        }
     }
     Ok(())
 }
@@ -563,11 +579,20 @@ fn validate_binding(
             .validate(&schema.root().validator, &[]),
         ModifiedOnly => schema.validate_at(path, change, value, Some(document)),
     };
+    check_result(name, document, path, result)
+}
+
+fn check_result(
+    name: &str,
+    document: &IValue,
+    path: &[PTrackerElement],
+    result: Result<(), CheckError<'_>>,
+) -> RedisResult<()> {
     match result {
         Ok(()) | Err(CheckError::UnknownSchemaPath) => Ok(()),
         Err(CheckError::Violation(error, path)) => Err(violation(name, &path, error)),
         Err(CheckError::ParentViolation(keyword)) => {
-            let parent = view(document).error_path(&path[..path.len() - 1], "");
+            let parent = view(document).error_path(&path[..path.len().saturating_sub(1)], "");
             Err(violation(name, &parent, keyword))
         }
         Err(CheckError::MissingValue) => Err(RedisError::Str("ERR missing schema change value")),

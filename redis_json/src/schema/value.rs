@@ -71,6 +71,11 @@ fn field(step: &PTrackerElement) -> Option<&str> {
     }
 }
 
+// Mutation order can interleave distinct numeric keys like "1" and "01".
+pub(super) fn sort_replacement_paths(paths: &mut [&[PTrackerElement]]) {
+    paths.sort_unstable_by(|a, b| a.iter().map(field).cmp(b.iter().map(field)));
+}
+
 pub(super) struct ObjectRef<'a>(&'a IValue, Option<Edit<'a>>);
 
 impl<'a> ObjectRef<'a> {
@@ -116,11 +121,10 @@ impl<'a> NodeRef<'a> {
         self
     }
 
-    /// Project a shared replacement over existing object fields. Sort only borrowed
-    /// paths: mutation order can interleave distinct numeric keys like "1" and "01".
-    pub(super) fn with_replacements<'p: 'a>(
+    /// Project replacements over paths sorted by [`sort_replacement_paths`].
+    pub(super) fn with_replacements(
         mut self,
-        paths: &'a mut [&'p [PTrackerElement]],
+        paths: &'a [&'a [PTrackerElement]],
         value: &'a IValue,
     ) -> Option<Self> {
         if paths
@@ -129,10 +133,6 @@ impl<'a> NodeRef<'a> {
         {
             return None;
         }
-        if let [path] = paths {
-            return Some(self.with_edit(path, Change::Replace, Some(value)));
-        }
-        paths.sort_unstable_by(|a, b| a.iter().map(field).cmp(b.iter().map(field)));
         self.1 = Some(Edit {
             paths: Paths::Many(paths, 0),
             change: Change::Replace,
