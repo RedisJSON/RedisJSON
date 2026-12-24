@@ -11,6 +11,38 @@ use super::registry::{with_registry, ValidationPolicy};
 use crate::manager::{err_syntax, Manager};
 use redis_module::{Context, NextArg, RedisError, RedisResult, RedisString, RedisValue, REDIS_OK};
 
+// Parse the entire PREFIX block before changing any bindings.
+fn parse_prefixes(args: &[RedisString]) -> RedisResult<(&[RedisString], ValidationPolicy)> {
+    let [keyword, count, rest @ ..] = args else {
+        return Err(err_syntax());
+    };
+    if !keyword.eq_ignore_ascii_case(b"PREFIX") {
+        return Err(err_syntax());
+    }
+    let count = usize::try_from(count.parse_integer()?).map_err(|_| err_syntax())?;
+    if count == 0 {
+        return Err(err_syntax());
+    }
+    let (prefixes, options) = rest.split_at_checked(count).ok_or_else(err_syntax)?;
+    Ok((prefixes, parse_policy(options)?))
+}
+
+fn parse_policy(options: &[RedisString]) -> RedisResult<ValidationPolicy> {
+    match options {
+        [] => Ok(ValidationPolicy::default()),
+        [token, value] if token.eq_ignore_ascii_case(b"POLICY") => {
+            if value.eq_ignore_ascii_case(b"ALWAYS") {
+                Ok(ValidationPolicy::Always)
+            } else if value.eq_ignore_ascii_case(b"MODIFIED_ONLY") {
+                Ok(ValidationPolicy::ModifiedOnly)
+            } else {
+                Err(RedisError::Str("ERR Unknown schema validation policy"))
+            }
+        }
+        _ => Err(err_syntax()),
+    }
+}
+
 #[macro_export]
 macro_rules! json_schema_create_command {
     ($item:item) => {
@@ -57,30 +89,11 @@ pub fn json_schema_create_command_impl<M: Manager>(
     let name = args.next_arg()?;
     let name = name.try_as_str()?;
     let definition = args.next_arg()?;
-    let bindings = match args.as_slice() {
-        [] => Vec::new(),
-        [keyword, count, rest @ ..] if keyword.eq_ignore_ascii_case(b"PREFIX") => {
-            let count = usize::try_from(count.parse_integer()?).map_err(|_| err_syntax())?;
-            if count == 0 {
-                return Err(err_syntax());
-            }
-            let (prefixes, options) = rest.split_at_checked(count).ok_or_else(err_syntax)?;
-            let policy = match options {
-                [] => ValidationPolicy::default(),
-                [token, value] if token.eq_ignore_ascii_case(b"POLICY") => {
-                    if value.eq_ignore_ascii_case(b"ALWAYS") {
-                        ValidationPolicy::Always
-                    } else if value.eq_ignore_ascii_case(b"MODIFIED_ONLY") {
-                        ValidationPolicy::ModifiedOnly
-                    } else {
-                        return Err(RedisError::Str("ERR Unknown schema validation policy"));
-                    }
-                }
-                _ => return Err(err_syntax()),
-            };
-            prefixes.iter().map(|p| (p.as_slice(), policy)).collect()
-        }
-        _ => return Err(err_syntax()),
+    let bindings = if args.as_slice().is_empty() {
+        Vec::new()
+    } else {
+        let (prefixes, policy) = parse_prefixes(args.as_slice())?;
+        prefixes.iter().map(|p| (p.as_slice(), policy)).collect()
     };
     with_registry(ctx, |registry, db| {
         registry.create(db, name, definition.as_slice(), &bindings)
@@ -156,4 +169,82 @@ pub fn json_schema_del_command_impl<M: Manager>(
     with_registry(ctx, |registry, db| registry.delete(db, name))?;
     ctx.replicate_verbatim();
     REDIS_OK
+}
+
+#[macro_export]
+macro_rules! json_schema_bind_command {
+    ($item:item) => {
+        #[::redis_module_macros::command({
+            name: "json.schema.bind",
+            flags: [Write, DenyOOM],
+            acl_categories: [Write, Dangerous, Single("json")],
+            arity: -5,
+            summary: "Bind key prefixes to a JSON schema or update their validation policy",
+            complexity: "Depends on the number of prefixes and existing bindings",
+            since: "99.99.99",
+            tips: "request_policy:all_shards response_policy:all_succeeded",
+            key_spec: [],
+            args: [
+                { name: "name", arg_type: String },
+                {
+                    name: "bindings", token: "PREFIX", arg_type: Block,
+                    subargs: [
+                        { name: "count", arg_type: Integer },
+                        { name: "prefix", arg_type: String, flags: [Multiple] },
+                        {
+                            name: "policy", token: "POLICY", arg_type: OneOf, flags: [Optional],
+                            subargs: [
+                                { name: "modified_only", arg_type: PureToken, token: "MODIFIED_ONLY" },
+                                { name: "always", arg_type: PureToken, token: "ALWAYS" }
+                            ]
+                        }
+                    ]
+                }
+            ]
+        })]
+        $item
+    };
+}
+
+pub fn json_schema_bind_command_impl<M: Manager>(
+    _manager: M,
+    ctx: &Context,
+    args: Vec<RedisString>,
+) -> RedisResult {
+    let [_, name, options @ ..] = args.as_slice() else {
+        return Err(RedisError::WrongArity);
+    };
+    let name = name.try_as_str()?;
+    let (prefixes, policy) = parse_prefixes(options)?;
+    with_registry(ctx, |registry, db| {
+        prefixes
+            .iter()
+            .try_for_each(|prefix| registry.bind(db, name, prefix.as_slice(), policy))
+    })?;
+    ctx.replicate_verbatim();
+    REDIS_OK
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::schema::registry::SchemaRegistry;
+
+    #[test]
+    fn omitted_policy_resets_existing_binding_in_both_indexes() {
+        let mut registry = SchemaRegistry::default();
+        registry
+            .create(0, "account", b"true", &[(b"user:", ValidationPolicy::Always)])
+            .unwrap();
+        let policy = parse_policy(&[]).unwrap();
+        registry.bind(0, "account", b"user:", policy).unwrap();
+
+        let bindings = &registry.get(0, "account").unwrap().bindings;
+        assert_eq!(bindings.len(), 1);
+        assert_eq!(bindings[0].policy, ValidationPolicy::ModifiedOnly);
+        assert!(registry
+            .matching_schemas(0, b"user:1")
+            .map(|(_, _, policy)| policy)
+            .eq([ValidationPolicy::ModifiedOnly]));
+    }
 }

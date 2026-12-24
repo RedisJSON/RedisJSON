@@ -50,6 +50,52 @@
     "since": "99.99.99",
     "group": "json"
   },
+  "JSON.SCHEMA.BIND": {
+    "summary": "Bind key prefixes to a JSON schema or update their validation policy",
+    "complexity": "Depends on the number of prefixes and existing bindings",
+    "arguments": [
+      {
+        "name": "name",
+        "type": "string"
+      },
+      {
+        "name": "bindings",
+        "token": "PREFIX",
+        "type": "block",
+        "arguments": [
+          {
+            "name": "count",
+            "type": "integer"
+          },
+          {
+            "name": "prefix",
+            "type": "string",
+            "multiple": true
+          },
+          {
+            "name": "policy",
+            "token": "POLICY",
+            "type": "oneof",
+            "optional": true,
+            "arguments": [
+              {
+                "name": "modified_only",
+                "type": "pure-token",
+                "token": "MODIFIED_ONLY"
+              },
+              {
+                "name": "always",
+                "type": "pure-token",
+                "token": "ALWAYS"
+              }
+            ]
+          }
+        ]
+      }
+    ],
+    "since": "99.99.99",
+    "group": "json"
+  },
   "JSON.SCHEMA.GET": {
     "summary": "Return the original JSON schema definition by name",
     "complexity": "O(N) where N is the size of the schema definition",
