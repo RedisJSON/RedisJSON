@@ -22,6 +22,8 @@ crate-type = ["cdylib", "rlib"]
 name = "rejson"
 
 [dependencies]
+jsonschema = { version = "=0.66.1", default-features = false }
+smallvec = "1"
 bitflags = "2"
 bson.workspace = true
 ijson.workspace = true
@@ -37,6 +39,7 @@ linkme = "0.3"
 lazy_static = "1"
 
 [dev-dependencies]
+jsonschema = { version = "=0.66.1", default-features = false, features = ["conformance"] }
 ctor = "0.1.26"
 ciborium = { git = "https://github.com/RedisJSON/ciborium", branch = "main" }
 

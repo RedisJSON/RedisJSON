@@ -67,6 +67,7 @@ pub use rdb_persistence::{
     DEFAULT_RDB_DICTIONARY_MAX_MEMORY_PERCENT, RDB_DICTIONARY_MAX_MEMORY_PERCENT,
 };
 pub mod redisjson;
+mod schema;
 
 #[doc(hidden)]
 pub use backward::LEGACY_RDB_DEPTH_LIMIT;
