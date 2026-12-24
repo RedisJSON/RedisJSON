@@ -137,6 +137,42 @@ pub fn json_schema_get_command_impl<M: Manager>(
 }
 
 #[macro_export]
+macro_rules! json_schema_list_command {
+    ($item:item) => {
+        #[::redis_module_macros::command({
+            name: "json.schema.list",
+            flags: [ReadOnly],
+            acl_categories: [Read, Single("json")],
+            arity: 1,
+            summary: "List all JSON schema names in the selected database in unspecified order",
+            complexity: "O(N) where N is the total size of the schema names",
+            since: "99.99.99",
+            key_spec: [],
+            args: []
+        })]
+        $item
+    };
+}
+
+pub fn json_schema_list_command_impl<M: Manager>(
+    _manager: M,
+    ctx: &Context,
+    args: Vec<RedisString>,
+) -> RedisResult {
+    if args.len() != 1 {
+        return Err(RedisError::WrongArity);
+    }
+    Ok(with_registry(ctx, |registry, db| {
+        RedisValue::Array(
+            registry
+                .list(db)
+                .map(|name| RedisValue::BulkString(name.to_owned()))
+                .collect(),
+        )
+    }))
+}
+
+#[macro_export]
 macro_rules! json_schema_del_command {
     ($item:item) => {
         #[::redis_module_macros::command({
