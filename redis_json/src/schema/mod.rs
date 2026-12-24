@@ -7,11 +7,7 @@
  * GNU Affero General Public License v3 (AGPLv3).
  */
 
-// MOD-13942: Only tests use the engine until the schema commands are wired up.
-#![cfg_attr(not(test), expect(dead_code))]
-
-//! Compiled Draft 2020-12 checks for RedisJSON values. Policy and path selection
-//! belong to the caller, which knows the proposed edit and its document path.
+//! Compiled Draft 2020-12 checks for RedisJSON documents and prepared writes.
 
 pub(crate) mod commands;
 mod refs;
@@ -20,15 +16,19 @@ mod registry;
 mod tests;
 mod value;
 
-use std::{collections::HashMap, sync::Arc};
+use std::{borrow::Borrow, collections::HashMap, sync::Arc};
 
+use crate::auto_create::PreparedChanges;
+use crate::write_plan::{Change, ToggleTargets, TypedUpdate};
 use ijson::IValue;
+use itertools::Itertools;
 use json_path::json_path::PTrackerElement;
 use jsonschema::{paths::Location, Draft, Retrieve, ValidationError, ValidationOptions, Validator};
+use redis_module::{Context, ContextFlags, RedisError, RedisResult};
 use refs::{Lookup, NodeIndex};
 use serde_json::Value;
 use smallvec::{smallvec, SmallVec};
-use value::{view, Model};
+use value::{view, Model, Updates};
 
 const DIALECT: &str = "https://json-schema.org/draft/2020-12/schema";
 
@@ -45,7 +45,7 @@ pub(crate) enum CheckError<'a> {
     UnknownSchemaPath,
     MissingValue,
     ParentViolation(&'static str),
-    Violation(ValidationError<'a>),
+    Violation(ValidationError<'a>, String),
 }
 
 /// Child and reference edges are indices, so recursive schemas have no ownership cycles.
@@ -139,14 +139,6 @@ impl Dependencies {
         fields.dedup();
         Some(Self::Fields(fields.into_iter().map(Box::from).collect()))
     }
-}
-
-/// The final length is the parent container's size after the proposed change.
-#[derive(Clone, Copy)]
-pub(crate) enum Change {
-    Replace,
-    Insert { final_len: usize },
-    Remove { final_len: usize },
 }
 
 struct LocalRules {
@@ -288,21 +280,16 @@ impl Schema {
         &self.nodes[0]
     }
 
-    pub(crate) fn validate<'a>(&self, document: &'a IValue) -> Result<(), CheckError<'a>> {
-        self.root()
-            .validator
-            .validate(view(document))
-            .map_err(CheckError::Violation)
+    pub(crate) fn validate<'a>(&self, document: &'a IValue) -> Result<(), ValidationError<'a>> {
+        self.root().validator.validate(view(document))
     }
 
-    /// Only affected ancestor rules read the document. For resolved object paths,
-    /// pass the original document. Array paths still require the post-edit document.
-    pub(crate) fn validate_at<'a>(
+    fn validate_at_with_view<'a>(
         &self,
         path: &'a [PTrackerElement],
         change: Change,
         value: Option<&'a IValue>,
-        document: Option<&'a IValue>,
+        root: impl Fn() -> Result<value::NodeRef<'a>, CheckError<'a>>,
     ) -> Result<(), CheckError<'a>> {
         let mut cursor = None;
         let mut descend = |node: &SchemaNode, index: usize| {
@@ -315,27 +302,12 @@ impl Schema {
                 // Resume at the last checked ancestor instead of walking from the root again.
                 let (depth, mut parent) = match cursor.take() {
                     Some(previous) => previous,
-                    None => {
-                        let mut root = view(document.ok_or(CheckError::MissingValue)?);
-                        if path
-                            .iter()
-                            .all(|step| matches!(step, PTrackerElement::Key(_)))
-                        {
-                            let proposed = match change {
-                                Change::Remove { .. } => None,
-                                _ => Some(value.ok_or(CheckError::MissingValue)?),
-                            };
-                            root = root.with_edit(path, change, proposed);
-                        }
-                        (0, root)
-                    }
+                    None => (0, root()?),
                 };
                 for segment in &path[depth..index] {
                     parent = parent.child(segment).ok_or(CheckError::MissingValue)?;
                 }
-                rule.validator
-                    .validate(parent.clone())
-                    .map_err(CheckError::Violation)?;
+                parent.validate(&rule.validator, &path[..index])?;
                 cursor = Some((index, parent));
             }
             if index + 1 == path.len() {
@@ -359,9 +331,7 @@ impl Schema {
             if matches!(change, Change::Remove { .. }) {
                 return Ok(());
             }
-            node.validator
-                .validate(view(value.ok_or(CheckError::MissingValue)?))
-                .map_err(CheckError::Violation)
+            view(value.ok_or(CheckError::MissingValue)?).validate(&node.validator, path)
         };
 
         // Plain references are already direct edges. Only a $ref with sibling
@@ -428,5 +398,240 @@ impl Schema {
         document: &'a IValue,
     ) -> impl Iterator<Item = ValidationError<'a>> + 'a {
         self.root().validator.iter_errors(view(document))
+    }
+}
+
+fn replaying(ctx: &Context) -> bool {
+    ctx.get_flags()
+        .intersects(ContextFlags::REPLICATED | ContextFlags::LOADING)
+}
+
+pub(crate) fn validate_document(ctx: &Context, key: &[u8], document: &IValue) -> RedisResult<()> {
+    // Replayed writes have already been accepted by the primary.
+    if replaying(ctx) {
+        return Ok(());
+    }
+    registry::with_registry(ctx, |registry, db| {
+        for (name, schema) in registry.distinct_schemas(db, key) {
+            schema.validate(document).map_err(|error| {
+                let path = view(document).error_path(&[], error.instance_path().as_str());
+                violation(name, &path, error)
+            })?;
+        }
+        Ok(())
+    })
+}
+
+fn violation(name: &str, path: &str, error: impl std::fmt::Display) -> RedisError {
+    RedisError::String(format!("ERR Schema '{name}' failed at {path}: {error}"))
+}
+
+pub(crate) fn validate_set<O: Borrow<IValue>>(
+    ctx: &Context,
+    key: &[u8],
+    document: &IValue,
+    prepared: &PreparedChanges<O, TypedUpdate>,
+    value: &IValue,
+) -> RedisResult<()> {
+    // Leave preparation errors and no-op replies to JSON.SET.
+    let Ok(additions) = &prepared.additions else {
+        return Ok(());
+    };
+    if prepared.updates.is_empty() && additions.is_empty() {
+        return Ok(());
+    }
+    if prepared.inserts.len() != additions.len() {
+        return Err(RedisError::Str("ERR incomplete JSON.SET insertion plan"));
+    }
+    validate_changes(ctx, key, document, || {
+        let updates = prepared.updates.iter().map(|u| (u, Some(value)));
+        let branches = prepared
+            .inserts
+            .iter()
+            .zip(additions)
+            .map(|(u, a)| (u, Some(a.value.borrow())));
+        Ok(updates.chain(branches))
+    })
+}
+
+pub(crate) fn validate_copy<O: Borrow<IValue>>(
+    ctx: &Context,
+    key: &[u8],
+    document: &IValue,
+    prepared: &PreparedChanges<O, TypedUpdate>,
+    value: &IValue,
+) -> RedisResult<()> {
+    if matches!(prepared.updates.as_slice(), [update] if update.path().is_empty()) {
+        return validate_document(ctx, key, value);
+    }
+    validate_set(ctx, key, document, prepared, value)
+}
+
+pub(crate) fn validate_delete<O>(
+    ctx: &Context,
+    key: &[u8],
+    document: &IValue,
+    prepared: &mut PreparedChanges<O, TypedUpdate>,
+) -> RedisResult<()> {
+    if prepared.updates.is_empty() {
+        return Ok(());
+    }
+    validate_changes(ctx, key, document, || {
+        set_removal_lengths(document, &mut prepared.updates)?;
+        Ok(prepared.updates.iter().map(|u| (u, None)))
+    })
+}
+
+pub(crate) fn validate_toggle(
+    ctx: &Context,
+    key: &[u8],
+    document: &IValue,
+    prepare: impl FnOnce() -> RedisResult<ToggleTargets>,
+) -> RedisResult<Option<ToggleTargets>> {
+    let mut prepared = None;
+    let values = [IValue::from(false), IValue::from(true)];
+    validate_changes(ctx, key, document, || {
+        let paths = prepared.insert(prepare()?);
+        // Keep writes and replies in match order. An even number of toggles
+        // on the same path leaves its original value in the validated document.
+        let mut targets: SmallVec<[_; 4]> = paths.iter().flatten().collect();
+        targets.sort_unstable_by_key(|(update, _)| update.path());
+        Ok(targets
+            .into_iter()
+            .dedup_by_with_count(|a, b| a.0.path() == b.0.path())
+            .map(|(count, (update, original))| {
+                let result = if count % 2 == 0 { *original } else { !original };
+                (update, Some(&values[result as usize]))
+            }))
+    })?;
+    Ok(prepared)
+}
+
+pub(crate) fn validate_clear(
+    ctx: &Context,
+    key: &[u8],
+    document: &IValue,
+    prepare: impl FnOnce() -> RedisResult<Vec<(TypedUpdate, Option<IValue>)>>,
+) -> RedisResult<Option<Vec<(TypedUpdate, Option<IValue>)>>> {
+    let mut prepared = None;
+    validate_changes(ctx, key, document, || {
+        let targets = prepared.insert(prepare()?);
+        Ok(targets
+            .iter()
+            .map(|(update, value)| (update, value.as_ref())))
+    })?;
+    Ok(prepared)
+}
+
+// Defer preparation until a binding matches, then validate one view of all changes.
+fn validate_changes<'a, I>(
+    ctx: &Context,
+    key: &[u8],
+    document: &IValue,
+    prepare: impl FnOnce() -> RedisResult<I>,
+) -> RedisResult<()>
+where
+    I: Iterator<Item = (&'a TypedUpdate, Option<&'a IValue>)>,
+{
+    if replaying(ctx) {
+        return Ok(());
+    }
+    registry::with_registry(ctx, |registry, db| {
+        let mut bindings = registry.matching_schemas(db, key).peekable();
+        if bindings.peek().is_none() {
+            return Ok(());
+        }
+        let updates = prepare()?;
+        let mut sorted = SmallVec::<[_; 4]>::with_capacity(updates.size_hint().0);
+        for (update, value) in updates {
+            if update.change().is_none() {
+                continue; // NX on an existing field.
+            }
+            if update.path().is_empty() {
+                return Err(RedisError::Str("ERR invalid schema change"));
+            }
+            sorted.push((update, value));
+        }
+        if sorted.is_empty() {
+            return Ok(());
+        }
+        if sorted.len() > 1 {
+            // Mutation order can interleave distinct numeric keys like "1" and "01".
+            sorted.sort_unstable_by_key(|(update, _)| update.path());
+        }
+        // Keep binding deduplication limited to multi-target writes with values.
+        if sorted.len() == 1 || matches!(sorted[0].0, TypedUpdate::Remove { .. }) {
+            return bindings.try_for_each(|binding| validate_binding(binding, document, &sorted));
+        }
+        bindings
+            .unique_by(|(name, _, policy)| (*name, *policy == registry::ValidationPolicy::Always))
+            .try_for_each(|binding| validate_binding(binding, document, &sorted))
+    })
+}
+
+/// Several deletes can shrink one container. Count only distinct, surviving targets.
+fn set_removal_lengths(document: &IValue, removals: &mut [TypedUpdate]) -> RedisResult<()> {
+    fn parent(update: &TypedUpdate) -> &[PTrackerElement] {
+        let path = update.path();
+        &path[..path.len() - 1]
+    }
+    let mut grouped: SmallVec<[_; 4]> = removals.iter_mut().collect();
+    grouped.sort_unstable_by(|a, b| parent(a).cmp(parent(b)));
+    for siblings in grouped.chunk_by_mut(|a, b| parent(a) == parent(b)) {
+        let remaining = parent(siblings[0])
+            .iter()
+            .try_fold(view(document), |node, step| node.child(step))
+            .and_then(|node| node.container_len())
+            .and_then(|len| len.checked_sub(siblings.len()))
+            .ok_or(RedisError::Str("ERR invalid JSON.DEL parent"))?;
+        for update in siblings {
+            if let TypedUpdate::Remove { final_len, .. } = update {
+                *final_len = remaining;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_binding(
+    (name, schema, policy): (&str, &Schema, registry::ValidationPolicy),
+    document: &IValue,
+    updates: Updates<'_>,
+) -> RedisResult<()> {
+    use registry::ValidationPolicy::{Always, ModifiedOnly};
+    let projected = || view(document).with_updates(updates);
+    match policy {
+        Always => check_result(
+            name,
+            document,
+            &[],
+            projected().validate(&schema.root().validator, &[]),
+        ),
+        ModifiedOnly => {
+            for &(update, value) in updates {
+                let path = update.path();
+                let change = update.change().expect("no-op updates were filtered out");
+                let result = schema.validate_at_with_view(path, change, value, || Ok(projected()));
+                check_result(name, document, path, result)?;
+            }
+            Ok(())
+        }
+    }
+}
+
+fn check_result(
+    name: &str,
+    document: &IValue,
+    path: &[PTrackerElement],
+    result: Result<(), CheckError<'_>>,
+) -> RedisResult<()> {
+    match result {
+        Ok(()) | Err(CheckError::UnknownSchemaPath) => Ok(()),
+        Err(CheckError::Violation(error, path)) => Err(violation(name, &path, error)),
+        Err(CheckError::ParentViolation(keyword)) => {
+            let parent = view(document).error_path(&path[..path.len().saturating_sub(1)], "");
+            Err(violation(name, &parent, keyword))
+        }
+        Err(CheckError::MissingValue) => Err(RedisError::Str("ERR missing schema change value")),
     }
 }

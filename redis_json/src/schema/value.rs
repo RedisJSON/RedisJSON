@@ -7,7 +7,7 @@
  * GNU Affero General Public License v3 (AGPLv3).
  */
 
-use super::Change;
+use super::{Change, CheckError, TypedUpdate};
 use std::borrow::Cow;
 
 use crate::key_value::KeyValue;
@@ -16,70 +16,114 @@ use json_path::json_path::{PTracker, PTrackerElement};
 use json_path::select_value::{SelectValue, SelectValueType as Kind, ValueRef};
 use jsonschema::{
     json::{Array, Json, Node, NodeIdentity, Object},
-    JsonType,
+    JsonType, Validator,
 };
 use serde_json::{Number, Value};
 
 pub(super) struct Model;
 
-// Packed arrays yield owned numbers. All containers and strings borrow the document.
+// Each insertion borrows the actual branch built by auto-create.
+pub(super) type Updates<'a> = &'a [(&'a TypedUpdate, Option<&'a IValue>)];
+
 #[derive(Clone)]
-pub(super) struct NodeRef<'a>(ValueRef<'a, IValue>, Option<Edit<'a>>);
+pub(super) struct NodeRef<'a>(ValueRef<'a, IValue>, Updates<'a>, usize);
 
 #[derive(Clone, Copy)]
-struct Edit<'a> {
-    path: &'a [PTrackerElement],
-    change: Change,
-    value: Option<&'a IValue>,
-}
+pub(super) struct ContainerRef<'a>(&'a IValue, Updates<'a>, usize);
 
-pub(super) struct ObjectRef<'a>(&'a IValue, Option<Edit<'a>>);
-
-impl<'a> ObjectRef<'a> {
-    fn inserted(&self) -> Option<(&'a str, NodeRef<'a>)> {
-        match self.1? {
-            Edit {
-                path: [PTrackerElement::Key(key)],
-                change: Change::Insert { .. },
-                value: Some(v),
-            } => Some((key, view(v))),
-            _ => None,
+impl<'a> ContainerRef<'a> {
+    fn child(
+        &self,
+        original: Option<ValueRef<'a, IValue>>,
+        cmp: impl Fn(&PTrackerElement) -> std::cmp::Ordering,
+    ) -> Option<NodeRef<'a>> {
+        let Self(_, updates, depth) = *self;
+        // Sorted paths with the same next step form one contiguous slice.
+        let matches: Updates<'a> = match updates {
+            [(update, _)] if cmp(&update.path()[depth]).is_eq() => updates,
+            [] | [_] => &[],
+            _ => {
+                let start = updates.partition_point(|(u, _)| cmp(&u.path()[depth]).is_lt());
+                let tail = &updates[start..];
+                &tail[..tail.partition_point(|(u, _)| cmp(&u.path()[depth]).is_eq())]
+            }
+        };
+        if let Some((update, value)) = matches.first() {
+            if update.path().len() == depth + 1 {
+                if original.is_none() && !matches!(update, TypedUpdate::Add(_)) {
+                    return None;
+                }
+                return value.map(view);
+            }
         }
+        Some(NodeRef(original?, matches, depth + 1))
     }
 
-    fn member(&self, key: &str, original: ValueRef<'a, IValue>) -> Option<NodeRef<'a>> {
-        if let Some(edit) = self.1 {
-            if let [PTrackerElement::Key(name), rest @ ..] = edit.path {
-                if name == key {
-                    return if rest.is_empty() {
-                        edit.value.map(view)
-                    } else {
-                        Some(NodeRef(original, Some(Edit { path: rest, ..edit })))
-                    };
+    fn member(&self, key: &str, original: Option<ValueRef<'a, IValue>>) -> Option<NodeRef<'a>> {
+        self.child(original, |step| match step {
+            PTrackerElement::Key(name) => name.as_str().cmp(key),
+            PTrackerElement::Index(_) => std::cmp::Ordering::Greater,
+        })
+    }
+
+    fn element(&self, index: usize, original: ValueRef<'a, IValue>) -> Option<NodeRef<'a>> {
+        self.child(Some(original), |step| {
+            step.cmp(&PTrackerElement::Index(index))
+        })
+    }
+
+    fn final_len(&self) -> usize {
+        for (update, _) in self.1 {
+            if update.path().len() == self.2 + 1 {
+                if let Some(Change::Insert { final_len } | Change::Remove { final_len }) =
+                    update.change()
+                {
+                    return final_len;
                 }
             }
         }
-        Some(NodeRef(original, None))
+        SelectValue::len(self.0).expect("container node")
+    }
+
+    fn inserted(&self) -> impl Iterator<Item = (&'a str, NodeRef<'a>)> + 'a {
+        let Self(_, updates, depth) = *self;
+        updates.iter().filter_map(move |&(update, value)| {
+            let TypedUpdate::Add(add) = update else {
+                return None;
+            };
+            let [PTrackerElement::Key(key)] = &add.path.elements[depth..] else {
+                return None;
+            };
+            Some((key.as_str(), view(value?)))
+        })
     }
 }
 
 pub(super) fn view(v: &IValue) -> NodeRef<'_> {
-    NodeRef(ValueRef::Borrowed(v), None)
+    NodeRef(ValueRef::Borrowed(v), &[], 0)
 }
 
 impl<'a> NodeRef<'a> {
-    pub(super) fn with_edit(
-        mut self,
-        path: &'a [PTrackerElement],
-        change: Change,
-        value: Option<&'a IValue>,
-    ) -> Self {
-        self.1 = Some(Edit {
-            path,
-            change,
-            value,
-        });
+    pub(super) fn container_len(&self) -> Option<usize> {
+        SelectValue::len(&*self.0)
+    }
+
+    pub(super) fn with_updates(mut self, updates: Updates<'a>) -> Self {
+        self.1 = updates;
         self
+    }
+
+    pub(super) fn validate(
+        &self,
+        validator: &Validator<Model>,
+        base: &[PTrackerElement],
+    ) -> Result<(), CheckError<'a>> {
+        validator.validate(self.clone()).map_err(|error| {
+            let path = self
+                .clone()
+                .error_path(base, error.instance_path().as_str());
+            CheckError::Violation(error, path)
+        })
     }
 
     /// Resolve a validator's relative JSON Pointer against the same view it checked.
@@ -91,7 +135,13 @@ impl<'a> NodeRef<'a> {
                 Ok(index) if self.as_array().is_some() => Index(index),
                 _ => Key(token.replace("~1", "/").replace("~0", "~")),
             };
-            let child = self.child(&step);
+            // Validator pointers use post-delete indices, while edit paths refer to the original array.
+            let child = match (&step, self.1.first()) {
+                (Index(index), Some((TypedUpdate::Remove { .. }, _))) => self
+                    .as_array()
+                    .and_then(|array| array.elements().nth(*index)),
+                _ => self.child(&step),
+            };
             elements.push(step);
             let Some(child) = child else { break };
             self = child;
@@ -103,7 +153,8 @@ impl<'a> NodeRef<'a> {
         match step {
             PTrackerElement::Key(name) => self.as_object()?.get(name),
             PTrackerElement::Index(index) => {
-                self.as_array()?.get_index(*index).map(|v| Self(v, None))
+                let array = self.as_array()?;
+                array.element(*index, array.0.get_index(*index)?)
             }
         }
     }
@@ -125,19 +176,19 @@ impl Json for Model {
 }
 
 impl<'a> Node<'a, Model> for NodeRef<'a> {
-    type Object = ObjectRef<'a>;
-    type Array = &'a IValue;
+    type Object = ContainerRef<'a>;
+    type Array = ContainerRef<'a>;
     type Number = Number;
     fn as_object(&self) -> Option<Self::Object> {
         match self.0 {
-            ValueRef::Borrowed(v) if v.is_object() => Some(ObjectRef(v, self.1)),
+            ValueRef::Borrowed(v) if v.is_object() => Some(ContainerRef(v, self.1, self.2)),
             _ => None,
         }
     }
 
     fn as_array(&self) -> Option<Self::Array> {
         match self.0 {
-            ValueRef::Borrowed(v) if v.is_array() => Some(v),
+            ValueRef::Borrowed(v) if v.is_array() => Some(ContainerRef(v, self.1, self.2)),
             _ => None,
         }
     }
@@ -182,7 +233,7 @@ impl<'a> Node<'a, Model> for NodeRef<'a> {
     }
 
     fn identity(&self) -> Option<NodeIdentity> {
-        if self.1.is_some() {
+        if !self.1.is_empty() {
             return None;
         }
         match self.0 {
@@ -193,7 +244,7 @@ impl<'a> Node<'a, Model> for NodeRef<'a> {
 
     // Materialized only when required by the library, e.g. for literal comparisons.
     fn to_value(&self) -> Cow<'a, Value> {
-        if self.1.is_some() {
+        if !self.1.is_empty() {
             if let Some(object) = self.as_object() {
                 return Cow::Owned(Value::Object(
                     object
@@ -202,55 +253,62 @@ impl<'a> Node<'a, Model> for NodeRef<'a> {
                         .collect(),
                 ));
             }
+            if let Some(array) = self.as_array() {
+                return Cow::Owned(Value::Array(
+                    array
+                        .elements()
+                        .map(|v| v.to_value().into_owned())
+                        .collect(),
+                ));
+            }
         }
         Cow::Owned(serde_json::to_value(&*self.0).expect("IValue represents JSON"))
     }
 }
 
-impl<'a> Object<'a, Model> for ObjectRef<'a> {
+impl<'a> Object<'a, Model> for ContainerRef<'a> {
     type Node = NodeRef<'a>;
     type MemberName = &'a str;
     type MembersIter = Box<dyn Iterator<Item = (&'a str, NodeRef<'a>)> + 'a>;
     fn len(&self) -> usize {
-        match self.1 {
-            Some(Edit {
-                path: [_],
-                change: Change::Insert { final_len } | Change::Remove { final_len },
-                ..
-            }) => final_len,
-            _ => SelectValue::len(self.0).expect("container node"),
-        }
+        self.final_len()
     }
 
     fn get(&self, key: &String) -> Option<NodeRef<'a>> {
-        if let Some((name, value)) = self.inserted() {
-            if name == key {
-                return Some(value);
-            }
-        }
-        self.0.get_key(key).and_then(|v| self.member(key, v))
+        self.member(key, self.0.get_key(key))
     }
 
     fn members(&self) -> Self::MembersIter {
-        let object = ObjectRef(self.0, self.1);
+        let object = *self;
         Box::new(
             self.0
                 .items()
                 .expect("object node")
-                .filter_map(move |(k, v)| object.member(k, v).map(|value| (k, value)))
+                .filter_map(move |(k, v)| object.member(k, Some(v)).map(|value| (k, value)))
                 .chain(self.inserted()),
         )
     }
 }
 
-impl<'a> Array<'a, Model> for &'a IValue {
+impl<'a> Array<'a, Model> for ContainerRef<'a> {
     type Node = NodeRef<'a>;
     type ElementsIter = Box<dyn Iterator<Item = NodeRef<'a>> + 'a>;
     fn len(&self) -> usize {
-        SelectValue::len(*self).expect("container node")
+        // SET only replaces array elements and never changes the array length.
+        if matches!(self.1.first(), Some((TypedUpdate::Remove { .. }, _))) {
+            return self.final_len();
+        }
+        SelectValue::len(self.0).expect("array node")
     }
 
     fn elements(&self) -> Self::ElementsIter {
-        Box::new(self.values().expect("array node").map(|v| NodeRef(v, None)))
+        let array = *self;
+        Box::new(
+            self.0
+                .values()
+                .expect("array node")
+                .enumerate()
+                .filter_map(move |(i, v)| array.element(i, v)),
+        )
     }
 }

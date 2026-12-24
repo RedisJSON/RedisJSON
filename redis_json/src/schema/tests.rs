@@ -20,6 +20,43 @@ fn compile(schema: Value) -> Schema {
     Schema::compile(&serde_json::to_vec(&schema).unwrap()).unwrap()
 }
 
+fn update(path: &[PTrackerElement], change: Change) -> TypedUpdate {
+    use crate::{manager::SetUpdateInfo, write_plan::TypedAddUpdateInfo};
+    let path = json_path::json_path::PTracker {
+        elements: path.to_vec(),
+    };
+    match change {
+        Change::Replace => TypedUpdate::Set(SetUpdateInfo { path }),
+        Change::Insert { final_len } => TypedUpdate::Add(TypedAddUpdateInfo {
+            path,
+            final_len: std::num::NonZeroUsize::new(final_len),
+        }),
+        Change::Remove { final_len } => TypedUpdate::Remove { path, final_len },
+    }
+}
+
+impl Schema {
+    fn validate_at(
+        &self,
+        path: &[PTrackerElement],
+        change: Change,
+        value: Option<&IValue>,
+        document: Option<&IValue>,
+    ) -> Result<(), CheckError<'static>> {
+        let updates = [(&update(path, change), value)];
+        self.validate_at_with_view(path, change, value, || {
+            Ok(view(document.ok_or(CheckError::MissingValue)?).with_updates(&updates))
+        })
+        .map_err(|err| match err {
+            // The test inspects the error after the local update has gone away.
+            CheckError::Violation(e, path) => CheckError::Violation(e.to_owned(), path),
+            CheckError::UnknownSchemaPath => CheckError::UnknownSchemaPath,
+            CheckError::MissingValue => CheckError::MissingValue,
+            CheckError::ParentViolation(rule) => CheckError::ParentViolation(rule),
+        })
+    }
+}
+
 #[test]
 fn adapter_conforms_to_json_model() {
     conformance::assert_conformance::<Model>(&view(&iv(conformance::document())));
@@ -33,7 +70,7 @@ fn reuse_schema_for_root_and_subtree() {
         "properties":{"age":{"type":"integer","minimum":18}}
     }));
     let doc = iv(json!({"age":15}));
-    let Err(CheckError::Violation(error)) = schema.validate(&doc) else {
+    let Err(error) = schema.validate(&doc) else {
         panic!("expected violation")
     };
     assert_eq!(error.instance_path().as_str(), "/age");
@@ -150,7 +187,7 @@ fn property_names_and_literal_data_are_not_keywords() {
             Some(&iv(json!("changed"))),
             Some(&doc)
         ),
-        Err(CheckError::Violation(e)) if e.kind().keyword() == "const"
+        Err(CheckError::Violation(e, path)) if e.kind().keyword() == "const" && path == "$['pattern']"
     ));
     assert!(schema.validate(&iv(json!({"pattern":{}}))).is_err());
 }
@@ -182,7 +219,7 @@ fn boolean_schemas_and_additional_properties() {
     let schema = compile(json!({"additionalProperties":false}));
     assert!(matches!(
         schema.validate_at(&[Key("other".into())], Change::Replace, Some(&doc), None),
-        Err(CheckError::Violation(_))
+        Err(CheckError::Violation(_, _))
     ));
 }
 
@@ -250,7 +287,7 @@ fn nested_properties_use_resolved_document_keys() {
     let short = iv(json!("Ox"));
     assert!(
         matches!(schema.validate_at(&path, Change::Replace, Some(&short), None),
-        Err(CheckError::Violation(e)) if e.kind().keyword() == "minLength")
+        Err(CheckError::Violation(e, _)) if e.kind().keyword() == "minLength")
     );
     schema
         .validate_at(
@@ -262,7 +299,7 @@ fn nested_properties_use_resolved_document_keys() {
         .unwrap();
     assert!(
         matches!(schema.validate_at(&[], Change::Replace, Some(&iv(json!({"address":{"street":"Ox"}}))), None),
-        Err(CheckError::Violation(e)) if e.instance_path().as_str() == "/address/street")
+        Err(CheckError::Violation(e, _)) if e.instance_path().as_str() == "/address/street")
     );
 }
 
@@ -284,12 +321,12 @@ fn numeric_keys_and_array_indices_select_different_rules() {
             .unwrap();
         assert!(matches!(
             schema.validate_at(&[Index(index)], Change::Replace, Some(&text), None),
-            Err(CheckError::Violation(_))
+            Err(CheckError::Violation(_, _))
         ));
     }
     assert!(matches!(
         schema.validate_at(&[Key("42".into())], Change::Replace, Some(&text), None),
-        Err(CheckError::Violation(_))
+        Err(CheckError::Violation(_, _))
     ));
 }
 
@@ -302,7 +339,7 @@ fn additional_properties_can_contain_nested_rules() {
     let path = [Key("guest".into()), Index(2), Key("age".into())];
     assert!(
         matches!(schema.validate_at(&path, Change::Replace, Some(&iv(json!(15))), None),
-        Err(CheckError::Violation(e)) if e.kind().keyword() == "minimum")
+        Err(CheckError::Violation(e, _)) if e.kind().keyword() == "minimum")
     );
     schema
         .validate_at(&path, Change::Replace, Some(&iv(json!(21))), None)
@@ -327,7 +364,7 @@ fn nested_items_below_depth_limit() {
     let path = vec![Index(0); depth];
     assert!(matches!(
         schema.validate_at(&path, Change::Replace, Some(&iv(json!(0))), None),
-        Err(CheckError::Violation(_))
+        Err(CheckError::Violation(_, _))
     ));
 }
 
@@ -433,7 +470,7 @@ fn validate_at_checks_the_immediate_parent_before_the_new_value() {
     ));
     assert!(matches!(
         schema.validate_at(&path, Change::Insert { final_len: 2 }, Some(&invalid), None),
-        Err(CheckError::Violation(_))
+        Err(CheckError::Violation(_, _))
     ));
     assert!(matches!(
         schema.validate_at(&path, Change::Remove { final_len: 1 }, None, None),
@@ -532,7 +569,7 @@ fn only_dependent_fields_need_the_original_document() {
         .unwrap();
     assert!(
         matches!(schema.validate_at(&name, Change::Replace, Some(&iv(json!("T"))), None),
-        Err(CheckError::Violation(e)) if e.kind().keyword() == "minLength")
+        Err(CheckError::Violation(e, _)) if e.kind().keyword() == "minLength")
     );
     let country = [Key("country".into())];
     let us = iv(json!("US"));
@@ -543,12 +580,12 @@ fn only_dependent_fields_need_the_original_document() {
     let doc = iv(json!({"country":"US"}));
     assert!(
         matches!(schema.validate_at(&country, Change::Replace, Some(&us), Some(&doc)),
-        Err(CheckError::Violation(e)) if e.kind().keyword() == "required")
+        Err(CheckError::Violation(e, _)) if e.kind().keyword() == "required")
     );
     let doc = iv(json!({"country":"US","zipCode":"10001"}));
     assert!(
         matches!(schema.validate_at(&[Key("zipCode".into())], Change::Remove {final_len:1}, None, Some(&doc)),
-        Err(CheckError::Violation(e)) if e.kind().keyword() == "required")
+        Err(CheckError::Violation(e, _)) if e.kind().keyword() == "required")
     );
 }
 
@@ -563,12 +600,12 @@ fn affected_ancestors_use_their_own_post_edit_values() {
     }));
     let path = [Key("users".into()), Index(1), Key("name".into())];
     let name = iv(json!("Tal"));
-    let doc = iv(json!({"active":true,"users":[{},{"country":"US","name":"Tal"}]}));
+    let doc = iv(json!({"active":true,"users":[{},{"country":"US"}]}));
     assert!(
         matches!(schema.validate_at(&path, Change::Insert{final_len:2}, Some(&name), Some(&doc)),
-        Err(CheckError::Violation(e)) if e.kind().keyword() == "maxProperties")
+        Err(CheckError::Violation(e, _)) if e.kind().keyword() == "maxProperties")
     );
-    let valid = iv(json!({"active":true,"users":[{},{"name":"Tal"}]}));
+    let valid = iv(json!({"active":true,"users":[{},{}]}));
     schema
         .validate_at(
             &path,
@@ -591,7 +628,7 @@ fn replace_checks_country_before_mutating_the_document() {
     let original = iv(json!({"country":"IL","name":"Tal"}));
     assert!(matches!(
         schema.validate_at(&path, Change::Replace, Some(&us), Some(&original)),
-        Err(CheckError::Violation(e)) if e.kind().keyword() == "required"
+        Err(CheckError::Violation(e, _)) if e.kind().keyword() == "required"
             && e.instance().as_ref() == &json!({"country":"US","name":"Tal"})
     ));
     assert_eq!(original, iv(json!({"country":"IL","name":"Tal"})));
@@ -621,7 +658,7 @@ fn nested_replace_is_visible_to_both_ancestor_conditions() {
         (json!({"active":true,"address":{"country":"IL"}}), "zipCode"),
     ] {
         let original = iv(doc);
-        let Err(CheckError::Violation(error)) =
+        let Err(CheckError::Violation(error, _)) =
             schema.validate_at(&path, Change::Replace, Some(&us), Some(&original))
         else {
             panic!("expected missing {missing}");
@@ -636,9 +673,96 @@ fn replacement_view_never_inserts_a_missing_member() {
     let doc = iv(json!({"name":"Tal"}));
     let path = [Key("country".into())];
     let us = iv(json!("US"));
-    let projected = view(&doc).with_edit(&path, Change::Replace, Some(&us));
+    let updates = [(&update(&path, Change::Replace), Some(&us))];
+    let projected = view(&doc).with_updates(&updates);
     assert!(projected.child(&path[0]).is_none());
     assert_eq!(projected.to_value().as_ref(), &json!({"name":"Tal"}));
+}
+
+#[test]
+fn replacing_a_parent_supersedes_duplicate_and_nested_targets() {
+    use jsonschema::json::Node;
+    let doc = iv(json!({"user":{"age":20},"admin":{"age":30}}));
+    let value = iv(json!(25));
+    let parent = [Key("user".into())];
+    let nested = [Key("user".into()), Key("age".into())];
+    let other = [Key("admin".into()), Key("age".into())];
+    let targets = [&nested[..], &parent[..], &parent[..], &other[..]]
+        .map(|path| update(path, Change::Replace));
+    let mut updates = targets.each_ref().map(|u| (u, Some(&value)));
+    updates.sort_unstable_by_key(|(u, _)| u.path());
+    let projected = view(&doc).with_updates(&updates);
+    assert_eq!(
+        projected.to_value().as_ref(),
+        &json!({"user":25,"admin":{"age":25}})
+    );
+}
+
+#[test]
+fn replacement_view_checks_all_branches_together_without_mutating_the_document() {
+    use jsonschema::json::Node;
+    let before = json!({"user":{"age":20,"name":"Sam"},"admin":{"age":30},"age":10});
+    let doc = iv(before.clone());
+    let age = iv(json!(25));
+    let user = [Key("user".into()), Key("age".into())];
+    let admin = [Key("admin".into()), Key("age".into())];
+    let missing = [Key("missing".into())];
+    let targets = [&user[..], &admin[..], &missing[..]].map(|path| update(path, Change::Replace));
+    let mut updates = targets.each_ref().map(|u| (u, Some(&age)));
+    updates.sort_unstable_by_key(|(u, _)| u.path());
+    let projected = view(&doc).with_updates(&updates);
+    let expected = json!({"user":{"age":25,"name":"Sam"},"admin":{"age":25},"age":10});
+    let schema = compile(json!({"const":expected}));
+    projected.validate(&schema.root().validator, &[]).unwrap();
+    assert_eq!(projected.to_value().as_ref(), &expected);
+    assert_eq!(view(&doc).to_value().as_ref(), &before);
+}
+
+#[test]
+fn replacement_view_keeps_numeric_object_keys_distinct() {
+    use jsonschema::json::Node;
+    let doc = iv(json!({"1":{"a":1,"b":2},"01":{"a":3,"b":4}}));
+    let value = iv(json!(0));
+    let a = [Key("1".into()), Key("a".into())];
+    let other = [Key("01".into()), Key("a".into())];
+    let b = [Key("1".into()), Key("b".into())];
+    let targets = [&a[..], &other[..], &b[..]].map(|path| update(path, Change::Replace));
+    let mut updates = targets.each_ref().map(|u| (u, Some(&value)));
+    updates.sort_unstable_by_key(|(u, _)| u.path());
+    assert_eq!(updates.map(|(u, _)| u.path()), [&other[..], &a[..], &b[..]]);
+    let projected = view(&doc).with_updates(&updates);
+    let child = projected.child(&a[0]).unwrap();
+    assert_eq!(child.child(&b[1]).unwrap().to_value().as_ref(), &json!(0));
+    assert_eq!(
+        projected.to_value().as_ref(),
+        &json!({"1":{"a":0,"b":0},"01":{"a":0,"b":4}})
+    );
+}
+
+#[test]
+fn mixed_updates_share_one_view_across_array_elements() {
+    use jsonschema::json::Node;
+    let doc = iv(json!([{"age":20},{}]));
+    let value = iv(json!(25));
+    let updates = [
+        (
+            &update(&[Index(0), Key("age".into())], Change::Replace),
+            Some(&value),
+        ),
+        (
+            &update(
+                &[Index(1), Key("age".into())],
+                Change::Insert { final_len: 1 },
+            ),
+            Some(&value),
+        ),
+    ];
+    let projected = view(&doc).with_updates(&updates);
+    assert_eq!(
+        projected.to_value().as_ref(),
+        &json!([{"age":25},{"age":25}])
+    );
+    assert_eq!(doc, iv(json!([{"age":20},{}])));
 }
 
 #[test]
@@ -659,7 +783,8 @@ fn nested_insert_and_remove_project_members_and_length_only_on_the_parent() {
         (&after, Change::Remove { final_len: 1 }, None, &before, 1),
     ] {
         let doc = iv(original.clone());
-        let root = view(&doc).with_edit(&path, change, value);
+        let updates = [(&update(&path, change), value)];
+        let root = view(&doc).with_updates(&updates);
         assert_eq!(root.as_object().unwrap().len(), 1);
         let address = root.child(&path[0]).unwrap();
         let object = address.as_object().unwrap();
@@ -692,11 +817,11 @@ fn condition_checks_insert_and_remove_against_the_original_object() {
     let full = iv(json!({"country":"US","zipCode":"10001"}));
     assert!(
         matches!(schema.validate_at(&zip, Change::Remove{final_len:1}, None, Some(&full)),
-        Err(CheckError::Violation(e)) if e.kind().keyword() == "required")
+        Err(CheckError::Violation(e, _)) if e.kind().keyword() == "required")
     );
     assert!(
         matches!(schema.validate_at(&[Key("name".into())], Change::Insert{final_len:3}, Some(&value), Some(&full)),
-        Err(CheckError::Violation(e)) if e.kind().keyword() == "maxProperties")
+        Err(CheckError::Violation(e, _)) if e.kind().keyword() == "maxProperties")
     );
     schema
         .validate_at(
@@ -730,7 +855,7 @@ fn local_refs_share_one_indexed_target() {
     assert!(schema.validate(&iv(json!({"other":12}))).is_err());
     assert!(
         matches!(schema.validate_at(&[Key("other".into())],Change::Replace,Some(&iv(json!(12))),None),
-        Err(CheckError::Violation(e)) if e.kind().keyword()=="minimum")
+        Err(CheckError::Violation(e, _)) if e.kind().keyword()=="minimum")
     );
 }
 
@@ -750,7 +875,7 @@ fn recursive_ref_reuses_root_and_enforces_parent_rules() {
     ];
     assert!(
         matches!(schema.validate_at(&path, Change::Replace, Some(&iv(json!(10))),None),
-        Err(CheckError::Violation(e)) if e.kind().keyword()=="minimum")
+        Err(CheckError::Violation(e, _)) if e.kind().keyword()=="minimum")
     );
     assert!(matches!(
         schema.validate_at(&path, Change::Remove { final_len: 0 }, None, None),
@@ -774,7 +899,7 @@ fn referenced_and_sibling_rules_both_apply() {
     for (age, keyword) in [(17, "minimum"), (101, "maximum")] {
         assert!(
             matches!(schema.validate_at(&path,Change::Replace,Some(&iv(json!(age))),None),
-            Err(CheckError::Violation(e)) if e.kind().keyword()==keyword)
+            Err(CheckError::Violation(e, _)) if e.kind().keyword()==keyword)
         );
     }
 }
@@ -816,7 +941,7 @@ fn conditional_refs_use_the_original_schema_and_only_relevant_fields() {
     let path = [Key("billing".into()), Key("country".into())];
     assert!(
         matches!(schema.validate_at(&path, Change::Replace, Some(&iv(json!("US"))), Some(&original)),
-        Err(CheckError::Violation(e)) if e.kind().keyword()=="required")
+        Err(CheckError::Violation(e, _)) if e.kind().keyword()=="required")
     );
     schema
         .validate_at(
@@ -844,7 +969,7 @@ fn root_alias_supports_mutually_recursive_definitions() {
     let path = [Key("b".into()), Key("any".into()), Key("value".into())];
     assert!(
         matches!(schema.validate_at(&path,Change::Replace,Some(&iv(json!(0))),None),
-        Err(CheckError::Violation(e)) if e.kind().keyword()=="minimum")
+        Err(CheckError::Violation(e, _)) if e.kind().keyword()=="minimum")
     );
     assert!(schema
         .validate(&iv(json!({"b":{"any":{"value":0}}})))
@@ -911,7 +1036,7 @@ fn modified_only_checks_ancestor_literals_before_the_leaf() {
             .unwrap();
         assert!(matches!(
             schema.validate_at(&path, Change::Replace, Some(&iv(json!(invalid))), Some(&original)),
-            Err(CheckError::Violation(e)) if e.kind().keyword() == keyword
+            Err(CheckError::Violation(e, _)) if e.kind().keyword() == keyword
         ));
     }
 }
@@ -927,7 +1052,7 @@ fn ancestor_const_checks_insert_and_remove_without_a_child_schema() {
         let path = [Key("cfg".into()), Key(field.into())];
         assert!(
             matches!(schema.validate_at(&path, change, value.as_ref(), Some(&doc)),
-            Err(CheckError::Violation(e)) if e.kind().keyword() == "const")
+            Err(CheckError::Violation(e, _)) if e.kind().keyword() == "const")
         );
     }
 }
@@ -968,7 +1093,47 @@ fn matching_rules_check_the_same_proposed_object_in_order() {
         let value = iv(json!(country));
         assert!(matches!(
             schema.validate_at(&path, Change::Replace, Some(&value), Some(&doc)),
-            Err(CheckError::Violation(e)) if e.kind().keyword() == keyword
+            Err(CheckError::Violation(e, _)) if e.kind().keyword() == keyword
         ));
+    }
+}
+
+#[test]
+fn object_changes_report_structural_violations_at_the_parent() {
+    use registry::ValidationPolicy::{Always, ModifiedOnly};
+    let schema = compile(json!({"properties":{"address":{"required":["city"],"maxProperties":1}}}));
+    let doc = iv(json!({"address":{"city":"Paris"}}));
+    let value = iv(json!("France"));
+    for policy in [ModifiedOnly, Always] {
+        let binding = ("profile", &schema, policy);
+        let extra = [Key("note".into())];
+        let insert = update(&extra, Change::Insert { final_len: 2 });
+        validate_binding(binding, &doc, &[(&insert, Some(&value))]).unwrap();
+        let with_note = iv(json!({"address":{"city":"Paris"},"note":"France"}));
+        let remove = update(&extra, Change::Remove { final_len: 1 });
+        validate_binding(binding, &with_note, &[(&remove, None)]).unwrap();
+
+        let city = [Key("address".into()), Key("city".into())];
+        let country = [Key("address".into()), Key("country".into())];
+        for (path, change, proposed, keyword) in [
+            (
+                &country,
+                Change::Insert { final_len: 2 },
+                Some(&value),
+                "maxProperties",
+            ),
+            (&city, Change::Remove { final_len: 0 }, None, "required"),
+        ] {
+            let err = validate_binding(binding, &doc, &[(&update(path, change), proposed)])
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.contains("Schema 'profile' failed at $['address']:"),
+                "{err}"
+            );
+            if policy == ModifiedOnly {
+                assert!(err.contains(keyword), "{err}");
+            }
+        }
     }
 }

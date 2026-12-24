@@ -12,7 +12,6 @@ use super::value::view;
 use crate::manager::{err_syntax, Manager, ReadHolder};
 use ijson::IValue;
 use redis_module::{Context, NextArg, RedisError, RedisResult, RedisString, RedisValue, REDIS_OK};
-use std::collections::HashSet;
 
 // Parse the entire PREFIX block before changing any bindings.
 fn parse_prefixes(args: &[RedisString]) -> RedisResult<(&[RedisString], &[RedisString])> {
@@ -408,12 +407,7 @@ pub fn json_schema_validate_command_impl<M: Manager<V = IValue>>(
         .ok_or_else(RedisError::nonexistent_key)?;
     Ok(with_registry(ctx, |registry, db| {
         let mut violations = Vec::new();
-        let mut seen = HashSet::new();
-        for (name, schema, _) in registry.matching_schemas(db, key.as_slice()) {
-            // Overlapping prefixes may bind the same schema with different write policies.
-            if !seen.insert(name) {
-                continue;
-            }
+        for (name, schema) in registry.distinct_schemas(db, key.as_slice()) {
             for error in schema.errors(document) {
                 let path = view(document).error_path(&[], error.instance_path().as_str());
                 violations.push(RedisValue::Array(vec![

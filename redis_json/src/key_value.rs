@@ -19,10 +19,11 @@ use crate::{
     commands::{prepare_typed_paths_for_updating, FoundIndex, ObjectLen, Values},
     formatter::{RedisJsonFormatter, ReplyFormatOptions},
     manager::{
-        compile_readonly, err_invalid_path, err_json, err_projection_readonly, AddUpdateInfo,
-        SetUpdateInfo, UpdateInfo,
+        compile_readonly, err_invalid_path, err_json, err_projection_readonly, SetUpdateInfo,
+        UpdateInfo,
     },
     redisjson::{normalize_arr_indices, Path, ReplyFormat, SetOptions},
+    write_plan::{TypedAddUpdateInfo, TypedUpdate},
 };
 
 pub struct KeyValue<'a, V: SelectValue> {
@@ -425,7 +426,7 @@ impl<'a, V: SelectValue + 'a> KeyValue<'a, V> {
         query: Query,
         option: SetOptions,
         matches: Option<&mut Vec<PTracker>>,
-    ) -> RedisResult<Vec<UpdateInfo<PTracker>>> {
+    ) -> RedisResult<Vec<TypedUpdate>> {
         if query.is_projection() {
             return Err(err_projection_readonly());
         }
@@ -444,7 +445,7 @@ impl<'a, V: SelectValue + 'a> KeyValue<'a, V> {
         }
         Ok(res
             .into_iter()
-            .map(|v| UpdateInfo::SUI(SetUpdateInfo { path: v }))
+            .map(|v| TypedUpdate::Set(SetUpdateInfo { path: v }))
             .collect())
     }
 
@@ -458,7 +459,7 @@ impl<'a, V: SelectValue + 'a> KeyValue<'a, V> {
         Ok(self
             .find_typed_paths(query, option, None)?
             .into_iter()
-            .map(UpdateInfo::into_concrete)
+            .map(TypedUpdate::into_concrete)
             .collect())
     }
 
@@ -467,7 +468,7 @@ impl<'a, V: SelectValue + 'a> KeyValue<'a, V> {
         query: Query,
         option: SetOptions,
         mut matches: Option<&mut Vec<PTracker>>,
-    ) -> RedisResult<Vec<UpdateInfo<PTracker>>> {
+    ) -> RedisResult<Vec<TypedUpdate>> {
         let updates = self.find_existing_targets(query.clone(), option, matches.as_deref_mut())?;
         if option == SetOptions::AlreadyExists || !updates.is_empty() {
             return Ok(updates);
@@ -475,25 +476,35 @@ impl<'a, V: SelectValue + 'a> KeyValue<'a, V> {
         // Preserve final-key validation in dict_add, including typed-array parents.
         validate_legacy_creation_path(query.clone(), self.val.as_ref())?;
         let mut parent_query = query;
-        Ok(if let Some(key) = parent_query.pop_last_object_key() {
-            calc_once_with_paths(parent_query, self.val.as_ref())
-                .into_iter()
-                .map(|matched| {
-                    let path = matched.path_tracker.unwrap();
-                    if let Some(matches) = &mut matches {
-                        let mut destination = path.clone();
-                        destination.elements.push(PTrackerElement::Key(key.clone()));
-                        matches.push(destination);
-                    }
-                    UpdateInfo::AUI(AddUpdateInfo {
-                        path,
-                        key: key.clone(),
-                    })
-                })
-                .collect()
+        let Some(key) = parent_query.pop_last_object_key() else {
+            return Ok(Vec::new());
+        };
+        // Creation paths are static, so at most one parent can match.
+        let ControlFlow::Break(matched) =
+            visit_once_with_paths(parent_query, self.val.as_ref(), ControlFlow::Break)
+        else {
+            return Ok(Vec::new());
+        };
+        let parent = matched.res.as_ref();
+        // NX skips the initial lookup even when the field already exists.
+        let final_len = if parent.get_type() == SelectValueType::Object
+            && (option != SetOptions::NotExists || !parent.contains_key(&key))
+        {
+            parent
+                .len()
+                .and_then(|len| std::num::NonZeroUsize::new(len + 1))
         } else {
-            Vec::new()
-        })
+            None
+        };
+        let mut path = matched.path_tracker.unwrap();
+        path.elements.push(PTrackerElement::Key(key));
+        if let Some(matches) = matches {
+            matches.push(path.clone());
+        }
+        Ok(vec![TypedUpdate::Add(TypedAddUpdateInfo {
+            path,
+            final_len,
+        })])
     }
 
     pub fn to_string_single(&self, path: &str, format: &ReplyFormatOptions) -> RedisResult<String> {

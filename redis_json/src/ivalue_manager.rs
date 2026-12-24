@@ -892,13 +892,9 @@ impl<'a> WriteHolder<IValue, IValue> for IValueKeyHolderWrite<'a> {
         Ok(())
     }
 
-    fn get_value(&mut self) -> RedisResult<Option<&mut IValue>> {
+    fn get_value_with_key(&mut self) -> RedisResult<(&RedisString, Option<&mut IValue>)> {
         self.get_json_holder()?;
-
-        match &mut self.val {
-            Some(v) => Ok(Some(&mut v.data)),
-            None => Ok(None),
-        }
+        Ok((&self.key_name, self.val.as_mut().map(|v| &mut v.data)))
     }
 
     fn set_value(&mut self, path: Vec<String>, mut v: IValue) -> RedisResult<bool> {
