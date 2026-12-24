@@ -67,12 +67,75 @@ def test_json_count_legacy_paths():
     env.expect('JSON.SET', 'doc', '$', json.dumps(DOC)).ok()
     for path in ['.', 'a', '.a', '.null', '.obj.x.y', 'obj.x', '..y', '.arr[-1]', '["a"]']:
         env.expect('JSON.COUNT', 'doc', path).equal(1)
-    env.expect('JSON.COUNT', 'doc', '.arr[*]').equal(3)
+    # A legacy path counts every match, though legacy JSON.GET returns only the first one.
+    for path, expected, first in [('.arr[*]', 3, 1), ('..v', 2, 1), ('.obj.k[*]', 2, {'v': 1}), ('.*', 16, 1)]:
+        env.expect('JSON.COUNT', 'doc', path).equal(expected)
+        env.assertEqual(json.loads(env.cmd('JSON.GET', 'doc', path)), first, message=path)
     env.expect('JSON.COUNT', 'missing', '.a').equal(0)
     # Legacy JSON.GET fails on these paths; JSON.COUNT answers 0.
     for path in ['.missing', 'missing', '.a.b', '.arr[99]', '.obj.x.nope', '.empty_arr[*]']:
         env.expect('JSON.COUNT', 'doc', path).equal(0)
         env.expect('JSON.GET', 'doc', path).raiseError().contains('does not exist')
+
+
+# Paths that select the same value more than once, directly or through overlapping `..`.
+REPEATED_PATHS = [
+    ('$.arr[0,0]', 2), ('$.arr[-1,2]', 2), ("$['a','a']", 2), ("$['obj','obj']", 2),
+    ('$..k..v', 2), ('$.obj..*', 7), ('$..*..*', 27),
+]
+
+# Commands that answer once per match, with their arguments after the path.
+PER_MATCH_COMMANDS = [
+    ('JSON.TYPE',), ('JSON.STRLEN',), ('JSON.ARRLEN',), ('JSON.OBJLEN',), ('JSON.OBJKEYS',),
+    ('JSON.ARRINDEX', '1'), ('JSON.DEBUG', 'MEMORY'),
+    ('JSON.NUMINCRBY', '1'), ('JSON.NUMMULTBY', '2'), ('JSON.TOGGLE',), ('JSON.STRAPPEND', '"z"'),
+    ('JSON.ARRAPPEND', '0'), ('JSON.ARRINSERT', '0', '0'), ('JSON.ARRPOP',), ('JSON.ARRTRIM', '0', '0'),
+]
+
+
+def test_json_count_matches_per_match_replies():
+    # Each per-match command replies once per selection, repeated selections included,
+    # so its reply has JSON.COUNT entries. Writes run on a fresh copy of the document.
+    env = Env(decodeResponses=True)
+    for path, expected in [p for p in PATHS if p[0].startswith('$')] + REPEATED_PATHS:
+        env.expect('JSON.SET', 'doc', '$', json.dumps(DOC)).ok()
+        env.expect('JSON.COUNT', 'doc', path).equal(expected)
+        env.assertEqual(len(json.loads(env.cmd('JSON.GET', 'doc', path))), expected, message='JSON.GET ' + path)
+        env.assertEqual(len(json.loads(env.cmd('JSON.PATH', 'doc', path))), expected, message='JSON.PATH ' + path)
+        for command in PER_MATCH_COMMANDS:
+            env.expect('JSON.SET', 'doc', '$', json.dumps(DOC)).ok()
+            name, args = command[0], command[1:]
+            if name == 'JSON.DEBUG':
+                reply = env.cmd(name, args[0], 'doc', path)
+            else:
+                reply = env.cmd(name, 'doc', path, *args)
+            if isinstance(reply, str):
+                reply = json.loads(reply)  # NUMINCRBY and NUMMULTBY reply with a JSON array
+            env.assertEqual(len(reply), expected, message='%s %s' % (name, path))
+
+
+def test_json_count_counts_selections_not_values():
+    # JSON.COUNT counts a value once per selection. JSON.DEL and JSON.CLEAR change each
+    # selected value once and count it once.
+    env = Env(decodeResponses=True)
+    # `arr` mixes types on purpose: JSON.CLEAR currently errors on an element of an all-number array.
+    doc = {'n': 1, 's': 'x', 'arr': [1, 'x'], 'o': {'n': 2}}
+    for path, count, changed, after_del, after_clear in [
+        ("$['n','n']", 2, 1,
+         {'s': 'x', 'arr': [1, 'x'], 'o': {'n': 2}}, {'n': 0, 's': 'x', 'arr': [1, 'x'], 'o': {'n': 2}}),
+        ('$.arr[0,0]', 2, 1,
+         {'n': 1, 's': 'x', 'arr': ['x'], 'o': {'n': 2}}, {'n': 1, 's': 'x', 'arr': [0, 'x'], 'o': {'n': 2}}),
+        ("$['o','o']", 2, 1,
+         {'n': 1, 's': 'x', 'arr': [1, 'x']}, {'n': 1, 's': 'x', 'arr': [1, 'x'], 'o': {}}),
+        # Without repeated selections all three agree.
+        ('$..n', 2, 2,
+         {'s': 'x', 'arr': [1, 'x'], 'o': {}}, {'n': 0, 's': 'x', 'arr': [1, 'x'], 'o': {'n': 0}}),
+    ]:
+        for command, after in [('JSON.DEL', after_del), ('JSON.CLEAR', after_clear)]:
+            env.expect('JSON.SET', 'doc', '$', json.dumps(doc)).ok()
+            env.expect('JSON.COUNT', 'doc', path).equal(count)
+            env.expect(command, 'doc', path).equal(changed)
+            env.assertEqual(json.loads(env.cmd('JSON.GET', 'doc', '$')), [after], message='%s %s' % (command, path))
 
 
 def test_json_count_replies_integer_on_resp3():
