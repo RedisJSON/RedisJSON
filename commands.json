@@ -50,6 +50,18 @@
     "since": "99.99.99",
     "group": "json"
   },
+  "JSON.SCHEMA.BINDS": {
+    "summary": "Return the prefixes and validation policies bound to a JSON schema",
+    "complexity": "O(N) where N is the number of bindings for the schema",
+    "arguments": [
+      {
+        "name": "name",
+        "type": "string"
+      }
+    ],
+    "since": "99.99.99",
+    "group": "json"
+  },
   "JSON.SCHEMA.BIND": {
     "summary": "Bind key prefixes to a JSON schema or update their validation policy",
     "complexity": "Depends on the number of prefixes and existing bindings",
