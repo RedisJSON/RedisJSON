@@ -16,6 +16,7 @@ def test_acl_json_commands(env):
         'json.nummultby', 'json.numpowby', 'json.strappend', 'json.strlen', 'json.arrappend', 'json.arrindex',
         'json.arrinsert', 'json.arrlen', 'json.arrpop', 'json.arrtrim', 'json.objkeys', 'json.objlen', 'json.clear',
         'json.debug', 'json.forget', 'json.resp', 'json.merge', 'json.count', 'json.path', 'json.copy',
+        'json.schema.create',
     ]
 
     # Use a set since the order of the response is not consistent.
@@ -24,6 +25,8 @@ def test_acl_json_commands(env):
     # Check that one of our commands is listed in a non-json category
     res = env.cmd('ACL', 'CAT', 'read')
     env.assertTrue('json.get' in res)
+    for category in ('write', 'dangerous'):
+        env.assertContains('json.schema.create', env.cmd('ACL', 'CAT', category))
 
 @skip_redis_less_than(redis_less_than="7.4.1")
 def test_acl_non_default_user(env):
