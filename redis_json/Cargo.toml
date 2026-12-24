@@ -37,6 +37,7 @@ itertools = "0.13"
 json_path = { path = "../json_path" }
 linkme = "0.3"
 lazy_static = "1"
+radix_trie = "0.3.1"
 
 [dev-dependencies]
 jsonschema = { version = "=0.66.1", default-features = false, features = ["conformance"] }

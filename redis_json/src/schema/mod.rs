@@ -14,6 +14,7 @@
 //! belong to the caller, which knows the proposed edit and its document path.
 
 mod refs;
+mod registry;
 #[cfg(test)]
 mod tests;
 mod value;
