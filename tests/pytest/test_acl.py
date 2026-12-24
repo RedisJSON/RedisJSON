@@ -17,7 +17,7 @@ def test_acl_json_commands(env):
         'json.arrinsert', 'json.arrlen', 'json.arrpop', 'json.arrtrim', 'json.objkeys', 'json.objlen', 'json.clear',
         'json.debug', 'json.forget', 'json.resp', 'json.merge', 'json.count', 'json.path', 'json.copy',
         'json.schema.create', 'json.schema.get', 'json.schema.list', 'json.schema.del',
-        'json.schema.binds', 'json.schema.bind', 'json.schema.unbind',
+        'json.schema.binds', 'json.schema.bind', 'json.schema.unbind', 'json.schema.validate',
     ]
 
     # Use a set since the order of the response is not consistent.
@@ -29,6 +29,7 @@ def test_acl_json_commands(env):
     env.assertContains('json.schema.get', res)
     env.assertContains('json.schema.list', res)
     env.assertContains('json.schema.binds', res)
+    env.assertContains('json.schema.validate', res)
     for category in ('write', 'dangerous'):
         commands = env.cmd('ACL', 'CAT', category)
         env.assertContains('json.schema.create', commands)

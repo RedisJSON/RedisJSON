@@ -148,6 +148,18 @@
     "since": "99.99.99",
     "group": "json"
   },
+  "JSON.SCHEMA.VALIDATE": {
+    "summary": "Return all violations of the full JSON document against matching schemas",
+    "complexity": "Depends on the document size and the rules in each matching schema",
+    "arguments": [
+      {
+        "name": "key",
+        "type": "key"
+      }
+    ],
+    "since": "99.99.99",
+    "group": "json"
+  },
   "JSON.SCHEMA.LIST": {
     "summary": "List all JSON schema names in the selected database in unspecified order",
     "complexity": "O(N) where N is the total size of the schema names",

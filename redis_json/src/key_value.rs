@@ -540,6 +540,31 @@ impl<'a, V: SelectValue + 'a> KeyValue<'a, V> {
         Ok(paths)
     }
 
+    /// JSON Pointer does not distinguish an object key "0" from an array index.
+    /// Follow the document to produce the same normalized JSONPath as JSON.PATH.
+    pub(crate) fn format_json_pointer(mut parent: &V, pointer: &str) -> String {
+        let mut elements = Vec::new();
+        for token in pointer.split('/').skip(1) {
+            let (step, child) = match token.parse::<usize>() {
+                Ok(index) if parent.is_array() => {
+                    (PTrackerElement::Index(index), parent.get_index(index))
+                }
+                _ => {
+                    let key = token.replace("~1", "/").replace("~0", "~");
+                    let child = parent.get_key(&key);
+                    (PTrackerElement::Key(key), child)
+                }
+            };
+            elements.push(step);
+            // Packed numbers are owned and cannot have children.
+            let Some(ValueRef::Borrowed(value)) = child else {
+                break;
+            };
+            parent = value;
+        }
+        Self::format_path(&PTracker { elements })
+    }
+
     pub(crate) fn format_path(tracker: &PTracker) -> String {
         let capacity = 1 + tracker
             .elements
