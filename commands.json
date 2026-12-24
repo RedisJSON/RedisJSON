@@ -1,4 +1,55 @@
 {
+  "JSON.SCHEMA.CREATE": {
+    "summary": "Register a JSON schema with optional key prefix bindings",
+    "complexity": "Schema compilation plus the cost of registering each prefix",
+    "arguments": [
+      {
+        "name": "name",
+        "type": "string"
+      },
+      {
+        "name": "schema",
+        "type": "string"
+      },
+      {
+        "name": "bindings",
+        "token": "PREFIX",
+        "type": "block",
+        "optional": true,
+        "arguments": [
+          {
+            "name": "count",
+            "type": "integer"
+          },
+          {
+            "name": "prefix",
+            "type": "string",
+            "multiple": true
+          },
+          {
+            "name": "policy",
+            "token": "POLICY",
+            "type": "oneof",
+            "optional": true,
+            "arguments": [
+              {
+                "name": "modified_only",
+                "type": "pure-token",
+                "token": "MODIFIED_ONLY"
+              },
+              {
+                "name": "always",
+                "type": "pure-token",
+                "token": "ALWAYS"
+              }
+            ]
+          }
+        ]
+      }
+    ],
+    "since": "99.99.99",
+    "group": "json"
+  },
   "JSON.COPY": {
     "summary": "Copy one JSON value to matching destination locations",
     "complexity": "O(M+K*N) where M is the total replaced value size, N is the copied value size and K is the number of destinations, plus path traversal",

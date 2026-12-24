@@ -68,6 +68,8 @@ pub use rdb_persistence::{
 };
 pub mod redisjson;
 mod schema;
+#[doc(hidden)]
+pub use schema::commands::json_schema_create_command_impl;
 
 #[doc(hidden)]
 pub use backward::LEGACY_RDB_DEPTH_LIMIT;
@@ -207,6 +209,13 @@ macro_rules! redis_json_module_create {
 
         // Wrap the commands in the macro that will generate the command info and register the command itself
         // We can't call json_command from commands.rs
+
+        $crate::json_schema_create_command!(
+            pub fn json_schema_create(ctx: &Context, args: Vec<RedisString>) -> RedisResult {
+                $($pre_command_function_expr(ctx, &args)?;)?
+                $crate::json_schema_create_command_impl(ctx, args)
+            }
+        );
 
         json_get_command!(
             pub fn json_get(ctx: &Context, args: Vec<RedisString>) -> RedisResult {
