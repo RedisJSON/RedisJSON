@@ -478,7 +478,7 @@ pub fn json_expire_command_impl<M: Manager, const MILLIS_PER_UNIT: i64, const RE
     }
     let timestamp_ms = (base_ms + time * MILLIS_PER_UNIT) as u64;
 
-    let holder = manager.open_key_read(ctx, key)?;
+    let holder = open_key_read_view(&manager, ctx, key)?;
     let doc = holder.get_value()?;
     let mut paths = Vec::new();
     let mut condition = None;
