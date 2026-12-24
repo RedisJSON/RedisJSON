@@ -1,9 +1,13 @@
 import json
+import random
+import re
+import redis
 from RLTest import Env
 
 
 SRC = '{copy}:source'
 DST = '{copy}:destination'
+REF = '{copy}:reference'
 
 
 def put(env, key, value):
@@ -494,3 +498,295 @@ def test_json_copy_protocol_map_and_flat_array():
         env.expect('JSON.COPY', DST, '$', DST, '$').equal(empty)
         # A manually emitted map must not leave a second reply on the connection.
         env.assertTrue(env.cmd('PING'))
+
+
+def _outcome(env, *args):
+    try:
+        return env.cmd(*args), None
+    except redis.exceptions.ResponseError as e:
+        return None, str(e)
+
+
+def _document(env, key):
+    # [document], or None for a missing key, so a stored JSON null stays distinct.
+    value = env.cmd('JSON.GET', key)
+    return None if value is None else [json.loads(value)]
+
+
+def _paths(env, key, path):
+    paths = env.cmd('JSON.PATH', key, path)
+    return [] if paths is None else json.loads(paths)
+
+
+# Member names for the random documents; '0' is an object key that looks like an index.
+NAMES = ['a', 'b', 'c', '0', 'k.x', "q'"]
+
+# Queries, legacy paths and missing members, mixed in with concrete paths taken from the document.
+DESTINATIONS = [
+    '$', '$.*', '$..*', '$..a', '$..[0]', '$[*]', "$['a','b','a']", '$..[?(@ == 1)]', '$.a[*]',
+    '$..b.c', '$.new', '$.a.new', '$.new.deeper', '.', '.a', '..a', '.new', '.a.new',
+]
+
+
+def _random_value(rng, depth):
+    kind = rng.random()
+    if depth == 0 or kind < 0.4:
+        return rng.choice([None, True, False, 0, 1, -2.5, '', 'a', 'text'])
+    if kind < 0.7:
+        return [_random_value(rng, depth - 1) for _ in range(rng.randint(0, 3))]
+    return {name: _random_value(rng, depth - 1) for name in rng.sample(NAMES, rng.randint(0, 3))}
+
+
+def _random_destination(rng, env, key):
+    if rng.random() < 0.4:
+        return rng.choice(DESTINATIONS)
+    base = rng.choice(['$'] + _paths(env, key, '$..*'))
+    return rng.choice([base, base, base + "['new']", base + "['new']['deeper']", base + '[9]', base + '[-1]'])
+
+
+# The static entries of DESTINATIONS in normalized form, so the test can walk them.
+STATIC = {'.': '$', '$.new': "$['new']", '$.a.new': "$['a']['new']", '$.new.deeper': "$['new']['deeper']",
+          '.a': "$['a']", '.new': "$['new']", '.a.new': "$['a']['new']"}
+SEGMENT = r"\[('(?:[^'\\]|\\.)*'|-?\d+)\]"
+
+
+def _member_of_non_object(document, path):
+    """Whether a static path names a member of an existing scalar, array or null."""
+    path = STATIC.get(path, path)
+    if not re.fullmatch(r'\$(?:%s)*' % SEGMENT, path):
+        return False
+    node = document
+    for segment in re.findall(SEGMENT, path):
+        if segment.startswith("'"):
+            if not isinstance(node, dict):
+                return True
+            name = re.sub(r'\\(.)', r'\1', segment[1:-1])
+            if name not in node:
+                return False
+            node = node[name]
+        else:
+            index = int(segment)
+            if not isinstance(node, list) or not -len(node) <= index < len(node):
+                return False
+            node = node[index]
+    return False
+
+
+def test_json_copy_matches_get_then_set():
+    # JSON.COPY must leave the destination as JSON.SET of the JSON.GET source value would: the
+    # same document, an error exactly when SET fails, and a non-empty reply exactly when SET
+    # writes. Same-key copies capture the source first, so they compare documents only: COPY
+    # skips writing a value onto itself, where SET still replies OK.
+    env = Env(decodeResponses=True)
+    old_auto = env.cmd('CONFIG', 'GET', 'json-auto-create-deep-paths')[1]
+    try:
+        for seed in range(300):
+            rng = random.Random(seed)
+            env.cmd('CONFIG', 'SET', 'json-auto-create-deep-paths', rng.choice(['no', 'yes']))
+            put(env, SRC, _random_value(rng, 3))
+            source_path = rng.choice(['$'] + _paths(env, SRC, '$..*'))
+            value = json.dumps(json.loads(env.cmd('JSON.GET', SRC, source_path))[0])
+            same_key = rng.random() < 0.3
+            destination = SRC if same_key else DST
+            if not same_key:
+                if rng.random() < 0.15:
+                    env.cmd('DEL', DST)
+                else:
+                    put(env, DST, _random_value(rng, 3))
+            before = _document(env, destination)
+            env.cmd('DEL', REF)
+            if before is not None:
+                put(env, REF, before[0])
+            destination_path = _random_destination(rng, env, destination)
+            option = rng.choice([[], ['NX'], ['XX']])
+            message = 'seed=%d %s %s -> %s %s %s, before=%s' % (
+                seed, SRC, source_path, destination, destination_path, option, json.dumps(before))
+
+            copied, copy_error = _outcome(env, 'JSON.COPY', SRC, source_path, destination,
+                                          destination_path, *option)
+            set_reply, set_error = _outcome(env, 'JSON.SET', REF, destination_path, value, *option)
+
+            if before is not None and option != ['XX'] and _member_of_non_object(before[0], destination_path):
+                # Stricter than SET by design: SET skips a static member of a scalar, array or
+                # null, while COPY rejects it before writing anything.
+                env.assertContains('expected object', str(copy_error), message=message)
+                env.assertEqual((set_reply, set_error), (None, None), message=message)
+                env.assertEqual(_document(env, destination), before, message=message)
+                continue
+            env.assertEqual(copy_error is None, set_error is None,
+                            message='%s: COPY %s, SET %s' % (message, copy_error, set_error))
+            env.assertEqual(_document(env, destination), _document(env, REF), message=message)
+            if copy_error is None and not same_key:
+                rows = copy_rows(env, copied)
+                env.assertEqual(bool(rows), set_reply == 'OK', message=message)
+                # Each reported path holds the reported value once the copy is done.
+                for path, serialized in rows:
+                    env.assertEqual(json.loads(env.cmd('JSON.GET', destination, path)),
+                                    [json.loads(serialized)], message='%s: %s' % (message, path))
+    finally:
+        env.cmd('CONFIG', 'SET', 'json-auto-create-deep-paths', old_auto)
+
+
+def test_json_copy_legacy_source_paths():
+    env = Env(decodeResponses=True)
+    put(env, SRC, {'a': 1, 'b': {'a': 2}, 'c': [10, 20]})
+    for path in ['.a', 'a', '.b', '.c[1]', '.']:
+        put(env, DST, {'t': 0})
+        rows = copy_rows(env, env.cmd('JSON.COPY', SRC, path, DST, '$.t'))
+        expected = json.loads(env.cmd('JSON.GET', SRC, path))
+        env.assertEqual([(target, json.loads(value)) for target, value in rows], [("$['t']", expected)],
+                        message=path)
+        env.assertEqual(get(env, DST), {'t': expected}, message=path)
+    # A legacy JSON.GET returns the first of several matches; COPY still requires exactly one.
+    env.expect('JSON.GET', SRC, '..a').equal('1')
+    put(env, DST, {'t': 0})
+    env.expect('JSON.COPY', SRC, '..a', DST, '$.t').error().contains('source path must match exactly one value')
+    env.expect('JSON.COPY', SRC, '.missing', DST, '$.t').error().contains('source path does not exist')
+    env.expect('JSON.COPY', SRC, '.a.b', DST, '$.t').error().contains('source path does not exist')
+    env.assertEqual(get(env, DST), {'t': 0})
+
+
+COPY_LIB = """#!lua name=json_copy_test
+redis.register_function('copy_rw', function(keys, args)
+    return redis.call('JSON.COPY', keys[1], args[1], keys[2], args[2])
+end)
+redis.register_function{function_name='copy_ro', flags={'no-writes'}, callback=function(keys, args)
+    return redis.call('JSON.COPY', keys[1], args[1], keys[2], args[2])
+end}
+"""
+
+
+def test_json_copy_in_transactions_scripts_and_oom():
+    env = Env(decodeResponses=True)
+    con = env.getConnection()
+    put(env, SRC, {'v': {'k': 1}, 'w': 2})
+    put(env, DST, {'t': 0})
+
+    # A transaction copies the value as of its position, and a failing COPY does not abort it.
+    with con.pipeline(transaction=True) as pipe:
+        pipe.execute_command('JSON.SET', SRC, '$.v.k', '5')
+        pipe.execute_command('JSON.COPY', SRC, '$.v', DST, '$.t')
+        pipe.execute_command('JSON.COPY', SRC, '$.missing', DST, '$.t')
+        pipe.execute_command('JSON.COPY', SRC, '$.w', DST, '$.t.k')
+        pipe.execute_command('JSON.SET', SRC, '$.v.k', '6')
+        pipe.execute_command('JSON.GET', DST)
+        res = pipe.execute(raise_on_error=False)
+    env.assertEqual(res[0], 'OK')
+    env.assertEqual(res[1], copy_response(env, [["$['t']", '{"k":5}']]))
+    env.assertContains('source path does not exist', str(res[2]))
+    env.assertEqual(res[3], copy_response(env, [["$['t']['k']", '2']]))
+    env.assertEqual(json.loads(res[5]), {'t': {'k': 2}})
+
+    # WATCH on the destination aborts the transaction; the source is only read.
+    for watched, aborted in [(DST, True), (SRC, False)]:
+        with con.pipeline(transaction=True) as pipe:
+            pipe.watch(watched)
+            con.execute_command('JSON.COPY', SRC, '$.w', DST, '$.t')
+            pipe.multi()
+            pipe.ping()
+            try:
+                pipe.execute()
+                result = False
+            except redis.WatchError:
+                result = True
+        env.assertEqual(result, aborted, message=watched)
+
+    # Scripts get a flat array on RESP2 and a map on RESP3. Read-only callers are refused.
+    put(env, DST, {'t': 0})
+    for resp, expected in [(2, ["$['t']", '2']), (3, {'map': {"$['t']": '2'}})]:
+        script = ('redis.setresp(%d); return cjson.encode(redis.call("JSON.COPY", KEYS[1], ARGV[1], '
+                  'KEYS[2], ARGV[2]))' % resp)
+        env.assertEqual(json.loads(env.cmd('EVAL', script, 2, SRC, DST, '$.w', '$.t')), expected)
+    con.execute_command('FUNCTION', 'LOAD', 'REPLACE', COPY_LIB)
+    try:
+        put(env, DST, {'t': 0})
+        script = 'return redis.call("JSON.COPY", KEYS[1], ARGV[1], KEYS[2], ARGV[2])'
+        for args, error in [
+            (['EVAL_RO', script], 'Write commands are not allowed from read-only scripts'),
+            (['EVAL', '#!lua flags=no-writes\n' + script], 'Write commands are not allowed from read-only scripts'),
+            (['FCALL', 'copy_ro'], 'Write commands are not allowed from read-only scripts'),
+            (['FCALL_RO', 'copy_ro'], 'Write commands are not allowed from read-only scripts'),
+            (['FCALL_RO', 'copy_rw'], 'Can not execute a script with write flag using *_ro command'),
+        ]:
+            env.expect(*args, 2, SRC, DST, '$.w', '$.t').error().contains(error)
+            env.assertEqual(get(env, DST), {'t': 0}, message=args[0])
+        env.expect('FCALL', 'copy_rw', 2, SRC, DST, '$.w', '$.t').equal(copy_response(env, [["$['t']", '2']]))
+    finally:
+        con.execute_command('FUNCTION', 'DELETE', 'json_copy_test')
+
+    # JSON.COPY is deny-oom, so it is refused even when it would write nothing.
+    put(env, DST, {'t': 0})
+    try:
+        con.execute_command('CONFIG', 'SET', 'maxmemory', 1)
+        for option in [[], ['NX'], ['XX']]:
+            env.expect('JSON.COPY', SRC, '$.w', DST, '$.t', *option).error().contains('maxmemory')
+        env.assertEqual(get(env, SRC), {'v': {'k': 6}, 'w': 2})
+    finally:
+        con.execute_command('CONFIG', 'SET', 'maxmemory', 0)
+    env.assertEqual(get(env, DST), {'t': 0})
+
+
+def test_json_copy_client_tracking():
+    env = Env(decodeResponses=True)
+    con = env.getConnection()
+    put(env, SRC, {'v': 1})
+    put(env, DST, {'t': 0})
+    sub = con.pubsub()
+    sub.subscribe('__redis__:invalidate')
+    env.assertEqual(sub.get_message(timeout=1)['type'], 'subscribe')
+    tracked = redis.Redis(connection_pool=con.connection_pool, single_connection_client=True)
+    try:
+        tracked.execute_command('CLIENT', 'TRACKING', 'ON', 'REDIRECT', con.client_list(_type='pubsub')[0]['id'])
+        for key in [SRC, DST]:
+            tracked.execute_command('JSON.GET', key)
+        # Only the destination changes, so only the destination is invalidated.
+        expect_copy(env, SRC, '$.v', DST, '$.t')
+        msg = sub.get_message(timeout=1)
+        env.assertEqual(msg and msg['data'], [DST])
+        env.assertIsNone(sub.get_message(timeout=0.2))
+        tracked.execute_command('JSON.GET', DST)
+        env.expect('JSON.COPY', SRC, '$.missing', DST, '$.t').error()
+        env.assertIsNone(sub.get_message(timeout=0.2))
+    finally:
+        tracked.close()
+        sub.close()
+
+
+def test_json_copy_refused_on_replica():
+    env = Env(decodeResponses=True)
+    if not env.useSlaves:
+        env.skip()
+    env.skipOnCluster()
+    master, replica = env.getConnection(), env.getSlaveConnection()
+    master.execute_command('JSON.SET', SRC, '$', '{"v":1}')
+    master.execute_command('JSON.SET', DST, '$', '{"t":0}')
+    env.assertEqual(master.execute_command('WAIT', 1, 10000), 1)
+    for option in [[], ['NX'], ['XX']]:
+        try:
+            replica.execute_command('JSON.COPY', SRC, '$.v', DST, '$.t', *option)
+            env.assertTrue(False, message='replica accepted JSON.COPY %s' % option)
+        except redis.exceptions.ReadOnlyError:
+            pass
+    env.assertEqual(json.loads(replica.execute_command('JSON.GET', DST)), {'t': 0})
+
+
+def test_json_copy_survives_reload_and_copies_stay_independent():
+    env = Env(decodeResponses=True)
+    value = {'k': [1, 2, {'z': 's'}], 'n': 1.5}
+    put(env, SRC, {'v': value})
+    put(env, DST, {'t': 0})
+    expect_copy(env, SRC, '$.v', DST, '$.t')
+    expect_copy(env, SRC, '$.v', SRC, '$.v2')
+    expect_copy(env, DST, '$.t', DST, '$.t2')
+    env.cmd('DEBUG', 'RELOAD')
+    env.assertEqual(get(env, SRC), {'v': value, 'v2': value})
+    env.assertEqual(get(env, DST), {'t': value, 't2': value})
+    # Every copy is its own value: changing one leaves the others alone.
+    env.cmd('JSON.STRAPPEND', SRC, '$.v.k[2].z', '"!"')
+    env.cmd('JSON.ARRAPPEND', SRC, '$.v2.k', '9')
+    env.cmd('JSON.SET', DST, '$.t.k[2].z', '"changed"')
+    env.cmd('JSON.NUMINCRBY', DST, '$.t2.n', '1')
+    env.assertEqual(get(env, SRC), {'v': {'k': [1, 2, {'z': 's!'}], 'n': 1.5},
+                                    'v2': {'k': [1, 2, {'z': 's'}, 9], 'n': 1.5}})
+    env.assertEqual(get(env, DST), {'t': {'k': [1, 2, {'z': 'changed'}], 'n': 1.5},
+                                    't2': {'k': [1, 2, {'z': 's'}], 'n': 2.5}})
