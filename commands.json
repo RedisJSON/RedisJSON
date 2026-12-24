@@ -62,6 +62,18 @@
     "since": "99.99.99",
     "group": "json"
   },
+  "JSON.SCHEMA.DEL": {
+    "summary": "Delete a JSON schema and its prefix bindings without deleting documents",
+    "complexity": "Depends on the schema size and the bindings on its prefixes",
+    "arguments": [
+      {
+        "name": "name",
+        "type": "string"
+      }
+    ],
+    "since": "99.99.99",
+    "group": "json"
+  },
   "JSON.COPY": {
     "summary": "Copy one JSON value to matching destination locations",
     "complexity": "O(M+K*N) where M is the total replaced value size, N is the copied value size and K is the number of destinations, plus path traversal",
