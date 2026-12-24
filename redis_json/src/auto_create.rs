@@ -80,14 +80,18 @@ use smallvec::SmallVec;
 
 #[cfg(test)]
 use crate::commands::prepare_paths_for_updating;
-use crate::commands::prepare_typed_paths_for_updating;
+use crate::commands::{
+    clear_takes, find_all_paths_compiled, find_paths_with, prepare_typed_paths_for_updating,
+    prune_update_paths, typed_index,
+};
 use crate::key_value::KeyValue;
 use crate::manager::{
-    err_copy_target_not_found, err_invalid_path, err_json, err_projection_readonly,
-    err_recursion_limit_exceeded, Manager, SetUpdateInfo, UpdateInfo, WriteHolder,
+    compile_readonly, err_copy_target_not_found, err_invalid_path, err_json,
+    err_projection_readonly, err_recursion_limit_exceeded, Manager, SetUpdateInfo, UpdateInfo,
+    WriteHolder,
 };
 use crate::redisjson::{Format, Path, SetOptions, JSON_ROOT_PATH};
-use crate::write_plan::{TypedAddUpdateInfo, TypedUpdate};
+use crate::write_plan::{ToggleTargets, TypedAddUpdateInfo, TypedUpdate};
 
 /// Backing store for the `json-auto-create-deep-paths` module config,
 /// registered in the `redis_module!` block (see `lib.rs`). The SDK writes here
@@ -279,6 +283,56 @@ pub(crate) fn prepare_set_with<M: Manager>(
         has_existing_targets,
         inserts,
     })
+}
+
+pub(crate) fn prepare_delete<M: Manager>(
+    path: &str,
+    doc: &M::V,
+) -> RedisResult<PreparedChanges<M::O, TypedUpdate>> {
+    let mut removals = find_paths_with(compile_readonly(path)?, doc, |_, path| {
+        (!path.elements.is_empty()).then_some(TypedUpdate::Remove { path, final_len: 0 })
+    });
+    prune_update_paths(&mut removals, TypedUpdate::path, typed_index);
+    Ok(PreparedChanges::from_updates(removals))
+}
+
+pub(crate) fn prepare_toggle<T: SelectValue>(query: Query, doc: &T) -> ToggleTargets {
+    find_all_paths_compiled(query, doc, |value, path| {
+        value
+            .get_bool()
+            .map(|b| (TypedUpdate::Set(SetUpdateInfo { path }), b))
+    })
+}
+
+pub(crate) fn cleared_value(value: &ijson::IValue) -> ijson::IValue {
+    match value.get_type() {
+        SelectValueType::Object => ijson::IObject::new().into(),
+        SelectValueType::Array => ijson::IArray::new().into(),
+        SelectValueType::Long => 0.into(),
+        SelectValueType::Double => 0.0.into(),
+        _ => unreachable!("filtered by clear_takes"),
+    }
+}
+
+pub(crate) fn prepare_clear(
+    query: Query,
+    doc: &ijson::IValue,
+) -> RedisResult<Vec<(TypedUpdate, Option<ijson::IValue>)>> {
+    let mut targets = find_paths_with(query, doc, |value, path| {
+        clear_takes(value.as_ref()).then(|| {
+            let result = match value {
+                ValueRef::Borrowed(v) => Some(cleared_value(v)),
+                ValueRef::Owned(_) => None,
+            };
+            (TypedUpdate::Set(SetUpdateInfo { path }), result)
+        })
+    });
+    prune_update_paths(&mut targets, |(update, _)| update.path(), typed_index);
+    // A packed element cannot be cleared individually, but its parent can.
+    if targets.iter().any(|(_, value)| value.is_none()) {
+        return Err(crate::manager::err_bad_object());
+    }
+    Ok(targets)
 }
 
 /// Prepared COPY writes; every reply is serialized before executing this plan.

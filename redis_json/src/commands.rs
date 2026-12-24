@@ -8,17 +8,18 @@
  */
 
 use crate::auto_create::{
-    apply_copy, attach_creations, auto_create_enabled, copy_reply, has_write_target,
-    needs_creation, nest_in_objects, nothing_to_write, prepare_copy, prepare_new_document,
-    prepare_set, prepare_set_with, root_key_chain, seed_missing_paths, seed_missing_paths_compiled,
-    validate_legacy_creation_path, validate_set_parent, PreparedChanges, Seed,
+    apply_copy, attach_creations, auto_create_enabled, cleared_value, copy_reply, has_write_target,
+    needs_creation, nest_in_objects, nothing_to_write, prepare_clear, prepare_copy, prepare_delete,
+    prepare_new_document, prepare_set, prepare_set_with, prepare_toggle, root_key_chain,
+    seed_missing_paths, seed_missing_paths_compiled, validate_legacy_creation_path,
+    validate_set_parent, PreparedChanges, Seed,
 };
 use crate::defrag::defrag_info;
 use crate::formatter::ReplyFormatOptions;
 use crate::key_value::KeyValue;
 use crate::manager::{
     compile_readonly, err_invalid_path, err_invalid_path_or, err_projection_readonly, Manager,
-    NumOp, ReadHolder, SetUpdateInfo, UpdateInfo, WriteHolder, ERR_RECURSION_LIMIT_EXCEEDED,
+    NumOp, ReadHolder, UpdateInfo, WriteHolder, ERR_RECURSION_LIMIT_EXCEEDED,
 };
 use crate::redisjson::{Format, Path, ReplyFormat, SetOptions, JSON_ROOT_PATH};
 pub use crate::schema::commands::{
@@ -26,7 +27,7 @@ pub use crate::schema::commands::{
     json_schema_del_command_impl, json_schema_get_command_impl, json_schema_list_command_impl,
     json_schema_unbind_command_impl, json_schema_validate_command_impl,
 };
-use crate::write_plan::{ToggleTargets, TypedUpdate};
+use crate::write_plan::TypedUpdate;
 use ijson::FloatType;
 use json_path::select_value::{SelectValue, SelectValueType, ValueRef};
 use redis_module::{Context, RedisValue};
@@ -1404,7 +1405,7 @@ fn find_paths_compiled<T: SelectValue, F: Fn(&ValueRef<'_, T>) -> bool>(
     })
 }
 
-fn find_paths_with<T: SelectValue, U>(
+pub(crate) fn find_paths_with<T: SelectValue, U>(
     query: Query,
     doc: &T,
     select: impl Fn(&ValueRef<'_, T>, PTracker) -> Option<U>,
@@ -1452,7 +1453,7 @@ where
 }
 
 /// Keep one reply slot per match, including those rejected by the selector.
-fn find_all_paths_compiled<T: SelectValue, U>(
+pub(crate) fn find_all_paths_compiled<T: SelectValue, U>(
     query: Query,
     doc: &T,
     select: impl Fn(&ValueRef<'_, T>, PTracker) -> Option<U>,
@@ -1554,7 +1555,7 @@ pub fn prepare_paths_for_updating(paths: &mut Vec<Vec<String>>) {
 }
 
 // Preserve numeric object-key ordering without converting typed paths to strings.
-fn typed_index(step: &PTrackerElement) -> Option<usize> {
+pub(crate) fn typed_index(step: &PTrackerElement) -> Option<usize> {
     match step {
         PTrackerElement::Key(key) => key.parse().ok(),
         PTrackerElement::Index(index) => Some(*index),
@@ -1565,7 +1566,7 @@ pub(crate) fn prepare_typed_paths_for_updating(paths: &mut Vec<PTracker>) {
     prune_update_paths(paths, |p| &p.elements, typed_index);
 }
 
-fn prune_update_paths<T, S: Ord + std::hash::Hash>(
+pub(crate) fn prune_update_paths<T, S: Ord + std::hash::Hash>(
     paths: &mut Vec<T>,
     path_of: impl Fn(&T) -> &[S],
     index: impl Fn(&S) -> Option<usize>,
@@ -1597,25 +1598,6 @@ fn prune_update_paths<T, S: Ord + std::hash::Hash>(
         .collect();
     let mut nested = is_nested.into_iter();
     paths.retain(|_| !nested.next().unwrap());
-}
-
-fn prepare_delete<M: Manager>(
-    path: &str,
-    doc: &M::V,
-) -> RedisResult<PreparedChanges<M::O, TypedUpdate>> {
-    let mut removals = find_paths_with(compile_readonly(path)?, doc, |_, path| {
-        (!path.elements.is_empty()).then_some(TypedUpdate::Remove { path, final_len: 0 })
-    });
-    prune_update_paths(&mut removals, TypedUpdate::path, typed_index);
-    Ok(PreparedChanges::from_updates(removals))
-}
-
-fn prepare_toggle<T: SelectValue>(query: Query, doc: &T) -> ToggleTargets {
-    find_all_paths_compiled(query, doc, |value, path| {
-        value
-            .get_bool()
-            .map(|b| (TypedUpdate::Set(SetUpdateInfo { path }), b))
-    })
 }
 
 ///
@@ -3851,7 +3833,7 @@ macro_rules! json_clear_command {
     };
 }
 
-pub fn json_clear_command_impl<M: Manager>(
+pub fn json_clear_command_impl<M: Manager<V = ijson::IValue>>(
     manager: M,
     ctx: &Context,
     args: Vec<RedisString>,
@@ -3864,15 +3846,25 @@ pub fn json_clear_command_impl<M: Manager>(
     let key = args.next_arg()?;
 
     let path = parse_optional_path(args.next())?;
-    let path = path.get_path();
-
     let mut redis_key = manager.open_key_write(ctx, key)?;
+    let (key, current) = redis_key.get_value_with_key()?;
+    let doc = current.ok_or_else(RedisError::nonexistent_key)?;
+    if path == JSON_ROOT_PATH {
+        if clear_takes(doc) {
+            crate::schema::validate_document(ctx, key.as_slice(), &cleared_value(doc))?;
+        }
+    } else if let Some(targets) = crate::schema::validate_clear(ctx, key.as_slice(), doc, || {
+        prepare_clear(compile_readonly(path.get_path())?, doc)
+    })? {
+        let cleared = targets.into_iter().try_fold(0, |acc, (update, _)| {
+            redis_key
+                .clear(update.into_path().to_string_path())
+                .map(|n| acc + n)
+        })?;
+        return finish_clear(manager, &mut redis_key, ctx, cleared);
+    }
 
-    redis_key
-        .get_value()?
-        .ok_or_else(RedisError::nonexistent_key)?;
-
-    let mut query = compile_readonly(path)?;
+    let mut query = compile_readonly(path.get_path())?;
     // Every match at one depth, none selected twice: no match is nested in another, so
     // clear where the walk finds it, in the order the two-phase command clears in,
     // unless this holder leaves it to the two-phase path below (`None`). A union can
@@ -3897,6 +3889,15 @@ pub fn json_clear_command_impl<M: Manager>(
                 .try_fold(0, |acc, p| redis_key.clear(p).map(|v| acc + v))?
         }
     };
+    finish_clear(manager, &mut redis_key, ctx, cleared)
+}
+
+fn finish_clear<M: Manager>(
+    manager: M,
+    redis_key: &mut M::WriteHolder,
+    ctx: &Context,
+    cleared: usize,
+) -> RedisResult {
     if cleared > 0 {
         redis_key.notify_keyspace_event(ctx, "json.clear")?;
         manager.apply_changes(ctx);

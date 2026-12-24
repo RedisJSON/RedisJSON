@@ -494,6 +494,22 @@ pub(crate) fn validate_toggle(
     Ok(prepared)
 }
 
+pub(crate) fn validate_clear(
+    ctx: &Context,
+    key: &[u8],
+    document: &IValue,
+    prepare: impl FnOnce() -> RedisResult<Vec<(TypedUpdate, Option<IValue>)>>,
+) -> RedisResult<Option<Vec<(TypedUpdate, Option<IValue>)>>> {
+    let mut prepared = None;
+    validate_changes(ctx, key, document, || {
+        let targets = prepared.insert(prepare()?);
+        Ok(targets
+            .iter()
+            .map(|(update, value)| (update, value.as_ref())))
+    })?;
+    Ok(prepared)
+}
+
 // Defer preparation until a binding matches, then validate one view of all changes.
 fn validate_changes<'a, I>(
     ctx: &Context,
