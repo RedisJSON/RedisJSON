@@ -45,8 +45,9 @@ use crate::commands::{
     json_merge_command_impl, json_mget_command_impl, json_mset_command_impl,
     json_num_incrby_command_impl, json_num_multby_command_impl, json_num_powby_command_impl,
     json_obj_keys_command_impl, json_obj_len_command_impl, json_path_command_impl,
-    json_resp_command_impl, json_set_command_impl, json_str_append_command_impl,
-    json_str_len_command_impl, json_type_command_impl,
+    json_resp_command_impl, json_schema_create_command_impl, json_schema_get_command_impl,
+    json_set_command_impl, json_str_append_command_impl, json_str_len_command_impl,
+    json_type_command_impl,
 };
 use crate::redisjson::Format;
 
@@ -68,8 +69,6 @@ pub use rdb_persistence::{
 };
 pub mod redisjson;
 mod schema;
-#[doc(hidden)]
-pub use schema::commands::json_schema_create_command_impl;
 
 #[doc(hidden)]
 pub use backward::LEGACY_RDB_DEPTH_LIMIT;
@@ -210,10 +209,15 @@ macro_rules! redis_json_module_create {
         // Wrap the commands in the macro that will generate the command info and register the command itself
         // We can't call json_command from commands.rs
 
-        $crate::json_schema_create_command!(
+        json_schema_create_command!(
             pub fn json_schema_create(ctx: &Context, args: Vec<RedisString>) -> RedisResult {
-                $($pre_command_function_expr(ctx, &args)?;)?
-                $crate::json_schema_create_command_impl(ctx, args)
+                json_command!(json_schema_create_command_impl)(ctx, args)
+            }
+        );
+
+        json_schema_get_command!(
+            pub fn json_schema_get(ctx: &Context, args: Vec<RedisString>) -> RedisResult {
+                json_command!(json_schema_get_command_impl)(ctx, args)
             }
         );
 

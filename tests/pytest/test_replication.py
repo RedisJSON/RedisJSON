@@ -29,7 +29,7 @@ READ_K = [['JSON.GET', 'k', '$'], ['JSON.TYPE', 'k', '$']]
 # the form most likely to diverge: a mid-array index over a tail append, a
 # null-valued merge (which deletes) over a plain overwrite, a create-on-write
 # over an overwrite of an existing key.
-ROWS = [
+DOCUMENT_ROWS = [
     ('json.set', None, ['JSON.SET', 'k', '$', '{"a":1,"arr":[1,2,3]}'], READ_K),
     ('json.copy', BASE, ['JSON.COPY', 'k', '$.o', 'copy', '$', 'NX'],
      READ_K + [['JSON.GET', 'copy', '$'], ['JSON.TYPE', 'copy', '$']]),
@@ -52,6 +52,13 @@ ROWS = [
     ('json.arrpop', BASE, ['JSON.ARRPOP', 'k', '$.arr', '1'], READ_K),
     ('json.arrtrim', BASE, ['JSON.ARRTRIM', 'k', '$.arr', '1', '2'], READ_K),
     ('json.clear', BASE, ['JSON.CLEAR', 'k', '$.arr'], READ_K),
+]
+
+# Registry writes replicate but do not touch keys that BLESS can mark.
+ROWS = DOCUMENT_ROWS + [
+    ('json.schema.create', None,
+     ['JSON.SCHEMA.CREATE', 'replicated_schema', '{"type":"object"}', 'PREFIX', 1, 'user:', 'POLICY', 'ALWAYS'],
+     [['JSON.SCHEMA.GET', 'replicated_schema']]),
 ]
 
 # Write commands deliberately not in ROWS, with the reason. Keep this empty.
