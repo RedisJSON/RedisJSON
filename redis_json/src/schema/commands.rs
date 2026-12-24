@@ -7,7 +7,7 @@
  * GNU Affero General Public License v3 (AGPLv3).
  */
 
-use super::registry::{with_registry, ValidationPolicy};
+use super::registry::{with_registry, RegistryError, ValidationPolicy};
 use crate::manager::{err_syntax, Manager};
 use redis_module::{Context, NextArg, RedisError, RedisResult, RedisString, RedisValue, REDIS_OK};
 
@@ -205,6 +205,55 @@ pub fn json_schema_del_command_impl<M: Manager>(
     with_registry(ctx, |registry, db| registry.delete(db, name))?;
     ctx.replicate_verbatim();
     REDIS_OK
+}
+
+#[macro_export]
+macro_rules! json_schema_binds_command {
+    ($item:item) => {
+        #[::redis_module_macros::command({
+            name: "json.schema.binds",
+            flags: [ReadOnly],
+            acl_categories: [Read, Single("json")],
+            arity: 2,
+            summary: "Return the prefixes and validation policies bound to a JSON schema",
+            complexity: "O(N) where N is the number of bindings for the schema",
+            since: "99.99.99",
+            key_spec: [],
+            args: [
+                { name: "name", arg_type: String }
+            ]
+        })]
+        $item
+    };
+}
+
+pub fn json_schema_binds_command_impl<M: Manager>(
+    _manager: M,
+    ctx: &Context,
+    args: Vec<RedisString>,
+) -> RedisResult {
+    let [_, name] = args.as_slice() else {
+        return Err(RedisError::WrongArity);
+    };
+    let name = name.try_as_str()?;
+    with_registry(ctx, |registry, db| {
+        let entry = registry.get(db, name).ok_or(RegistryError::NotFound)?;
+        let bindings = entry
+            .bindings
+            .iter()
+            .map(|binding| {
+                let policy = match binding.policy {
+                    ValidationPolicy::Always => "ALWAYS",
+                    ValidationPolicy::ModifiedOnly => "MODIFIED_ONLY",
+                };
+                RedisValue::Array(vec![
+                    RedisValue::StringBuffer(binding.prefix.to_vec()),
+                    RedisValue::SimpleStringStatic(policy),
+                ])
+            })
+            .collect();
+        Ok(RedisValue::Array(bindings))
+    })
 }
 
 #[macro_export]
