@@ -8,8 +8,11 @@
  */
 
 use super::registry::{with_registry, RegistryError, ValidationPolicy};
-use crate::manager::{err_syntax, Manager};
+use crate::key_value::KeyValue;
+use crate::manager::{err_syntax, Manager, ReadHolder};
+use ijson::IValue;
 use redis_module::{Context, NextArg, RedisError, RedisResult, RedisString, RedisValue, REDIS_OK};
+use std::collections::HashSet;
 
 // Parse the entire PREFIX block before changing any bindings.
 fn parse_prefixes(args: &[RedisString]) -> RedisResult<(&[RedisString], &[RedisString])> {
@@ -363,6 +366,67 @@ pub fn json_schema_unbind_command_impl<M: Manager>(
         ctx.replicate_verbatim();
     }
     Ok(RedisValue::Integer(removed))
+}
+
+#[macro_export]
+macro_rules! json_schema_validate_command {
+    ($item:item) => {
+        #[::redis_module_macros::command({
+            name: "json.schema.validate",
+            flags: [ReadOnly],
+            acl_categories: [Read, Single("json")],
+            arity: 2,
+            summary: "Return all violations of the full JSON document against matching schemas",
+            complexity: "Depends on the document size and the rules in each matching schema",
+            since: "99.99.99",
+            key_spec: [
+                {
+                    flags: [ReadOnly],
+                    begin_search: Index({ index: 1 }),
+                    find_keys: Range({ last_key: 0, steps: 1, limit: 0 }),
+                }
+            ],
+            args: [
+                { name: "key", arg_type: Key, key_spec_index: 0 }
+            ]
+        })]
+        $item
+    };
+}
+
+pub fn json_schema_validate_command_impl<M: Manager<V = IValue>>(
+    manager: M,
+    ctx: &Context,
+    args: Vec<RedisString>,
+) -> RedisResult {
+    let [_, key] = args.as_slice() else {
+        return Err(RedisError::WrongArity);
+    };
+    let holder = manager.open_key_read(ctx, key)?;
+    let document = holder
+        .get_value()?
+        .ok_or_else(RedisError::nonexistent_key)?;
+    Ok(with_registry(ctx, |registry, db| {
+        let mut violations = Vec::new();
+        let mut seen = HashSet::new();
+        for (name, schema, _) in registry.matching_schemas(db, key.as_slice()) {
+            // Overlapping prefixes may bind the same schema with different write policies.
+            if !seen.insert(name) {
+                continue;
+            }
+            for error in schema.errors(document) {
+                violations.push(RedisValue::Array(vec![
+                    RedisValue::BulkString(name.to_owned()),
+                    RedisValue::BulkString(KeyValue::format_json_pointer(
+                        document,
+                        error.instance_path().as_str(),
+                    )),
+                    RedisValue::BulkString(error.to_string()),
+                ]));
+            }
+        }
+        RedisValue::Array(violations)
+    }))
 }
 
 #[cfg(test)]
