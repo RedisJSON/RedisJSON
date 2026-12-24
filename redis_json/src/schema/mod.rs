@@ -13,6 +13,7 @@
 //! Compiled Draft 2020-12 checks for RedisJSON values. Policy and path selection
 //! belong to the caller, which knows the proposed edit and its document path.
 
+pub(crate) mod commands;
 mod refs;
 mod registry;
 #[cfg(test)]

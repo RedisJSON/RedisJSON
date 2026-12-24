@@ -1,4 +1,184 @@
 {
+  "JSON.SCHEMA.CREATE": {
+    "summary": "Register a JSON schema with optional key prefix bindings",
+    "complexity": "Schema compilation plus the cost of registering each prefix",
+    "arguments": [
+      {
+        "name": "name",
+        "type": "string"
+      },
+      {
+        "name": "schema",
+        "type": "string"
+      },
+      {
+        "name": "bindings",
+        "token": "PREFIX",
+        "type": "block",
+        "optional": true,
+        "arguments": [
+          {
+            "name": "count",
+            "type": "integer"
+          },
+          {
+            "name": "prefix",
+            "type": "string",
+            "multiple": true
+          },
+          {
+            "name": "policy",
+            "token": "POLICY",
+            "type": "oneof",
+            "optional": true,
+            "arguments": [
+              {
+                "name": "modified_only",
+                "type": "pure-token",
+                "token": "MODIFIED_ONLY"
+              },
+              {
+                "name": "always",
+                "type": "pure-token",
+                "token": "ALWAYS"
+              }
+            ]
+          }
+        ]
+      }
+    ],
+    "since": "99.99.99",
+    "group": "json"
+  },
+  "JSON.SCHEMA.BINDS": {
+    "summary": "Return the prefixes and validation policies bound to a JSON schema",
+    "complexity": "O(N) where N is the number of bindings for the schema",
+    "arguments": [
+      {
+        "name": "name",
+        "type": "string"
+      }
+    ],
+    "since": "99.99.99",
+    "group": "json"
+  },
+  "JSON.SCHEMA.BIND": {
+    "summary": "Bind key prefixes to a JSON schema or update their validation policy",
+    "complexity": "Depends on the number of prefixes and existing bindings",
+    "arguments": [
+      {
+        "name": "name",
+        "type": "string"
+      },
+      {
+        "name": "bindings",
+        "token": "PREFIX",
+        "type": "block",
+        "arguments": [
+          {
+            "name": "count",
+            "type": "integer"
+          },
+          {
+            "name": "prefix",
+            "type": "string",
+            "multiple": true
+          },
+          {
+            "name": "policy",
+            "token": "POLICY",
+            "type": "oneof",
+            "optional": true,
+            "arguments": [
+              {
+                "name": "modified_only",
+                "type": "pure-token",
+                "token": "MODIFIED_ONLY"
+              },
+              {
+                "name": "always",
+                "type": "pure-token",
+                "token": "ALWAYS"
+              }
+            ]
+          }
+        ]
+      }
+    ],
+    "since": "99.99.99",
+    "group": "json"
+  },
+  "JSON.SCHEMA.UNBIND": {
+    "summary": "Remove key prefix bindings from a JSON schema and return the number removed",
+    "complexity": "Depends on the number of prefixes and existing bindings",
+    "arguments": [
+      {
+        "name": "name",
+        "type": "string"
+      },
+      {
+        "name": "bindings",
+        "token": "PREFIX",
+        "type": "block",
+        "arguments": [
+          {
+            "name": "count",
+            "type": "integer"
+          },
+          {
+            "name": "prefix",
+            "type": "string",
+            "multiple": true
+          }
+        ]
+      }
+    ],
+    "since": "99.99.99",
+    "group": "json"
+  },
+  "JSON.SCHEMA.GET": {
+    "summary": "Return the original JSON schema definition by name",
+    "complexity": "O(N) where N is the size of the schema definition",
+    "arguments": [
+      {
+        "name": "name",
+        "type": "string"
+      }
+    ],
+    "since": "99.99.99",
+    "group": "json"
+  },
+  "JSON.SCHEMA.VALIDATE": {
+    "summary": "Return all violations of the full JSON document against matching schemas",
+    "complexity": "Depends on the document size and the rules in each matching schema",
+    "arguments": [
+      {
+        "name": "key",
+        "type": "key"
+      }
+    ],
+    "since": "99.99.99",
+    "group": "json"
+  },
+  "JSON.SCHEMA.LIST": {
+    "summary": "List all JSON schema names in the selected database in unspecified order",
+    "complexity": "O(N) where N is the total size of the schema names",
+    "arguments": [],
+    "since": "99.99.99",
+    "group": "json"
+  },
+  "JSON.SCHEMA.DEL": {
+    "summary": "Delete a JSON schema and its prefix bindings without deleting documents",
+    "complexity": "Depends on the schema size and the bindings on its prefixes",
+    "arguments": [
+      {
+        "name": "name",
+        "type": "string"
+      }
+    ],
+    "since": "99.99.99",
+    "group": "json"
+  },
   "JSON.COPY": {
     "summary": "Copy one JSON value to matching destination locations",
     "complexity": "O(M+K*N) where M is the total replaced value size, N is the copied value size and K is the number of destinations, plus path traversal",

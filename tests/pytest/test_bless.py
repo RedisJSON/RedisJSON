@@ -7,7 +7,7 @@
 import time
 from common import *
 from redis import ResponseError
-from test_replication import ROWS
+from test_replication import DOCUMENT_ROWS
 
 DOC = '{"a":1,"arr":[1,2,3]}'
 
@@ -43,7 +43,7 @@ def testWriteCommandsKeepNoEvict(env):
     """Bless every key a write command touches, then run the command on them again."""
     _skip_without_bless(env)
     con = env.getConnection()
-    for cmd, setup, write, _ in ROWS:
+    for cmd, setup, write, _ in DOCUMENT_ROWS:
         con.execute_command('FLUSHALL')
         for spec in (setup or []):
             con.execute_command(*spec)
