@@ -136,6 +136,13 @@
     "since": "99.99.99",
     "group": "json"
   },
+  "JSON.SCHEMA.LIST": {
+    "summary": "List all JSON schema names in the selected database in unspecified order",
+    "complexity": "O(N) where N is the total size of the schema names",
+    "arguments": [],
+    "since": "99.99.99",
+    "group": "json"
+  },
   "JSON.SCHEMA.DEL": {
     "summary": "Delete a JSON schema and its prefix bindings without deleting documents",
     "complexity": "Depends on the schema size and the bindings on its prefixes",
