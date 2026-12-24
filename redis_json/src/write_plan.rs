@@ -59,6 +59,9 @@ pub(crate) enum TypedUpdate {
     Remove { path: PTracker, final_len: usize },
 }
 
+/// One entry per match in reply order, with the original boolean if applicable.
+pub(crate) type ToggleTargets = Vec<Option<(TypedUpdate, bool)>>;
+
 impl TypedUpdate {
     pub(crate) fn path(&self) -> &[PTrackerElement] {
         match self {

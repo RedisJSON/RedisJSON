@@ -18,7 +18,7 @@ use crate::formatter::ReplyFormatOptions;
 use crate::key_value::KeyValue;
 use crate::manager::{
     compile_readonly, err_invalid_path, err_invalid_path_or, err_projection_readonly, Manager,
-    NumOp, ReadHolder, UpdateInfo, WriteHolder, ERR_RECURSION_LIMIT_EXCEEDED,
+    NumOp, ReadHolder, SetUpdateInfo, UpdateInfo, WriteHolder, ERR_RECURSION_LIMIT_EXCEEDED,
 };
 use crate::redisjson::{Format, Path, ReplyFormat, SetOptions, JSON_ROOT_PATH};
 pub use crate::schema::commands::{
@@ -26,7 +26,7 @@ pub use crate::schema::commands::{
     json_schema_del_command_impl, json_schema_get_command_impl, json_schema_list_command_impl,
     json_schema_unbind_command_impl, json_schema_validate_command_impl,
 };
-use crate::write_plan::TypedUpdate;
+use crate::write_plan::{ToggleTargets, TypedUpdate};
 use ijson::FloatType;
 use json_path::select_value::{SelectValue, SelectValueType, ValueRef};
 use redis_module::{Context, RedisValue};
@@ -1451,17 +1451,13 @@ where
         .collect()
 }
 
-/// The concrete path of every match of a compiled plain path, with `None` for a match
-/// that `f` rejects.
-fn find_all_paths_compiled<T: SelectValue, F>(
+/// Keep one reply slot per match, including those rejected by the selector.
+fn find_all_paths_compiled<T: SelectValue, U>(
     query: Query,
     doc: &T,
-    f: F,
-) -> Vec<Option<Vec<String>>>
-where
-    F: Fn(ValueRef<'_, T>) -> bool,
-{
-    filter_paths(values_and_paths(query, doc), f)
+    select: impl Fn(&ValueRef<'_, T>, PTracker) -> Option<U>,
+) -> Vec<Option<U>> {
+    find_paths_with(query, doc, |value, path| Some(select(value, path)))
 }
 
 fn find_all_values<'a, T: SelectValue, F>(
@@ -1612,6 +1608,14 @@ fn prepare_delete<M: Manager>(
     });
     prune_update_paths(&mut removals, TypedUpdate::path, typed_index);
     Ok(PreparedChanges::from_updates(removals))
+}
+
+fn prepare_toggle<T: SelectValue>(query: Query, doc: &T) -> ToggleTargets {
+    find_all_paths_compiled(query, doc, |value, path| {
+        value
+            .get_bool()
+            .map(|b| (TypedUpdate::Set(SetUpdateInfo { path }), b))
+    })
 }
 
 ///
@@ -2239,7 +2243,7 @@ macro_rules! json_toggle_command {
     };
 }
 
-pub fn json_bool_toggle_command_impl<M: Manager>(
+pub fn json_bool_toggle_command_impl<M: Manager<V = ijson::IValue>>(
     manager: M,
     ctx: &Context,
     args: Vec<RedisString>,
@@ -2249,95 +2253,68 @@ pub fn json_bool_toggle_command_impl<M: Manager>(
     let path = Path::new(args.next_str()?);
     let mut redis_key = manager.open_key_write(ctx, key)?;
 
-    redis_key
-        .get_value()?
-        .ok_or_else(RedisError::nonexistent_key)?;
-    let mut query = compile_readonly(path.get_path())?;
-    if let Some(steps) = query.write_steps() {
-        // Every match at one depth: toggle where the walk finds it, unless this holder
-        // leaves it to the two-phase path below (`None`). Both the legacy and the
-        // JSONPath form visit matches in this order (neither sorts its paths).
-        if let Some(results) = redis_key.bool_toggle_steps(&steps)? {
-            return if path.is_legacy() {
-                finish_multi_write(
-                    manager,
-                    &mut redis_key,
-                    ctx,
-                    "json.toggle",
-                    results,
-                    Some("not a bool"),
-                    |b: bool| RedisValue::from(b.to_string()),
-                )
-            } else {
-                finish_multi_write(
-                    manager,
-                    &mut redis_key,
-                    ctx,
-                    "json.toggle",
-                    results,
-                    None,
-                    |b: bool| RedisValue::Integer(b.into()),
-                )
-            };
-        }
+    let (key, current) = redis_key.get_value_with_key()?;
+    let doc = current.ok_or_else(RedisError::nonexistent_key)?;
+    if path == JSON_ROOT_PATH {
+        let result = if let Some(value) = doc.get_bool() {
+            crate::schema::validate_document(ctx, key.as_slice(), &ijson::IValue::from(!value))?;
+            Some(redis_key.bool_toggle(Vec::new())?)
+        } else {
+            None
+        };
+        return finish_toggle(manager, &mut redis_key, ctx, path.is_legacy(), vec![result]);
     }
 
-    if path.is_legacy() {
-        json_bool_toggle_legacy(manager, &mut redis_key, ctx, query)
+    let prepared = crate::schema::validate_toggle(ctx, key.as_slice(), doc, || {
+        Ok(prepare_toggle(compile_readonly(path.get_path())?, doc))
+    })?;
+    let paths = if let Some(paths) = prepared {
+        paths
     } else {
-        json_bool_toggle_impl(manager, &mut redis_key, ctx, query)
-    }
-}
-
-fn json_bool_toggle_impl<M: Manager>(
-    manager: M,
-    redis_key: &mut M::WriteHolder,
-    ctx: &Context,
-    query: Query,
-) -> RedisResult {
-    let root = redis_key
-        .get_value()?
-        .ok_or_else(RedisError::nonexistent_key)?;
-    let paths = find_all_paths_compiled(query, root, |v| v.get_type() == SelectValueType::Bool);
-    let mut res = vec![];
-    let mut need_notify = false;
-    for p in paths {
-        res.push(match p {
-            Some(p) => {
-                need_notify = true;
-                RedisValue::Integer((redis_key.bool_toggle(p)?).into())
+        let mut query = compile_readonly(path.get_path())?;
+        if let Some(steps) = query.write_steps() {
+            if let Some(results) = redis_key.bool_toggle_steps(&steps)? {
+                return finish_toggle(manager, &mut redis_key, ctx, path.is_legacy(), results);
             }
-            None => RedisValue::Null,
-        });
-    }
-    if need_notify {
-        redis_key.notify_keyspace_event(ctx, "json.toggle")?;
-        manager.apply_changes(ctx);
-    }
-    Ok(res.into())
+        }
+        let doc = redis_key
+            .get_value()?
+            .ok_or_else(RedisError::nonexistent_key)?;
+        prepare_toggle(query, doc)
+    };
+    let results = paths
+        .into_iter()
+        .map(|target| {
+            target
+                .map(|(update, _)| redis_key.bool_toggle(update.into_path().to_string_path()))
+                .transpose()
+        })
+        .collect::<RedisResult<_>>()?;
+    finish_toggle(manager, &mut redis_key, ctx, path.is_legacy(), results)
 }
 
-fn json_bool_toggle_legacy<M: Manager>(
+fn finish_toggle<M: Manager>(
     manager: M,
     redis_key: &mut M::WriteHolder,
     ctx: &Context,
-    query: Query,
+    legacy: bool,
+    results: Vec<Option<bool>>,
 ) -> RedisResult {
-    let root = redis_key
-        .get_value()?
-        .ok_or_else(RedisError::nonexistent_key)?;
-    let paths = find_paths_compiled(query, root, |v| v.get_type() == SelectValueType::Bool);
-    if !paths.is_empty() {
-        let mut res = false;
-        for p in paths {
-            res = redis_key.bool_toggle(p)?;
-        }
-        redis_key.notify_keyspace_event(ctx, "json.toggle")?;
-        manager.apply_changes(ctx);
-        Ok(res.to_string().into())
-    } else {
-        Err(err_invalid_path_or("not a bool"))
-    }
+    finish_multi_write(
+        manager,
+        redis_key,
+        ctx,
+        "json.toggle",
+        results,
+        legacy.then_some("not a bool"),
+        |b| {
+            if legacy {
+                RedisValue::from(b.to_string())
+            } else {
+                RedisValue::Integer(b.into())
+            }
+        },
+    )
 }
 
 ///
@@ -3426,7 +3403,9 @@ fn json_arr_pop_impl<M: Manager>(
     let root = redis_key
         .get_value()?
         .ok_or_else(RedisError::nonexistent_key)?;
-    let paths = find_all_paths_compiled(query, root, |v| v.get_type() == SelectValueType::Array);
+    let paths = find_all_paths_compiled(query, root, |v, path| {
+        (v.get_type() == SelectValueType::Array).then(|| path.to_string_path())
+    });
     let mut res = vec![RedisValue::Null; paths.len()];
     let mut need_notify = false;
 
@@ -3584,7 +3563,9 @@ fn json_arr_trim_impl<M: Manager>(
     let root = redis_key
         .get_value()?
         .ok_or_else(RedisError::nonexistent_key)?;
-    let paths = find_all_paths_compiled(query, root, |v| v.get_type() == SelectValueType::Array);
+    let paths = find_all_paths_compiled(query, root, |v, path| {
+        (v.get_type() == SelectValueType::Array).then(|| path.to_string_path())
+    });
     let mut res = vec![RedisValue::Null; paths.len()];
     let mut need_notify = false;
 

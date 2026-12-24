@@ -19,7 +19,7 @@ mod value;
 use std::{borrow::Borrow, collections::HashMap, sync::Arc};
 
 use crate::auto_create::PreparedChanges;
-use crate::write_plan::{Change, TypedUpdate};
+use crate::write_plan::{Change, ToggleTargets, TypedUpdate};
 use ijson::IValue;
 use itertools::Itertools;
 use json_path::json_path::PTrackerElement;
@@ -469,6 +469,31 @@ pub(crate) fn validate_delete<O>(
     })
 }
 
+pub(crate) fn validate_toggle(
+    ctx: &Context,
+    key: &[u8],
+    document: &IValue,
+    prepare: impl FnOnce() -> RedisResult<ToggleTargets>,
+) -> RedisResult<Option<ToggleTargets>> {
+    let mut prepared = None;
+    let values = [IValue::from(false), IValue::from(true)];
+    validate_changes(ctx, key, document, || {
+        let paths = prepared.insert(prepare()?);
+        // Keep writes and replies in match order. An even number of toggles
+        // on the same path leaves its original value in the validated document.
+        let mut targets: SmallVec<[_; 4]> = paths.iter().flatten().collect();
+        targets.sort_unstable_by_key(|(update, _)| update.path());
+        Ok(targets
+            .into_iter()
+            .dedup_by_with_count(|a, b| a.0.path() == b.0.path())
+            .map(|(count, (update, original))| {
+                let result = if count % 2 == 0 { *original } else { !original };
+                (update, Some(&values[result as usize]))
+            }))
+    })?;
+    Ok(prepared)
+}
+
 // Defer preparation until a binding matches, then validate one view of all changes.
 fn validate_changes<'a, I>(
     ctx: &Context,
@@ -505,7 +530,7 @@ where
             // Mutation order can interleave distinct numeric keys like "1" and "01".
             sorted.sort_unstable_by_key(|(update, _)| update.path());
         }
-        // Keep binding deduplication (and its allocation) limited to multi-target SET.
+        // Keep binding deduplication limited to multi-target writes with values.
         if sorted.len() == 1 || matches!(sorted[0].0, TypedUpdate::Remove { .. }) {
             return bindings.try_for_each(|binding| validate_binding(binding, document, &sorted));
         }
