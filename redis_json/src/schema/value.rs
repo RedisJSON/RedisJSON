@@ -10,8 +10,9 @@
 use super::Change;
 use std::borrow::Cow;
 
+use crate::key_value::KeyValue;
 use ijson::IValue;
-use json_path::json_path::PTrackerElement;
+use json_path::json_path::{PTracker, PTrackerElement};
 use json_path::select_value::{SelectValue, SelectValueType as Kind, ValueRef};
 use jsonschema::{
     json::{Array, Json, Node, NodeIdentity, Object},
@@ -79,6 +80,23 @@ impl<'a> NodeRef<'a> {
             value,
         });
         self
+    }
+
+    /// Resolve a validator's relative JSON Pointer against the same view it checked.
+    pub(super) fn error_path(mut self, base: &[PTrackerElement], pointer: &str) -> String {
+        use PTrackerElement::{Index, Key};
+        let mut elements = base.to_vec();
+        for token in pointer.split('/').skip(1) {
+            let step = match token.parse() {
+                Ok(index) if self.as_array().is_some() => Index(index),
+                _ => Key(token.replace("~1", "/").replace("~0", "~")),
+            };
+            let child = self.child(&step);
+            elements.push(step);
+            let Some(child) = child else { break };
+            self = child;
+        }
+        KeyValue::<IValue>::format_path(&PTracker { elements })
     }
 
     pub(super) fn child(&self, step: &PTrackerElement) -> Option<Self> {
