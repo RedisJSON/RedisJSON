@@ -7,6 +7,9 @@
  * GNU Affero General Public License v3 (AGPLv3).
  */
 
+// MOD-13942: Only tests use the engine until the schema commands are wired up.
+#![cfg_attr(not(test), expect(dead_code))]
+
 //! Compiled Draft 2020-12 checks for RedisJSON values. Policy and path selection
 //! belong to the caller, which knows the proposed edit and its document path.
 

@@ -67,8 +67,6 @@ pub use rdb_persistence::{
     DEFAULT_RDB_DICTIONARY_MAX_MEMORY_PERCENT, RDB_DICTIONARY_MAX_MEMORY_PERCENT,
 };
 pub mod redisjson;
-// MOD-13942: The command layer will consume this internal engine.
-#[cfg_attr(not(test), allow(dead_code))]
 mod schema;
 
 #[doc(hidden)]
