@@ -8,7 +8,9 @@
  */
 
 use super::{DefinitionError, Schema, SchemaValue};
+use lazy_static::lazy_static;
 use radix_trie::Trie;
+use redis_module::{raw, Context, RedisGILGuard};
 use std::{collections::HashMap, rc::Rc};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -48,11 +50,31 @@ pub(crate) struct SchemaRegistry<V: SchemaValue> {
     databases: HashMap<i32, Database<V>>,
 }
 
-#[derive(Debug)]
+lazy_static! {
+    static ref REGISTRY: RedisGILGuard<SchemaRegistry<ijson::IValue>> = RedisGILGuard::default();
+}
+
+/// Run a registry operation in the calling client's database. Release the
+/// guard before calling back into Redis or returning a command reply.
+pub(crate) fn with_registry<T>(
+    ctx: &Context,
+    op: impl FnOnce(&mut SchemaRegistry<ijson::IValue>, i32) -> T,
+) -> T {
+    // SAFETY: Redis initializes this API before invoking commands and the
+    // command context remains valid throughout the call.
+    let db =
+        unsafe { raw::RedisModule_GetSelectedDb.expect("the module API is initialized")(ctx.ctx) };
+    op(&mut REGISTRY.lock(ctx), db)
+}
+
+#[derive(Debug, thiserror::Error)]
 pub(crate) enum RegistryError {
+    #[error("Schema already exists")]
     AlreadyExists,
+    #[error("Schema not found")]
     NotFound,
-    Definition(DefinitionError),
+    #[error(transparent)]
+    Definition(#[from] DefinitionError),
 }
 
 impl<V: SchemaValue> SchemaEntry<V> {
@@ -125,7 +147,7 @@ impl<V: SchemaValue> SchemaRegistry<V> {
             return Err(RegistryError::AlreadyExists);
         }
 
-        let compiled = Schema::compile(definition).map_err(RegistryError::Definition)?;
+        let compiled = Schema::compile(definition)?;
         let name: Box<str> = name.into();
         let mut entry = SchemaEntry {
             definition: definition.into(),
@@ -210,6 +232,7 @@ impl<V: SchemaValue> SchemaRegistry<V> {
 #[cfg(test)]
 mod tests {
     use super::{ValidationPolicy::*, *};
+    use redis_module::RedisError;
 
     type SchemaRegistry = super::SchemaRegistry<ijson::IValue>;
 
@@ -392,5 +415,70 @@ mod tests {
         let (_, schema, policy) = registry.matching_schemas(1, b"\0\xff1").next().unwrap();
         assert_eq!(policy, Always);
         assert!(schema.validate(&ijson::IValue::NULL).is_err());
+    }
+
+    #[test]
+    fn registry_is_shared_across_calls_and_uses_the_selected_db() {
+        unsafe extern "C" fn selected_db(_: *mut raw::RedisModuleCtx) -> i32 {
+            7
+        }
+
+        let ctx = Context::dummy();
+        // SAFETY: This is the only unit test using GetSelectedDb. The stub
+        // ignores the dummy context and the original hook is restored below.
+        let previous = unsafe {
+            let previous = raw::RedisModule_GetSelectedDb;
+            raw::RedisModule_GetSelectedDb = Some(selected_db);
+            previous
+        };
+        let created = with_registry(&ctx, |registry, db| {
+            registry.create(db, "account", b"true", &[])
+        });
+        let found = with_registry(&ctx, |registry, db| {
+            (
+                db,
+                registry.get(7, "account").is_some(),
+                registry.get(0, "account").is_none(),
+            )
+        });
+        let removed = with_registry(&ctx, |registry, db| registry.delete(db, "account"));
+        // SAFETY: Restore the original hook before checking the results.
+        unsafe { raw::RedisModule_GetSelectedDb = previous };
+        created.unwrap();
+        assert_eq!(found, (7, true, true));
+        removed.unwrap();
+    }
+
+    #[test]
+    fn registry_errors_are_redis_errors() {
+        let mut registry = SchemaRegistry::default();
+        let mut create = |definition: &[u8]| -> Result<(), RedisError> {
+            registry.create(0, "account", definition, &[])?;
+            Ok(())
+        };
+        for (definition, message) in [
+            ("{", "ERR Invalid schema JSON:"),
+            (
+                r#"{"unknown":true}"#,
+                "ERR Unsupported schema keyword at #/unknown",
+            ),
+            (
+                r#"{"$schema":"other"}"#,
+                "ERR Unsupported schema dialect at #/$schema",
+            ),
+            (r#"{"type":"unknown"}"#, "ERR Invalid schema at #/type:"),
+        ] {
+            let err = create(definition.as_bytes()).unwrap_err().to_string();
+            assert!(err.starts_with(message), "{err}");
+        }
+        create(b"true").unwrap();
+        assert_eq!(
+            create(b"true").unwrap_err().to_string(),
+            "ERR Schema already exists"
+        );
+        assert_eq!(
+            RedisError::from(RegistryError::NotFound).to_string(),
+            "ERR Schema not found"
+        );
     }
 }
