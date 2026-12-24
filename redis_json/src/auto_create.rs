@@ -259,11 +259,15 @@ pub(crate) fn prepare_set_with<M: Manager>(
         value,
         replace,
         capture_destinations,
-        (!capture_destinations && option != SetOptions::MergeExisting).then_some(&mut inserts),
+        (option != SetOptions::MergeExisting).then_some(&mut inserts),
         |target| {
             has_existing_targets |= target.value_type.is_some();
             // Keep resolved-target positions stable, including existing NX targets.
             if let Some(destinations) = &mut destinations {
+                if target.value_type.is_none() {
+                    destinations.push(target.path);
+                    return;
+                }
                 destinations.push(target.path.clone());
             }
             if target.value_type.is_some() && option != SetOptions::NotExists {
@@ -355,11 +359,11 @@ pub(crate) fn prepare_copy<M: Manager>(
     query: Query,
     value: &M::O,
     option: SetOptions,
-    source_location: Option<&PathSlice>,
+    source_location: Option<&[PTrackerElement]>,
     auto_create: bool,
-) -> RedisResult<CopyPlan<M::O>> {
+) -> RedisResult<(PreparedChanges<M::O, TypedUpdate>, Vec<PTracker>)> {
     let mut trackers = Vec::new();
-    let prepared = prepare_set_with(
+    let mut prepared = prepare_set_with(
         manager,
         doc,
         query.clone(),
@@ -375,6 +379,19 @@ pub(crate) fn prepare_copy<M: Manager>(
     {
         validate_legacy_creation_path(query, doc)?;
     }
+    // Filter self-copies after pruning overlaps so skipped parents don't restore children.
+    if let Some(source) = source_location {
+        prepared.updates.retain(|update| update.path() != source);
+    }
+    Ok((prepared, trackers))
+}
+
+pub(crate) fn build_copy_plan<V: SelectValue, O: Clone + Borrow<V>>(
+    doc: &V,
+    value: &O,
+    prepared: PreparedChanges<O, TypedUpdate>,
+    trackers: Vec<PTracker>,
+) -> RedisResult<CopyPlan<O>> {
     let mut match_order: HashMap<&PTracker, usize> = HashMap::new();
     for (index, tracker) in trackers.iter().enumerate() {
         match_order.entry(tracker).or_insert(index);
@@ -386,13 +403,10 @@ pub(crate) fn prepare_copy<M: Manager>(
         match update {
             TypedUpdate::Remove { .. } => unreachable!("COPY cannot remove a field"),
             TypedUpdate::Set(update) => {
-                // SET already pruned overlaps; skipping a parent must not restore its children.
                 let index = *match_order
                     .get(&update.path)
                     .ok_or_else(err_copy_target_not_found)?;
-                let is_source =
-                    source_location.is_some_and(|source| update.path.to_string_path() == source);
-                if !is_source && seen.insert(index) {
+                if seen.insert(index) {
                     replacement_indices.push(index);
                 }
             }
@@ -412,7 +426,7 @@ pub(crate) fn prepare_copy<M: Manager>(
                 if !seen.insert(index) {
                     continue;
                 }
-                check_depth::<M::V>(value.borrow(), parent_path.len() + 1)?;
+                check_depth::<V>(value.borrow(), parent_path.len() + 1)?;
                 additions.push(Addition {
                     destination_indices: vec![index],
                     parent: parent_path,
@@ -427,7 +441,7 @@ pub(crate) fn prepare_copy<M: Manager>(
         .map(|&index| trackers[index].elements.len())
         .max()
     {
-        check_depth::<M::V>(value.borrow(), max_depth)?;
+        check_depth::<V>(value.borrow(), max_depth)?;
     }
     let creations: Vec<_> = additions
         .into_iter()
@@ -802,9 +816,12 @@ fn group_creations<'a, V: SelectValue>(
             let index = groups.len();
             siblings.push(index);
             if let Some(inserts) = inserts.as_deref_mut() {
-                let target = &mut targets[target_index];
+                let path = &mut targets[target_index].path;
+                // COPY needs the full destination for replies. Reuse its existing path
+                // copy here, before take_branch consumes the insertion path.
+                let mut copy = capture_destinations.then(|| path.clone());
                 inserts.push(TypedUpdate::Add(TypedAddUpdateInfo::take_branch(
-                    &mut target.path,
+                    copy.as_mut().unwrap_or(path),
                     parent.len(),
                     insert_len,
                 )));
@@ -1447,10 +1464,10 @@ mod tests {
         path: &str,
         value: &IValue,
         option: SetOptions,
-        source: Option<&[String]>,
+        source: Option<&[PTrackerElement]>,
         auto_create: bool,
     ) -> RedisResult<CopyPlan<IValue>> {
-        prepare_copy(
+        let (prepared, trackers) = prepare_copy(
             &manager(),
             root,
             compile(path)?,
@@ -1458,7 +1475,8 @@ mod tests {
             option,
             source,
             auto_create,
-        )
+        )?;
+        build_copy_plan(root, value, prepared, trackers)
     }
 
     fn concrete(parts: &[&str]) -> Vec<String> {
@@ -1765,7 +1783,7 @@ mod tests {
     #[test]
     fn copy_plan_skips_self_after_set_pruning_and_removes_duplicates() {
         let root = doc(r#"{"a":{"child":1,"x":2},"b":2}"#);
-        let source = concrete(&["a"]);
+        let source = [PTrackerElement::Key("a".into())];
         for auto_create in [false, true] {
             let plan = copy_plan(
                 &root,
@@ -1788,7 +1806,7 @@ mod tests {
             .unwrap();
             assert_eq!(
                 indexed_paths(&plan.trackers, &plan.replacement_indices),
-                vec![source.clone()]
+                vec![concrete(&["a"])]
             );
             let plan = copy_plan(
                 &root,
@@ -2030,7 +2048,10 @@ mod tests {
             vec![concrete(&["a", "a"])]
         );
         assert!(plan.creations.is_empty());
-        let source = concrete(&["a", "a"]);
+        let source = [
+            PTrackerElement::Key("a".into()),
+            PTrackerElement::Key("a".into()),
+        ];
         let plan = copy_plan(
             &root,
             "$..a.a",

@@ -454,6 +454,19 @@ pub(crate) fn validate_set<O: Borrow<IValue>>(
     })
 }
 
+pub(crate) fn validate_copy<O: Borrow<IValue>>(
+    ctx: &Context,
+    key: &[u8],
+    document: &IValue,
+    prepared: &PreparedChanges<O, TypedUpdate>,
+    value: &IValue,
+) -> RedisResult<()> {
+    if matches!(prepared.updates.as_slice(), [update] if update.path().is_empty()) {
+        return validate_document(ctx, key, value);
+    }
+    validate_set(ctx, key, document, prepared, value)
+}
+
 pub(crate) fn validate_delete<O>(
     ctx: &Context,
     key: &[u8],

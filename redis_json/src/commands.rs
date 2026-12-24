@@ -8,11 +8,11 @@
  */
 
 use crate::auto_create::{
-    apply_copy, attach_creations, auto_create_enabled, cleared_value, copy_reply, has_write_target,
-    needs_creation, nest_in_objects, nothing_to_write, prepare_clear, prepare_copy, prepare_delete,
-    prepare_new_document, prepare_set, prepare_set_with, prepare_toggle, root_key_chain,
-    seed_missing_paths, seed_missing_paths_compiled, validate_legacy_creation_path,
-    validate_set_parent, PreparedChanges, Seed,
+    apply_copy, attach_creations, auto_create_enabled, build_copy_plan, cleared_value, copy_reply,
+    has_write_target, needs_creation, nest_in_objects, nothing_to_write, prepare_clear,
+    prepare_copy, prepare_delete, prepare_new_document, prepare_set, prepare_set_with,
+    prepare_toggle, root_key_chain, seed_missing_paths, seed_missing_paths_compiled,
+    validate_legacy_creation_path, validate_set_parent, PreparedChanges, Seed,
 };
 use crate::defrag::defrag_info;
 use crate::formatter::ReplyFormatOptions;
@@ -516,7 +516,7 @@ fn reply_copy_map(ctx: &Context, replies: Vec<(String, RedisValue)>) -> RedisRes
     Ok(RedisValue::NoReply)
 }
 
-pub fn json_copy_command_impl<M: Manager>(
+pub fn json_copy_command_impl<M: Manager<V = ijson::IValue>>(
     manager: M,
     ctx: &Context,
     args: Vec<RedisString>,
@@ -568,14 +568,16 @@ pub fn json_copy_command_impl<M: Manager>(
         (
             manager.clone_value(&selected.res),
             // visit_once_with_paths enables path tracking for every match, including the root.
-            selected.path_tracker.unwrap().to_string_path(),
+            selected.path_tracker.unwrap().elements,
         )
     };
     let mut destination = manager.open_key_write(ctx, destination_key)?;
-    let (replies, any_written) = match destination.get_value()? {
+    let (key, current) = destination.get_value_with_key()?;
+    let (replies, any_written) = match current {
         None if option == SetOptions::AlreadyExists => return reply_copy_map(ctx, Vec::new()),
         None => {
             let doc = prepare_new_document(&manager, &destination_path, value)?;
+            crate::schema::validate_document(ctx, key.as_slice(), doc.borrow())?;
             let selected = calc_once_with_paths(destination_query, doc.borrow())
                 .into_iter()
                 .next()
@@ -596,7 +598,7 @@ pub fn json_copy_command_impl<M: Manager>(
             {
                 validate_set_parent(destination_query.clone(), doc)?;
             }
-            let plan = prepare_copy(
+            let (prepared, trackers) = prepare_copy(
                 &manager,
                 doc,
                 destination_query,
@@ -605,6 +607,8 @@ pub fn json_copy_command_impl<M: Manager>(
                 same_key.then_some(source_location.as_slice()),
                 auto_create_enabled(),
             )?;
+            crate::schema::validate_copy(ctx, key.as_slice(), doc, &prepared, value.borrow())?;
+            let plan = build_copy_plan(doc, &value, prepared, trackers)?;
             apply_copy::<M::O, M::V>(&mut destination, plan, &value)?
         }
     };
