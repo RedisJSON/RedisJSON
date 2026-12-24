@@ -790,3 +790,125 @@ def test_json_copy_survives_reload_and_copies_stay_independent():
                                     'v2': {'k': [1, 2, {'z': 's'}, 9], 'n': 1.5}})
     env.assertEqual(get(env, DST), {'t': {'k': [1, 2, {'z': 'changed'}], 'n': 1.5},
                                     't2': {'k': [1, 2, {'z': 's'}], 'n': 2.5}})
+
+
+def test_json_copy_number_only_arrays_stay_independent():
+    env = Env(decodeResponses=True)
+    # Arrays holding only numbers have a compact form: copies of them and of their
+    # elements are still separate values, and a copy into one changes only that array.
+    put(env, SRC, {'i': [1, 2, 3], 'f': [1.5, 2.5], 'big': [1, 2 ** 40], 'o': {'z': 1}})
+    put(env, DST, {'t': 0})
+    expect_copy(env, SRC, '$.i', DST, '$.t')
+    expect_copy(env, SRC, '$.f', SRC, '$.f2')
+    expect_copy(env, SRC, '$.big[1]', DST, '$.n')
+    expect_copy(env, SRC, '$.f[1]', SRC, '$.i[0]')
+    expect_copy(env, SRC, '$.o', SRC, '$.f[0]')
+    env.cmd('DEBUG', 'RELOAD')
+    env.cmd('JSON.ARRAPPEND', DST, '$.t', '"s"')
+    env.cmd('JSON.NUMINCRBY', DST, '$.t[0]', '0.5')
+    env.cmd('JSON.NUMMULTBY', DST, '$.n', 2)
+    env.cmd('JSON.ARRPOP', SRC, '$.f2')
+    env.cmd('JSON.ARRINSERT', SRC, '$.i', 0, '-1')
+    env.assertEqual(get(env, SRC), {'i': [-1, 2.5, 2, 3], 'f': [{'z': 1}, 2.5], 'big': [1, 2 ** 40],
+                                    'o': {'z': 1}, 'f2': [1.5]})
+    env.assertEqual(get(env, DST), {'t': [1.5, 2, 3, 's'], 'n': 2 ** 41})
+
+
+def test_json_copy_deep_documents():
+    env = Env(decodeResponses=True)
+    # 127 nesting levels: the deepest document JSON.SET accepts.
+    depth = 127
+    arr, obj = '{copy}:deep_arr', '{copy}:deep_obj'
+    deep_arr = '[' * depth + '1' + ']' * depth
+    deep_obj = '{"a":' * (depth - 1) + '{"leaf":1}' + '}' * (depth - 1)
+    leaf_arr, leaf_obj = '$' + '[0]' * depth, '$' + '.a' * (depth - 1) + '.leaf'
+    env.expect('JSON.SET', arr, '$', deep_arr).ok()
+    env.expect('JSON.SET', obj, '$', deep_obj).ok()
+    # The deepest documents copy whole to a key root; one level lower is over the limit.
+    for key, document, child in [(arr, deep_arr, '$[0]'), (obj, deep_obj, '$.a')]:
+        env.cmd('DEL', DST)
+        expect_copy(env, key, '$', DST, '$')
+        env.assertEqual(env.cmd('JSON.GET', DST), document)
+        env.expect('JSON.COPY', key, '$', DST, child).error().contains('recursion limit')
+        env.assertEqual(env.cmd('JSON.GET', DST), document)
+    put(env, DST, {'x': 0})
+    expect_copy(env, arr, '$[0]', DST, '$.x')
+    expect_copy(env, arr, leaf_arr, DST, '$.y')
+    expect_copy(env, obj, leaf_obj, DST, '$.z')
+    env.assertEqual(get(env, DST), {'x': json.loads(deep_arr)[0], 'y': 1, 'z': 1})
+    # Destinations at the deepest level take scalars only.
+    put(env, SRC, {'s': 'x', 'e': {}, 'l': []})
+    expect_copy(env, SRC, '$.s', obj, leaf_obj)
+    expect_copy(env, SRC, '$.s', obj, '$' + '.a' * (depth - 1) + '.new')
+    expect_copy(env, SRC, '$.s', arr, leaf_arr)
+    for key, path, source in [(obj, leaf_obj, '$.e'), (arr, leaf_arr, '$.l')]:
+        before = env.cmd('JSON.GET', key)
+        env.expect('JSON.COPY', SRC, source, key, path).error().contains('recursion limit')
+        env.assertEqual(env.cmd('JSON.GET', key), before)
+    env.assertEqual(json.loads(env.cmd('JSON.GET', obj, '$' + '.a' * (depth - 1))), [{'leaf': 'x', 'new': 'x'}])
+    # Auto-created chains stop at the same limit.
+    old_auto = env.cmd('CONFIG', 'GET', 'json-auto-create-deep-paths')[1]
+    try:
+        env.cmd('CONFIG', 'SET', 'json-auto-create-deep-paths', 'yes')
+        put(env, DST, {})
+        env.expect('JSON.COPY', SRC, '$.s', DST, '$' + '.m' * (depth + 1)).error().contains('recursion limit')
+        env.assertEqual(get(env, DST), {})
+        expect_copy(env, SRC, '$.s', DST, '$' + '.m' * depth)
+        env.assertEqual(env.cmd('JSON.GET', DST), '{"m":' * (depth - 1) + '{"m":"x"}' + '}' * (depth - 1))
+    finally:
+        env.cmd('CONFIG', 'SET', 'json-auto-create-deep-paths', old_auto)
+    # A recursive destination keeps only the outermost of nested matches.
+    env.expect('JSON.COPY', SRC, '$.s', obj, '$..a').equal(copy_response(env, [("$['a']", '"x"')]))
+    env.assertEqual(get(env, obj), {'a': 'x'})
+    # Copying a value onto its own parent removes one level.
+    env.expect('JSON.SET', arr, '$', deep_arr).ok()
+    expect_copy(env, arr, '$[0][0]', arr, '$[0]')
+    env.assertEqual(env.cmd('JSON.GET', arr), deep_arr[1:-1])
+
+
+def test_json_copy_wide_documents():
+    env = Env(decodeResponses=True)
+    n = 20000
+    last = n - 1
+    doc = {'arr': list(range(n)), 'obj': {'k%d' % i: i for i in range(n)}}
+    put(env, REF, doc)
+    # Wide values copy whole, and the copies are independent of the originals.
+    env.cmd('DEL', DST)
+    expect_copy(env, REF, '$', DST, '$')
+    env.assertEqual(get(env, DST), doc)
+    expect_copy(env, REF, '$.arr', REF, '$.arr2')
+    expect_copy(env, REF, '$.obj', REF, '$.obj2')
+    env.cmd('JSON.ARRAPPEND', REF, '$.arr2', '"s"')
+    env.cmd('JSON.DEL', REF, '$.obj2.k0')
+    env.assertEqual(get(env, REF), dict(doc, arr2=doc['arr'] + ['s'],
+                                        obj2={k: v for k, v in doc['obj'].items() if k != 'k0'}))
+    # One small value into 20k destinations, reported in document order.
+    put(env, SRC, {'s': 'x'})
+    arr = ["$['arr'][%d]" % i for i in range(n)]
+    obj = ["$['obj']['k%d']" % i for i in range(n)]
+    all_x = dict(doc, arr=['x'] * n)
+    for path, options, paths, after in [
+        ('$.arr[*]', [], arr, all_x), ('$.arr[?(@ >= 0)]', [], arr, all_x),
+        ('$.obj.*', ['XX'], obj, dict(doc, obj=dict.fromkeys(doc['obj'], 'x'))),
+        ('$..*', [], ["$['arr']", "$['obj']"], {'arr': 'x', 'obj': 'x'}),
+    ]:
+        put(env, DST, doc)
+        rows = copy_rows(env, env.cmd('JSON.COPY', SRC, '$.s', DST, path, *options))
+        env.assertEqual([p for p, _ in rows], paths, message=path)
+        env.assertTrue(all(v == '"x"' for _, v in rows), message=path)
+        env.assertEqual(get(env, DST), after, message=path)
+    # Boundary indexes and members, and filters matching the last element.
+    put(env, DST, doc)
+    for path, paths in [
+        ('$.arr[?(@ == %d)]' % last, arr[-1:]), ('$.arr[-%d]' % n, arr[:1]),
+        ('$.obj[?(@ == %d)]' % last, obj[-1:]), ('$..k%d' % (last - 1), obj[-2:-1]),
+        ('$.obj.k%d' % n, ["$['obj']['k%d']" % n]),
+    ]:
+        rows = copy_rows(env, env.cmd('JSON.COPY', SRC, '$.s', DST, path))
+        env.assertEqual([p for p, _ in rows], paths, message=path)
+    # As with JSON.SET, a filter matching nothing and an index past the end are errors.
+    env.expect('JSON.COPY', SRC, '$.s', DST, '$.arr[?(@ < 0)]').error().contains('wrong static path')
+    env.expect('JSON.COPY', SRC, '$.s', DST, '$.arr[%d]' % n).error().contains('index out of range')
+    expected = dict(doc, arr=['x'] + doc['arr'][1:last] + ['x'],
+                    obj=dict(doc['obj'], **{'k%d' % (last - 1): 'x', 'k%d' % last: 'x', 'k%d' % n: 'x'}))
+    env.assertEqual(get(env, DST), expected)
