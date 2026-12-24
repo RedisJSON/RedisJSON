@@ -23,7 +23,7 @@ use crate::manager::{
 use crate::redisjson::{Format, Path, ReplyFormat, SetOptions, JSON_ROOT_PATH};
 pub use crate::schema::commands::{
     json_schema_bind_command_impl, json_schema_create_command_impl, json_schema_del_command_impl,
-    json_schema_get_command_impl,
+    json_schema_get_command_impl, json_schema_unbind_command_impl,
 };
 use ijson::FloatType;
 use json_path::select_value::{SelectValue, SelectValueType, ValueRef};
