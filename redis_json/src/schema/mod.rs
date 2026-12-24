@@ -18,7 +18,7 @@ mod value;
 
 use std::{borrow::Borrow, collections::HashMap, sync::Arc};
 
-use crate::auto_create::PreparedSet;
+use crate::auto_create::PreparedChanges;
 use crate::write_plan::{Change, TypedUpdate};
 use ijson::IValue;
 use itertools::Itertools;
@@ -426,59 +426,117 @@ fn violation(name: &str, path: &str, error: impl std::fmt::Display) -> RedisErro
     RedisError::String(format!("ERR Schema '{name}' failed at {path}: {error}"))
 }
 
-/// Validate all JSON.SET targets against the same proposed document.
 pub(crate) fn validate_set<O: Borrow<IValue>>(
     ctx: &Context,
     key: &[u8],
     document: &IValue,
-    prepared: &PreparedSet<O, TypedUpdate>,
+    prepared: &PreparedChanges<O, TypedUpdate>,
     value: &IValue,
 ) -> RedisResult<()> {
     // Leave preparation errors and no-op replies to JSON.SET.
     let Ok(additions) = &prepared.additions else {
         return Ok(());
     };
-    if (prepared.updates.is_empty() && additions.is_empty()) || replaying(ctx) {
+    if prepared.updates.is_empty() && additions.is_empty() {
         return Ok(());
     }
     if prepared.inserts.len() != additions.len() {
         return Err(RedisError::Str("ERR incomplete JSON.SET insertion plan"));
+    }
+    validate_changes(ctx, key, document, || {
+        let updates = prepared.updates.iter().map(|u| (u, Some(value)));
+        let branches = prepared
+            .inserts
+            .iter()
+            .zip(additions)
+            .map(|(u, a)| (u, Some(a.value.borrow())));
+        Ok(updates.chain(branches))
+    })
+}
+
+pub(crate) fn validate_delete<O>(
+    ctx: &Context,
+    key: &[u8],
+    document: &IValue,
+    prepared: &mut PreparedChanges<O, TypedUpdate>,
+) -> RedisResult<()> {
+    if prepared.updates.is_empty() {
+        return Ok(());
+    }
+    validate_changes(ctx, key, document, || {
+        set_removal_lengths(document, &mut prepared.updates)?;
+        Ok(prepared.updates.iter().map(|u| (u, None)))
+    })
+}
+
+// Defer preparation until a binding matches, then validate one view of all changes.
+fn validate_changes<'a, I>(
+    ctx: &Context,
+    key: &[u8],
+    document: &IValue,
+    prepare: impl FnOnce() -> RedisResult<I>,
+) -> RedisResult<()>
+where
+    I: Iterator<Item = (&'a TypedUpdate, Option<&'a IValue>)>,
+{
+    if replaying(ctx) {
+        return Ok(());
     }
     registry::with_registry(ctx, |registry, db| {
         let mut bindings = registry.matching_schemas(db, key).peekable();
         if bindings.peek().is_none() {
             return Ok(());
         }
-        let updates = prepared.updates.iter().map(|u| (u, value));
-        let branches = prepared
-            .inserts
-            .iter()
-            .zip(additions)
-            .map(|(u, a)| (u, a.value.borrow()));
-        let mut sorted = SmallVec::<[(&TypedUpdate, Option<&IValue>); 4]>::with_capacity(
-            prepared.updates.len() + additions.len(),
-        );
-        for (update, value) in updates.chain(branches) {
+        let updates = prepare()?;
+        let mut sorted = SmallVec::<[_; 4]>::with_capacity(updates.size_hint().0);
+        for (update, value) in updates {
             if update.change().is_none() {
                 continue; // NX on an existing field.
             }
             if update.path().is_empty() {
                 return Err(RedisError::Str("ERR invalid schema change"));
             }
-            sorted.push((update, Some(value)));
+            sorted.push((update, value));
         }
         if sorted.is_empty() {
             return Ok(());
         }
-        if sorted.len() == 1 {
+        if sorted.len() > 1 {
+            // Mutation order can interleave distinct numeric keys like "1" and "01".
+            sorted.sort_unstable_by_key(|(update, _)| update.path());
+        }
+        // Keep binding deduplication (and its allocation) limited to multi-target SET.
+        if sorted.len() == 1 || matches!(sorted[0].0, TypedUpdate::Remove { .. }) {
             return bindings.try_for_each(|binding| validate_binding(binding, document, &sorted));
         }
-        // Mutation order can interleave distinct numeric keys like "1" and "01".
-        sorted.sort_unstable_by_key(|(update, _)| update.path());
         bindings
             .unique_by(|(name, _, policy)| (*name, *policy == registry::ValidationPolicy::Always))
             .try_for_each(|binding| validate_binding(binding, document, &sorted))
     })
+}
+
+/// Several deletes can shrink one container. Count only distinct, surviving targets.
+fn set_removal_lengths(document: &IValue, removals: &mut [TypedUpdate]) -> RedisResult<()> {
+    fn parent(update: &TypedUpdate) -> &[PTrackerElement] {
+        let path = update.path();
+        &path[..path.len() - 1]
+    }
+    let mut grouped: SmallVec<[_; 4]> = removals.iter_mut().collect();
+    grouped.sort_unstable_by(|a, b| parent(a).cmp(parent(b)));
+    for siblings in grouped.chunk_by_mut(|a, b| parent(a) == parent(b)) {
+        let remaining = parent(siblings[0])
+            .iter()
+            .try_fold(view(document), |node, step| node.child(step))
+            .and_then(|node| node.container_len())
+            .and_then(|len| len.checked_sub(siblings.len()))
+            .ok_or(RedisError::Str("ERR invalid JSON.DEL parent"))?;
+        for update in siblings {
+            if let TypedUpdate::Remove { final_len, .. } = update {
+                *final_len = remaining;
+            }
+        }
+    }
+    Ok(())
 }
 
 fn validate_binding(

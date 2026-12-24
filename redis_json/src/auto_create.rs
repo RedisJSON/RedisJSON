@@ -165,13 +165,24 @@ pub(crate) struct Addition<O> {
 // MSET preserves existing-target updates even if preparing new branches fails.
 pub(crate) type PreparedAdditions<O> = RedisResult<Vec<Addition<O>>>;
 
-pub(crate) struct PreparedSet<O, U = UpdateInfo> {
+pub(crate) struct PreparedChanges<O, U = UpdateInfo> {
     pub updates: Vec<U>,
     pub additions: PreparedAdditions<O>,
     /// Recorded by auto-creation traversal, including matches omitted by NX.
     pub has_existing_targets: bool,
     /// One typed path per attachment, in the same order as additions.
     pub inserts: SmallVec<[U; 1]>,
+}
+
+impl<O> PreparedChanges<O, TypedUpdate> {
+    pub(crate) fn from_updates(updates: Vec<TypedUpdate>) -> Self {
+        Self {
+            updates,
+            additions: Ok(Vec::new()),
+            has_existing_targets: false,
+            inserts: SmallVec::new(),
+        }
+    }
 }
 
 /// Prepare SET writes without mutating the document: existing-target updates
@@ -190,7 +201,7 @@ pub(crate) fn prepare_set<M: Manager>(
     query: Query,
     value: &M::O,
     option: SetOptions,
-) -> RedisResult<PreparedSet<M::O>> {
+) -> RedisResult<PreparedChanges<M::O>> {
     let prepared = prepare_set_with(
         manager,
         doc,
@@ -200,7 +211,7 @@ pub(crate) fn prepare_set<M: Manager>(
         auto_create_enabled(),
         None,
     )?;
-    Ok(PreparedSet {
+    Ok(PreparedChanges {
         updates: prepared
             .updates
             .into_iter()
@@ -223,16 +234,11 @@ pub(crate) fn prepare_set_with<M: Manager>(
     option: SetOptions,
     auto_create: bool,
     mut destinations: Option<&mut Vec<PTracker>>,
-) -> RedisResult<PreparedSet<M::O, TypedUpdate>> {
+) -> RedisResult<PreparedChanges<M::O, TypedUpdate>> {
     if !auto_create || option == SetOptions::AlreadyExists {
         // Disabled mode skips missing intermediate objects, including over-deep chains.
         let updates = KeyValue::new(doc).find_typed_paths(query, option, destinations)?;
-        return Ok(PreparedSet {
-            has_existing_targets: false,
-            inserts: SmallVec::new(),
-            updates,
-            additions: Ok(Vec::new()),
-        });
+        return Ok(PreparedChanges::from_updates(updates));
     }
     // Non-object patches replace their targets, discarding anything below them.
     let replace = option != SetOptions::NotExists
@@ -264,7 +270,7 @@ pub(crate) fn prepare_set_with<M: Manager>(
     if option != SetOptions::MergeExisting {
         prepare_typed_paths_for_updating(&mut updates);
     }
-    Ok(PreparedSet {
+    Ok(PreparedChanges {
         updates: updates
             .into_iter()
             .map(|path| TypedUpdate::Set(SetUpdateInfo { path }))

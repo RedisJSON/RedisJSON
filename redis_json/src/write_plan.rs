@@ -56,12 +56,7 @@ impl TypedAddUpdateInfo {
 pub(crate) enum TypedUpdate {
     Set(SetUpdateInfo<PTracker>),
     Add(TypedAddUpdateInfo),
-    // TODO: JSON.DEL will supply removals when it starts enforcing schemas.
-    #[cfg_attr(not(test), allow(dead_code))]
-    Remove {
-        path: PTracker,
-        final_len: usize,
-    },
+    Remove { path: PTracker, final_len: usize },
 }
 
 impl TypedUpdate {
@@ -70,6 +65,14 @@ impl TypedUpdate {
             Self::Set(update) => &update.path.elements,
             Self::Add(update) => &update.path.elements,
             Self::Remove { path, .. } => &path.elements,
+        }
+    }
+
+    pub(crate) fn into_path(self) -> PTracker {
+        match self {
+            Self::Set(update) => update.path,
+            Self::Add(update) => update.path,
+            Self::Remove { path, .. } => path,
         }
     }
 

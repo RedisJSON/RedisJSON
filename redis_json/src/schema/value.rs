@@ -72,6 +72,19 @@ impl<'a> ContainerRef<'a> {
         })
     }
 
+    fn final_len(&self) -> usize {
+        for (update, _) in self.1 {
+            if update.path().len() == self.2 + 1 {
+                if let Some(Change::Insert { final_len } | Change::Remove { final_len }) =
+                    update.change()
+                {
+                    return final_len;
+                }
+            }
+        }
+        SelectValue::len(self.0).expect("container node")
+    }
+
     fn inserted(&self) -> impl Iterator<Item = (&'a str, NodeRef<'a>)> + 'a {
         let Self(_, updates, depth) = *self;
         updates.iter().filter_map(move |&(update, value)| {
@@ -91,6 +104,10 @@ pub(super) fn view(v: &IValue) -> NodeRef<'_> {
 }
 
 impl<'a> NodeRef<'a> {
+    pub(super) fn container_len(&self) -> Option<usize> {
+        SelectValue::len(&*self.0)
+    }
+
     pub(super) fn with_updates(mut self, updates: Updates<'a>) -> Self {
         self.1 = updates;
         self
@@ -118,7 +135,13 @@ impl<'a> NodeRef<'a> {
                 Ok(index) if self.as_array().is_some() => Index(index),
                 _ => Key(token.replace("~1", "/").replace("~0", "~")),
             };
-            let child = self.child(&step);
+            // Validator pointers use post-delete indices, while edit paths refer to the original array.
+            let child = match (&step, self.1.first()) {
+                (Index(index), Some((TypedUpdate::Remove { .. }, _))) => self
+                    .as_array()
+                    .and_then(|array| array.elements().nth(*index)),
+                _ => self.child(&step),
+            };
             elements.push(step);
             let Some(child) = child else { break };
             self = child;
@@ -248,16 +271,7 @@ impl<'a> Object<'a, Model> for ContainerRef<'a> {
     type MemberName = &'a str;
     type MembersIter = Box<dyn Iterator<Item = (&'a str, NodeRef<'a>)> + 'a>;
     fn len(&self) -> usize {
-        for (update, _) in self.1 {
-            if update.path().len() == self.2 + 1 {
-                if let Some(Change::Insert { final_len } | Change::Remove { final_len }) =
-                    update.change()
-                {
-                    return final_len;
-                }
-            }
-        }
-        SelectValue::len(self.0).expect("object node")
+        self.final_len()
     }
 
     fn get(&self, key: &String) -> Option<NodeRef<'a>> {
@@ -280,7 +294,11 @@ impl<'a> Array<'a, Model> for ContainerRef<'a> {
     type Node = NodeRef<'a>;
     type ElementsIter = Box<dyn Iterator<Item = NodeRef<'a>> + 'a>;
     fn len(&self) -> usize {
-        SelectValue::len(self.0).expect("container node")
+        // SET only replaces array elements and never changes the array length.
+        if matches!(self.1.first(), Some((TypedUpdate::Remove { .. }, _))) {
+            return self.final_len();
+        }
+        SelectValue::len(self.0).expect("array node")
     }
 
     fn elements(&self) -> Self::ElementsIter {
