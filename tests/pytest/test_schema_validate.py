@@ -1,0 +1,52 @@
+import json
+from common import *
+
+
+def test_schema_validate_all_matching_schemas(env):
+    key = 'user:vip:1'
+    env.expect('JSON.SET', key, '$', '{"age":15,"name":42}').ok()
+    env.expect('JSON.SCHEMA.VALIDATE', key).equal([])
+    schema = '{"properties":{"age":{"minimum":18},"name":{"type":"string"}}}'
+    env.expect('JSON.SCHEMA.CREATE', 'profile', schema, 'PREFIX', 1, 'user:').ok()
+    env.expect('JSON.SCHEMA.BIND', 'profile', 'PREFIX', 1, 'user:vip:', 'POLICY', 'ALWAYS').ok()
+    env.expect('JSON.SCHEMA.CREATE', 'vip', '{"required":["id"]}', 'PREFIX', 1, 'user:vip:').ok()
+    env.expect('JSON.SCHEMA.CREATE', 'other', 'false', 'PREFIX', 1, 'item:').ok()
+
+    errors = env.cmd('JSON.SCHEMA.VALIDATE', key)
+    env.assertEqual(sorted((name, path) for name, path, message in errors),
+                    [('profile', "$['age']"), ('profile', "$['name']"), ('vip', '$')])
+    env.assertTrue(all(message for _, _, message in errors))
+    env.expect('JSON.GET', key).equal('{"age":15,"name":42}')
+    env.expect('JSON.SET', key, '$', '{"age":18,"name":"Sam","id":1}').ok()
+    env.expect('JSON.SCHEMA.VALIDATE', key).equal([])
+
+
+def test_schema_validate_paths(env):
+    schema = '{"properties":{"0":{"properties":{"a/b~":{"items":{"minimum":1}}}}}}'
+    env.expect('JSON.SCHEMA.CREATE', 'nested', schema, 'PREFIX', 1, 'doc:', 'POLICY', 'ALWAYS').ok()
+    env.expect('JSON.SET', 'doc:1', '$', '{"0":{"a/b~":[1,0]}}').ok()
+    errors = env.cmd('JSON.SCHEMA.VALIDATE', 'doc:1')
+    paths = json.loads(env.cmd('JSON.PATH', 'doc:1', '$["0"]["a/b~"][1]'))
+    env.assertEqual([row[1] for row in errors], paths)
+    env.assertEqual([row[:2] for row in errors], [['nested', "$['0']['a/b~'][1]"]])
+
+
+def test_schema_validate_errors(env):
+    env.expect('JSON.SCHEMA.VALIDATE').error().contains('wrong number of arguments')
+    env.expect('JSON.SCHEMA.VALIDATE', 'KEY', 'user:1').error().contains('wrong number of arguments')
+    env.expect('JSON.SCHEMA.VALIDATE', 'missing').error().contains("doesn't exist")
+    env.expect('SET', 'plain', 'text').true()
+    env.expect('JSON.SCHEMA.VALIDATE', 'plain').error().contains('wrong Redis type')
+
+
+def test_schema_validate_database_isolation(env):
+    env.skipOnCluster()
+    env.expect('JSON.SCHEMA.CREATE', 'local', 'false', 'PREFIX', 1, 'user:').ok()
+    env.expect('JSON.SET', 'user:1', '$', 'null').ok()
+    env.assertEqual(len(env.cmd('JSON.SCHEMA.VALIDATE', 'user:1')), 1)
+    try:
+        env.expect('SELECT', 1).true()
+        env.expect('JSON.SET', 'user:1', '$', 'null').ok()
+        env.expect('JSON.SCHEMA.VALIDATE', 'user:1').equal([])
+    finally:
+        env.expect('SELECT', 0).true()

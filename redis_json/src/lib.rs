@@ -47,8 +47,9 @@ use crate::commands::{
     json_obj_keys_command_impl, json_obj_len_command_impl, json_path_command_impl,
     json_resp_command_impl, json_schema_bind_command_impl, json_schema_binds_command_impl,
     json_schema_create_command_impl, json_schema_del_command_impl, json_schema_get_command_impl,
-    json_schema_list_command_impl, json_schema_unbind_command_impl, json_set_command_impl,
-    json_str_append_command_impl, json_str_len_command_impl, json_type_command_impl,
+    json_schema_list_command_impl, json_schema_unbind_command_impl,
+    json_schema_validate_command_impl, json_set_command_impl, json_str_append_command_impl,
+    json_str_len_command_impl, json_type_command_impl,
 };
 use crate::redisjson::Format;
 
@@ -249,6 +250,12 @@ macro_rules! redis_json_module_create {
         json_schema_unbind_command!(
             pub fn json_schema_unbind(ctx: &Context, args: Vec<RedisString>) -> RedisResult {
                 json_command!(json_schema_unbind_command_impl)(ctx, args)
+            }
+        );
+
+        json_schema_validate_command!(
+            pub fn json_schema_validate(ctx: &Context, args: Vec<RedisString>) -> RedisResult {
+                json_command!(json_schema_validate_command_impl)(ctx, args)
             }
         );
 
