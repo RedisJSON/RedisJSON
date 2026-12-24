@@ -123,6 +123,21 @@ def test_schema_set_insert_field_auto_create():
     _check_field_insert(env)
 
 
+def test_schema_set_counts_distinct_new_fields_per_parent():
+    env = Env(moduleArgs='json-auto-create-deep-paths yes', noDefaultModuleArgs=True)
+    schema = '{"properties":{"a":{"maxProperties":1}}}'
+    for policy in ('ALWAYS', 'MODIFIED_ONLY'):
+        key = policy + ':siblings'
+        env.expect('JSON.SCHEMA.CREATE', policy, schema, 'PREFIX', 1, policy + ':', 'POLICY', policy).ok()
+        env.expect('JSON.SET', key, '$', '{"a":{}}').ok()
+        # The recursive matches add both a.b and a.a.b under the existing a.
+        env.expect('JSON.SET', key, '$..a.b', '5').error().contains("failed at $['a']:")
+        env.expect('JSON.GET', key).equal('{"a":{}}')
+        # Both matches share the same new field a.a.
+        env.expect('JSON.SET', key, '$..a.a.b', '5').ok()
+        env.expect('JSON.OBJLEN', key, '$.a').equal([1])
+
+
 def test_schema_set_insert_unrelated_field(env):
     for key in ('user:1', 'admin:1'):
         env.expect('JSON.SET', key, '$', '{"age":15}').ok()

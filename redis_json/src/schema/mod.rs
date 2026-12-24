@@ -7,11 +7,7 @@
  * GNU Affero General Public License v3 (AGPLv3).
  */
 
-// MOD-13942: Only tests use the engine until the schema commands are wired up.
-#![cfg_attr(not(test), expect(dead_code))]
-
-//! Compiled Draft 2020-12 checks for RedisJSON values. Policy and path selection
-//! belong to the caller, which knows the proposed edit and its document path.
+//! Compiled Draft 2020-12 checks for RedisJSON documents and prepared writes.
 
 pub(crate) mod commands;
 mod refs;
@@ -20,9 +16,10 @@ mod registry;
 mod tests;
 mod value;
 
-use std::{collections::HashMap, sync::Arc};
+use std::{borrow::Borrow, collections::HashMap, sync::Arc};
 
-use crate::manager::TypedUpdate;
+use crate::auto_create::PreparedSet;
+use crate::write_plan::{Change, TypedUpdate};
 use ijson::IValue;
 use itertools::Itertools;
 use json_path::json_path::PTrackerElement;
@@ -142,14 +139,6 @@ impl Dependencies {
         fields.dedup();
         Some(Self::Fields(fields.into_iter().map(Box::from).collect()))
     }
-}
-
-/// The final length is the parent container's size after the proposed change.
-#[derive(Clone, Copy)]
-pub(crate) enum Change {
-    Replace,
-    Insert { final_len: usize },
-    Remove { final_len: usize },
 }
 
 struct LocalRules {
@@ -438,23 +427,38 @@ fn violation(name: &str, path: &str, error: impl std::fmt::Display) -> RedisErro
 }
 
 /// Validate all JSON.SET targets against the same proposed document.
-pub(crate) fn validate_change<'a>(
+pub(crate) fn validate_set<O: Borrow<IValue>>(
     ctx: &Context,
     key: &[u8],
     document: &IValue,
-    updates: impl Iterator<Item = (&'a TypedUpdate, &'a IValue)>,
+    prepared: &PreparedSet<O, TypedUpdate>,
+    value: &IValue,
 ) -> RedisResult<()> {
-    if updates.size_hint().1 == Some(0) || replaying(ctx) {
+    // Leave preparation errors and no-op replies to JSON.SET.
+    let Ok(additions) = &prepared.additions else {
         return Ok(());
+    };
+    if (prepared.updates.is_empty() && additions.is_empty()) || replaying(ctx) {
+        return Ok(());
+    }
+    if prepared.inserts.len() != additions.len() {
+        return Err(RedisError::Str("ERR incomplete JSON.SET insertion plan"));
     }
     registry::with_registry(ctx, |registry, db| {
         let mut bindings = registry.matching_schemas(db, key).peekable();
         if bindings.peek().is_none() {
             return Ok(());
         }
-        let mut sorted =
-            SmallVec::<[(&TypedUpdate, Option<&IValue>); 4]>::with_capacity(updates.size_hint().0);
-        for (update, value) in updates {
+        let updates = prepared.updates.iter().map(|u| (u, value));
+        let branches = prepared
+            .inserts
+            .iter()
+            .zip(additions)
+            .map(|(u, a)| (u, a.value.borrow()));
+        let mut sorted = SmallVec::<[(&TypedUpdate, Option<&IValue>); 4]>::with_capacity(
+            prepared.updates.len() + additions.len(),
+        );
+        for (update, value) in updates.chain(branches) {
             if update.change().is_none() {
                 continue; // NX on an existing field.
             }

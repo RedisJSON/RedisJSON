@@ -10,10 +10,7 @@
 pub use ijson::FloatType;
 use json_path::json_path::WriteStep;
 use json_path::select_value::SelectValue;
-use json_path::{
-    compile,
-    json_path::{PTracker, PTrackerElement, Query, UserPathTracker},
-};
+use json_path::{compile, json_path::Query};
 use redis_module::key::KeyFlags;
 use serde_json::Number;
 use std::borrow::Borrow;
@@ -22,7 +19,6 @@ use redis_module::raw::RedisModuleKey;
 use redis_module::RedisError;
 use redis_module::{Context, RedisResult, RedisString};
 
-use crate::schema::Change;
 use crate::Format;
 
 pub struct SetUpdateInfo<P = Vec<String>> {
@@ -37,67 +33,6 @@ pub struct AddUpdateInfo<P = Vec<String>> {
 pub enum UpdateInfo<P = Vec<String>> {
     SUI(SetUpdateInfo<P>),
     AUI(AddUpdateInfo<P>),
-}
-
-/// Keep the final field in the typed path until validation has finished.
-pub(crate) struct TypedAddUpdateInfo {
-    pub path: PTracker,
-    pub final_len: Option<std::num::NonZeroUsize>,
-}
-
-impl TypedAddUpdateInfo {
-    pub(crate) fn into_concrete(mut self) -> AddUpdateInfo {
-        let Some(PTrackerElement::Key(key)) = self.path.elements.pop() else {
-            unreachable!("an object addition always ends in a field name");
-        };
-        AddUpdateInfo {
-            path: self.path.to_string_path(),
-            key,
-        }
-    }
-}
-
-pub(crate) enum TypedUpdate {
-    Set(SetUpdateInfo<PTracker>),
-    Add(TypedAddUpdateInfo),
-    // TODO: JSON.DEL will supply removals when it starts enforcing schemas.
-    #[cfg_attr(not(test), allow(dead_code))]
-    Remove {
-        path: PTracker,
-        final_len: usize,
-    },
-}
-
-impl TypedUpdate {
-    pub(crate) fn path(&self) -> &[PTrackerElement] {
-        match self {
-            Self::Set(update) => &update.path.elements,
-            Self::Add(update) => &update.path.elements,
-            Self::Remove { path, .. } => &path.elements,
-        }
-    }
-
-    pub(crate) fn change(&self) -> Option<Change> {
-        match self {
-            Self::Set(_) => Some(Change::Replace),
-            Self::Remove { final_len, .. } => Some(Change::Remove {
-                final_len: *final_len,
-            }),
-            Self::Add(update) => Some(Change::Insert {
-                final_len: update.final_len?.get(),
-            }),
-        }
-    }
-
-    pub(crate) fn into_concrete(self) -> UpdateInfo {
-        match self {
-            Self::Set(update) => UpdateInfo::SUI(SetUpdateInfo {
-                path: update.path.to_string_path(),
-            }),
-            Self::Add(update) => UpdateInfo::AUI(update.into_concrete()),
-            Self::Remove { .. } => unreachable!("SET cannot remove a field"),
-        }
-    }
 }
 
 /// The arithmetic of JSON.NUMINCRBY, JSON.NUMMULTBY and JSON.NUMPOWBY.

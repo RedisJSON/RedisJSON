@@ -18,7 +18,7 @@ use crate::formatter::ReplyFormatOptions;
 use crate::key_value::KeyValue;
 use crate::manager::{
     compile_readonly, err_invalid_path, err_invalid_path_or, err_projection_readonly, Manager,
-    NumOp, ReadHolder, TypedUpdate, UpdateInfo, WriteHolder, ERR_RECURSION_LIMIT_EXCEEDED,
+    NumOp, ReadHolder, UpdateInfo, WriteHolder, ERR_RECURSION_LIMIT_EXCEEDED,
 };
 use crate::redisjson::{Format, Path, ReplyFormat, SetOptions, JSON_ROOT_PATH};
 pub use crate::schema::commands::{
@@ -26,6 +26,7 @@ pub use crate::schema::commands::{
     json_schema_del_command_impl, json_schema_get_command_impl, json_schema_list_command_impl,
     json_schema_unbind_command_impl, json_schema_validate_command_impl,
 };
+use crate::write_plan::TypedUpdate;
 use ijson::FloatType;
 use json_path::select_value::{SelectValue, SelectValueType, ValueRef};
 use redis_module::{Context, RedisValue};
@@ -797,12 +798,7 @@ pub fn json_set_command_impl<M: Manager<V = ijson::IValue>>(
                 }
             } else {
                 let query = compile(path.get_path())?;
-                let PreparedSet {
-                    updates: update_info,
-                    additions,
-                    has_existing_targets,
-                    inserts,
-                } = prepare_set_with(
+                let prepared = prepare_set_with(
                     &manager,
                     doc,
                     query.clone(),
@@ -811,22 +807,13 @@ pub fn json_set_command_impl<M: Manager<V = ijson::IValue>>(
                     auto_create_enabled(),
                     None,
                 )?;
-                if let Ok(created) = &additions {
-                    if inserts.len() != created.len() {
-                        return Err(RedisError::Str("ERR incomplete JSON.SET insertion plan"));
-                    }
-                    let updates = update_info.iter().map(|u| (u, val.borrow()));
-                    let branches = inserts
-                        .iter()
-                        .zip(created)
-                        .map(|(u, a)| (u, a.value.borrow()));
-                    crate::schema::validate_change(
-                        ctx,
-                        key.as_slice(),
-                        doc,
-                        updates.chain(branches),
-                    )?;
-                }
+                crate::schema::validate_set(ctx, key.as_slice(), doc, &prepared, val.borrow())?;
+                let PreparedSet {
+                    updates: update_info,
+                    additions,
+                    has_existing_targets,
+                    ..
+                } = prepared;
                 if update_info.is_empty() && additions.as_ref().is_ok_and(Vec::is_empty) {
                     // NX omits existing targets from the updates, so an empty
                     // creation list can mean that every target already exists.

@@ -71,6 +71,7 @@ pub use rdb_persistence::{
 };
 pub mod redisjson;
 mod schema;
+mod write_plan;
 
 #[doc(hidden)]
 pub use backward::LEGACY_RDB_DEPTH_LIMIT;

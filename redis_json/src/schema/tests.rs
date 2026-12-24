@@ -21,7 +21,7 @@ fn compile(schema: Value) -> Schema {
 }
 
 fn update(path: &[PTrackerElement], change: Change) -> TypedUpdate {
-    use crate::manager::{SetUpdateInfo, TypedAddUpdateInfo};
+    use crate::{manager::SetUpdateInfo, write_plan::TypedAddUpdateInfo};
     let path = json_path::json_path::PTracker {
         elements: path.to_vec(),
     };

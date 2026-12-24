@@ -84,10 +84,10 @@ use crate::commands::prepare_typed_paths_for_updating;
 use crate::key_value::KeyValue;
 use crate::manager::{
     err_copy_target_not_found, err_invalid_path, err_json, err_projection_readonly,
-    err_recursion_limit_exceeded, Manager, SetUpdateInfo, TypedAddUpdateInfo, TypedUpdate,
-    UpdateInfo, WriteHolder,
+    err_recursion_limit_exceeded, Manager, SetUpdateInfo, UpdateInfo, WriteHolder,
 };
 use crate::redisjson::{Format, Path, SetOptions, JSON_ROOT_PATH};
+use crate::write_plan::{TypedAddUpdateInfo, TypedUpdate};
 
 /// Backing store for the `json-auto-create-deep-paths` module config,
 /// registered in the `redis_module!` block (see `lib.rs`). The SDK writes here
@@ -110,7 +110,6 @@ type PathSlice = [String];
 struct WriteTarget {
     path: PTracker,
     value_type: Option<SelectValueType>,
-    insert_len: Option<NonZeroUsize>,
 }
 
 /// Where suffix traversal stopped, and the remaining object keys to create.
@@ -126,6 +125,7 @@ struct PendingCreation {
     prefix_depth: usize,
     parent: ConcretePath,
     missing_len: usize,
+    insert_len: Option<NonZeroUsize>,
 }
 
 /// Paths sharing one attachment, relative to its first missing key.
@@ -672,16 +672,13 @@ impl ResolvedPaths {
                 prefix_depth,
                 parent: parent.clone().to_string_path(),
                 missing_len: missing.len(),
+                insert_len,
             });
         }
         let mut path = parent;
         path.elements
             .extend(missing.iter().cloned().map(PTrackerElement::Key));
-        self.targets.push(WriteTarget {
-            path,
-            value_type,
-            insert_len,
-        });
+        self.targets.push(WriteTarget { path, value_type });
         Ok(())
     }
 }
@@ -716,12 +713,12 @@ fn group_creations<'a, V: SelectValue>(
         target_index,
         parent,
         missing_len,
+        insert_len,
         ..
     } in pending
     {
         // Replacing an existing ancestor discards every creation below it.
         if (0..=parent.len()).any(|len| replacements.contains(&parent[..len])) {
-            targets[target_index].insert_len = None;
             continue;
         }
         let missing = &suffix[suffix.len() - missing_len..];
@@ -740,20 +737,17 @@ fn group_creations<'a, V: SelectValue>(
         let key = missing[0].as_str();
         let siblings = indices.entry(parent.clone()).or_default();
         let index = if let Some(&index) = siblings.iter().find(|&&i| groups[i].key == key) {
-            targets[target_index].insert_len = None;
             index
         } else {
             let index = groups.len();
             siblings.push(index);
             if let Some(inserts) = inserts.as_deref_mut() {
-                // Project the whole new branch at its first missing key.
                 let target = &mut targets[target_index];
-                let mut elements = std::mem::take(&mut target.path.elements);
-                elements.truncate(parent.len() + 1);
-                inserts.push(TypedUpdate::Add(TypedAddUpdateInfo {
-                    path: PTracker { elements },
-                    final_len: target.insert_len,
-                }));
+                inserts.push(TypedUpdate::Add(TypedAddUpdateInfo::take_branch(
+                    &mut target.path,
+                    parent.len(),
+                    insert_len,
+                )));
             }
             groups.push(CreationGroup {
                 parent,
@@ -2895,6 +2889,7 @@ mod tests {
     #[test]
     fn replacement_discards_descendant_creation_before_building() {
         let mut updates = Vec::new();
+        let mut inserts = SmallVec::new();
         let additions = prepare_paths(
             &manager(),
             compile("$..a.a").unwrap(),
@@ -2902,12 +2897,10 @@ mod tests {
             &doc("5"),
             true,
             false,
-            None,
+            Some(&mut inserts),
             |target| {
                 if target.value_type.is_some() {
                     updates.push(target.path.to_string_path());
-                } else {
-                    assert!(target.insert_len.is_none());
                 }
             },
         )
@@ -2915,6 +2908,7 @@ mod tests {
         .unwrap();
         assert_eq!(updates, vec![vec!["a", "a"]]);
         assert!(additions.is_empty());
+        assert!(inserts.is_empty());
     }
 
     #[test]

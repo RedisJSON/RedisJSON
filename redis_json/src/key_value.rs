@@ -20,9 +20,10 @@ use crate::{
     formatter::{RedisJsonFormatter, ReplyFormatOptions},
     manager::{
         compile_readonly, err_invalid_path, err_json, err_projection_readonly, SetUpdateInfo,
-        TypedAddUpdateInfo, TypedUpdate, UpdateInfo,
+        UpdateInfo,
     },
     redisjson::{normalize_arr_indices, Path, ReplyFormat, SetOptions},
+    write_plan::{TypedAddUpdateInfo, TypedUpdate},
 };
 
 pub struct KeyValue<'a, V: SelectValue> {
