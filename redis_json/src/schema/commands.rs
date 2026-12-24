@@ -8,7 +8,7 @@
  */
 
 use super::registry::{with_registry, RegistryError, ValidationPolicy};
-use crate::key_value::KeyValue;
+use super::value::view;
 use crate::manager::{err_syntax, Manager, ReadHolder};
 use ijson::IValue;
 use redis_module::{Context, NextArg, RedisError, RedisResult, RedisString, RedisValue, REDIS_OK};
@@ -415,12 +415,10 @@ pub fn json_schema_validate_command_impl<M: Manager<V = IValue>>(
                 continue;
             }
             for error in schema.errors(document) {
+                let path = view(document).error_path(&[], error.instance_path().as_str());
                 violations.push(RedisValue::Array(vec![
                     RedisValue::BulkString(name.to_owned()),
-                    RedisValue::BulkString(KeyValue::format_json_pointer(
-                        document,
-                        error.instance_path().as_str(),
-                    )),
+                    RedisValue::BulkString(path),
                     RedisValue::BulkString(error.to_string()),
                 ]));
             }
