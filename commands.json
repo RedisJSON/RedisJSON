@@ -50,6 +50,18 @@
     "since": "99.99.99",
     "group": "json"
   },
+  "JSON.SCHEMA.GET": {
+    "summary": "Return the original JSON schema definition by name",
+    "complexity": "O(N) where N is the size of the schema definition",
+    "arguments": [
+      {
+        "name": "name",
+        "type": "string"
+      }
+    ],
+    "since": "99.99.99",
+    "group": "json"
+  },
   "JSON.COPY": {
     "summary": "Copy one JSON value to matching destination locations",
     "complexity": "O(M+K*N) where M is the total replaced value size, N is the copied value size and K is the number of destinations, plus path traversal",

@@ -8,8 +8,8 @@
  */
 
 use super::registry::{with_registry, ValidationPolicy};
-use crate::manager::err_syntax;
-use redis_module::{Context, NextArg, RedisError, RedisResult, RedisString, REDIS_OK};
+use crate::manager::{err_syntax, Manager};
+use redis_module::{Context, NextArg, RedisError, RedisResult, RedisString, RedisValue, REDIS_OK};
 
 #[macro_export]
 macro_rules! json_schema_create_command {
@@ -47,7 +47,11 @@ macro_rules! json_schema_create_command {
     };
 }
 
-pub fn json_schema_create_command_impl(ctx: &Context, args: Vec<RedisString>) -> RedisResult {
+pub fn json_schema_create_command_impl<M: Manager>(
+    _manager: M,
+    ctx: &Context,
+    args: Vec<RedisString>,
+) -> RedisResult {
     let mut args = args.into_iter();
     args.next_arg()?; // Command name
     let name = args.next_arg()?;
@@ -83,4 +87,38 @@ pub fn json_schema_create_command_impl(ctx: &Context, args: Vec<RedisString>) ->
     })?;
     ctx.replicate_verbatim();
     REDIS_OK
+}
+
+#[macro_export]
+macro_rules! json_schema_get_command {
+    ($item:item) => {
+        #[::redis_module_macros::command({
+                    name: "json.schema.get",
+                    flags: [ReadOnly],
+                    acl_categories: [Read, Single("json")],
+                    arity: 2,
+                    summary: "Return the original JSON schema definition by name",
+                    complexity: "O(N) where N is the size of the schema definition",
+                    since: "99.99.99",
+                    key_spec: [],
+                    args: [{ name: "name", arg_type: String }]
+                })]
+        $item
+    };
+}
+
+pub fn json_schema_get_command_impl<M: Manager>(
+    _manager: M,
+    ctx: &Context,
+    args: Vec<RedisString>,
+) -> RedisResult {
+    let [_, name] = args.as_slice() else {
+        return Err(RedisError::WrongArity);
+    };
+    let name = name.try_as_str()?;
+    Ok(with_registry(ctx, |registry, db| {
+        registry.get(db, name).map_or(RedisValue::Null, |entry| {
+            RedisValue::StringBuffer(entry.definition.to_vec())
+        })
+    }))
 }
