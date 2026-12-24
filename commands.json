@@ -96,6 +96,34 @@
     "since": "99.99.99",
     "group": "json"
   },
+  "JSON.SCHEMA.UNBIND": {
+    "summary": "Remove key prefix bindings from a JSON schema and return the number removed",
+    "complexity": "Depends on the number of prefixes and existing bindings",
+    "arguments": [
+      {
+        "name": "name",
+        "type": "string"
+      },
+      {
+        "name": "bindings",
+        "token": "PREFIX",
+        "type": "block",
+        "arguments": [
+          {
+            "name": "count",
+            "type": "integer"
+          },
+          {
+            "name": "prefix",
+            "type": "string",
+            "multiple": true
+          }
+        ]
+      }
+    ],
+    "since": "99.99.99",
+    "group": "json"
+  },
   "JSON.SCHEMA.GET": {
     "summary": "Return the original JSON schema definition by name",
     "complexity": "O(N) where N is the size of the schema definition",

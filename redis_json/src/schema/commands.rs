@@ -12,7 +12,7 @@ use crate::manager::{err_syntax, Manager};
 use redis_module::{Context, NextArg, RedisError, RedisResult, RedisString, RedisValue, REDIS_OK};
 
 // Parse the entire PREFIX block before changing any bindings.
-fn parse_prefixes(args: &[RedisString]) -> RedisResult<(&[RedisString], ValidationPolicy)> {
+fn parse_prefixes(args: &[RedisString]) -> RedisResult<(&[RedisString], &[RedisString])> {
     let [keyword, count, rest @ ..] = args else {
         return Err(err_syntax());
     };
@@ -23,8 +23,7 @@ fn parse_prefixes(args: &[RedisString]) -> RedisResult<(&[RedisString], Validati
     if count == 0 {
         return Err(err_syntax());
     }
-    let (prefixes, options) = rest.split_at_checked(count).ok_or_else(err_syntax)?;
-    Ok((prefixes, parse_policy(options)?))
+    rest.split_at_checked(count).ok_or_else(err_syntax)
 }
 
 fn parse_policy(options: &[RedisString]) -> RedisResult<ValidationPolicy> {
@@ -92,7 +91,8 @@ pub fn json_schema_create_command_impl<M: Manager>(
     let bindings = if args.as_slice().is_empty() {
         Vec::new()
     } else {
-        let (prefixes, policy) = parse_prefixes(args.as_slice())?;
+        let (prefixes, options) = parse_prefixes(args.as_slice())?;
+        let policy = parse_policy(options)?;
         prefixes.iter().map(|p| (p.as_slice(), policy)).collect()
     };
     with_registry(ctx, |registry, db| {
@@ -215,7 +215,8 @@ pub fn json_schema_bind_command_impl<M: Manager>(
         return Err(RedisError::WrongArity);
     };
     let name = name.try_as_str()?;
-    let (prefixes, policy) = parse_prefixes(options)?;
+    let (prefixes, options) = parse_prefixes(options)?;
+    let policy = parse_policy(options)?;
     with_registry(ctx, |registry, db| {
         prefixes
             .iter()
@@ -223,6 +224,60 @@ pub fn json_schema_bind_command_impl<M: Manager>(
     })?;
     ctx.replicate_verbatim();
     REDIS_OK
+}
+
+#[macro_export]
+macro_rules! json_schema_unbind_command {
+    ($item:item) => {
+        #[::redis_module_macros::command({
+            name: "json.schema.unbind",
+            flags: [Write],
+            acl_categories: [Write, Dangerous, Single("json")],
+            arity: -5,
+            summary: "Remove key prefix bindings from a JSON schema and return the number removed",
+            complexity: "Depends on the number of prefixes and existing bindings",
+            since: "99.99.99",
+            tips: "request_policy:all_shards response_policy:all_succeeded",
+            key_spec: [],
+            args: [
+                { name: "name", arg_type: String },
+                {
+                    name: "bindings", token: "PREFIX", arg_type: Block,
+                    subargs: [
+                        { name: "count", arg_type: Integer },
+                        { name: "prefix", arg_type: String, flags: [Multiple] }
+                    ]
+                }
+            ]
+        })]
+        $item
+    };
+}
+
+pub fn json_schema_unbind_command_impl<M: Manager>(
+    _manager: M,
+    ctx: &Context,
+    args: Vec<RedisString>,
+) -> RedisResult {
+    let [_, name, options @ ..] = args.as_slice() else {
+        return Err(RedisError::WrongArity);
+    };
+    let name = name.try_as_str()?;
+    let (prefixes, trailing) = parse_prefixes(options)?;
+    if !trailing.is_empty() {
+        return Err(err_syntax());
+    }
+    let removed = with_registry(ctx, |registry, db| {
+        prefixes.iter().try_fold(0_i64, |count, prefix| {
+            registry
+                .unbind(db, name, prefix.as_slice())
+                .map(|removed| count + i64::from(removed))
+        })
+    })?;
+    if removed > 0 {
+        ctx.replicate_verbatim();
+    }
+    Ok(RedisValue::Integer(removed))
 }
 
 #[cfg(test)]

@@ -62,6 +62,9 @@ ROWS = DOCUMENT_ROWS + [
     ('json.schema.bind', [['JSON.SCHEMA.CREATE', 'to_bind', 'true']],
      ['JSON.SCHEMA.BIND', 'to_bind', 'PREFIX', 2, 'user:', 'admin:', 'POLICY', 'ALWAYS'],
      [['JSON.SCHEMA.GET', 'to_bind']]),
+    ('json.schema.unbind', [['JSON.SCHEMA.CREATE', 'to_unbind', 'true', 'PREFIX', 2, 'user:', 'admin:']],
+     ['JSON.SCHEMA.UNBIND', 'to_unbind', 'PREFIX', 2, 'user:', 'admin:'],
+     [['JSON.SCHEMA.GET', 'to_unbind']]),
     ('json.schema.del', [['JSON.SCHEMA.CREATE', 'to_delete', 'true', 'PREFIX', 1, 'user:']],
      ['JSON.SCHEMA.DEL', 'to_delete'], [['JSON.SCHEMA.GET', 'to_delete']]),
 ]
@@ -110,17 +113,18 @@ def _verify_row(env, master, slave, cmd, setup, write, reads):
         # A missing schema after DEL only proves propagation if it existed on the replica.
         env.assertEqual(master.execute_command('WAIT', 1, WAIT_TIMEOUT_MS), 1)
         env.assertEqual(_read_slave(slave, reads[0]), 'true')
-    if cmd == 'json.schema.bind':
-        # GET returns only the definition. Check BIND execution on the replica separately.
-        def bind_calls():
-            return slave.info('commandstats').get('cmdstat_json.schema.bind', {}).get('calls', 0)
-        before = bind_calls()
+    # GET returns only the definition. Check binding command execution separately.
+    binding_command = cmd in ('json.schema.bind', 'json.schema.unbind')
+    if binding_command:
+        def binding_calls():
+            return slave.info('commandstats').get(f'cmdstat_{cmd}', {}).get('calls', 0)
+        before = binding_calls()
     master.execute_command(*write)
 
     acked = master.execute_command('WAIT', 1, WAIT_TIMEOUT_MS)
     env.assertEqual(acked, 1, message=f'{cmd}: replica did not ack the write')
-    if cmd == 'json.schema.bind':
-        env.assertEqual(bind_calls(), before + 1)
+    if binding_command:
+        env.assertEqual(binding_calls(), before + 1)
     env.assertEqual(_keys(master), _keys(slave), message=f'{cmd}: key set diverged')
 
     for spec in reads:

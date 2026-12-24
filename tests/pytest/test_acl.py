@@ -16,7 +16,7 @@ def test_acl_json_commands(env):
         'json.nummultby', 'json.numpowby', 'json.strappend', 'json.strlen', 'json.arrappend', 'json.arrindex',
         'json.arrinsert', 'json.arrlen', 'json.arrpop', 'json.arrtrim', 'json.objkeys', 'json.objlen', 'json.clear',
         'json.debug', 'json.forget', 'json.resp', 'json.merge', 'json.count', 'json.path', 'json.copy',
-        'json.schema.create', 'json.schema.get', 'json.schema.del', 'json.schema.bind',
+        'json.schema.create', 'json.schema.get', 'json.schema.del', 'json.schema.bind', 'json.schema.unbind',
     ]
 
     # Use a set since the order of the response is not consistent.
@@ -31,6 +31,7 @@ def test_acl_json_commands(env):
         env.assertContains('json.schema.create', commands)
         env.assertContains('json.schema.del', commands)
         env.assertContains('json.schema.bind', commands)
+        env.assertContains('json.schema.unbind', commands)
 
 @skip_redis_less_than(redis_less_than="7.4.1")
 def test_acl_non_default_user(env):
