@@ -59,6 +59,8 @@ ROWS = DOCUMENT_ROWS + [
     ('json.schema.create', None,
      ['JSON.SCHEMA.CREATE', 'replicated_schema', '{"type":"object"}', 'PREFIX', 1, 'user:', 'POLICY', 'ALWAYS'],
      [['JSON.SCHEMA.GET', 'replicated_schema']]),
+    ('json.schema.del', [['JSON.SCHEMA.CREATE', 'to_delete', 'true', 'PREFIX', 1, 'user:']],
+     ['JSON.SCHEMA.DEL', 'to_delete'], [['JSON.SCHEMA.GET', 'to_delete']]),
 ]
 
 # Write commands deliberately not in ROWS, with the reason. Keep this empty.
@@ -101,6 +103,10 @@ def _verify_row(env, master, slave, cmd, setup, write, reads):
     master.execute_command('FLUSHALL')
     for spec in (setup or []):
         master.execute_command(*spec)
+    if cmd == 'json.schema.del':
+        # A missing schema after DEL only proves propagation if it existed on the replica.
+        env.assertEqual(master.execute_command('WAIT', 1, WAIT_TIMEOUT_MS), 1)
+        env.assertEqual(_read_slave(slave, reads[0]), 'true')
     master.execute_command(*write)
 
     acked = master.execute_command('WAIT', 1, WAIT_TIMEOUT_MS)
@@ -109,7 +115,10 @@ def _verify_row(env, master, slave, cmd, setup, write, reads):
 
     for spec in reads:
         got = master.execute_command(*spec)
-        env.assertFalse(_is_trivial(got), message=f'{cmd}: master {spec[0]} returned a default value')
+        if cmd == 'json.schema.del':
+            env.assertEqual(got, None)
+        else:
+            env.assertFalse(_is_trivial(got), message=f'{cmd}: master {spec[0]} returned a default value')
         env.assertEqual(got, _read_slave(slave, spec), message=f'{cmd}: {spec[0]} diverged')
 
 

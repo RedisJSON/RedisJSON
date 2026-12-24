@@ -122,3 +122,38 @@ pub fn json_schema_get_command_impl<M: Manager>(
         })
     }))
 }
+
+#[macro_export]
+macro_rules! json_schema_del_command {
+    ($item:item) => {
+        #[::redis_module_macros::command({
+            name: "json.schema.del",
+            flags: [Write],
+            acl_categories: [Write, Dangerous, Single("json")],
+            arity: 2,
+            summary: "Delete a JSON schema and its prefix bindings without deleting documents",
+            complexity: "Depends on the schema size and the bindings on its prefixes",
+            since: "99.99.99",
+            tips: "request_policy:all_shards response_policy:all_succeeded",
+            key_spec: [],
+            args: [
+                { name: "name", arg_type: String }
+            ]
+        })]
+        $item
+    };
+}
+
+pub fn json_schema_del_command_impl<M: Manager>(
+    _manager: M,
+    ctx: &Context,
+    args: Vec<RedisString>,
+) -> RedisResult {
+    let [_, name] = args.as_slice() else {
+        return Err(RedisError::WrongArity);
+    };
+    let name = name.try_as_str()?;
+    with_registry(ctx, |registry, db| registry.delete(db, name))?;
+    ctx.replicate_verbatim();
+    REDIS_OK
+}
