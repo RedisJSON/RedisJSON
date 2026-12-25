@@ -87,7 +87,7 @@ fn sweep_due(
     let mut processed = 0;
     let result = entries
         .iter()
-        .take_while(|entry| entry.deadline_ms <= now)
+        .take_while(|entry| entry.deadline_ms < now)
         .try_for_each(|entry| {
             delete(&entry.path)?;
             processed += 1;
@@ -153,7 +153,7 @@ fn with_due_entries<T>(
             return Ok(None);
         };
         let now = now_ms();
-        if entries.first().is_none_or(|entry| entry.deadline_ms > now) {
+        if entries.first().is_none_or(|entry| entry.deadline_ms >= now) {
             return Ok(None);
         }
         visit(entries, now, read_key).map(Some)
@@ -340,7 +340,7 @@ pub(crate) fn open_key_read_view<M: Manager>(
             if let Some(filtered) = with_due_entries(ctx, key, id, |entries, now, _| {
                 let paths = entries
                     .iter()
-                    .take_while(|e| e.deadline_ms <= now)
+                    .take_while(|e| e.deadline_ms < now)
                     .map(|e| e.path.as_slice())
                     .collect::<Vec<_>>();
                 manager.clone_without_members(doc, &paths)
@@ -494,10 +494,8 @@ pub(crate) fn deadlines(
                 if !replaying_persist
                     && entries
                         .iter()
-                        .take_while(|e| e.deadline_ms <= now)
-                        .any(|e| {
-                            path.starts_with(&e.path) && !(path == e.path && e.deadline_ms == now)
-                        })
+                        .take_while(|e| e.deadline_ms < now)
+                        .any(|e| path.starts_with(&e.path))
                 {
                     return -2;
                 }

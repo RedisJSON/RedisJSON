@@ -72,6 +72,7 @@ def test_json_pexpire_and_pttl_match_hash():
                     redis.call('HPTTL', KEYS[2], 'FIELDS', 3, 'a.b', 'plain', 'missing')}
         """, 2, doc, hkey, ttl, flag).equal([[1, -2, 0], [1, -2, 0], ttl, [ttl, -1, -2], [ttl, -1, -2]])
     env.expect('JSON.PEXPIRE', doc, 0, 'XX', 'PATHS', 2, '$.a.b', '$.plain').equal([2, 0])
+    env.expect('HPEXPIRE', hkey, 0, 'XX', 'FIELDS', 2, 'a.b', 'plain').equal([2, 0])
     env.expect('JSON.PTTL', doc, 'PATHS', 2, '$.a.b', '$.plain').equal([-2, -1])
     env.expect('JSON.GET', doc, '$.a').equal('[{}]')
 
@@ -94,6 +95,7 @@ def test_json_expire_and_ttl_match_hash():
                 redis.call('HTTL', KEYS[2], 'FIELDS', 4, 'a', 'b', 'plain', 'missing')}
     """, 2, doc, hkey).equal([[1, 0], [1, 0], [60000, 60001], [60, 61, -1, -2], [60, 61, -1, -2]])
     env.expect('JSON.EXPIRE', doc, 0, 'XX', 'PATHS', 2, '$.a', '$.plain').equal([2, 0])
+    env.expect('HEXPIRE', hkey, 0, 'XX', 'FIELDS', 2, 'a', 'plain').equal([2, 0])
     env.expect('JSON.TTL', doc, 'PATHS', 2, '$.a', '$.plain').equal([-2, -1])
 
 
@@ -277,10 +279,20 @@ def test_persist_replay_matches_hash_on_writable_replica():
                     redis.call('HPEXPIRETIME', KEYS[2], 'FIELDS', 1, 'shared'),
                     redis.call('JSON.PTTL', KEYS[1], 'PATHS', 1, '$.shared'),
                     redis.call('HPTTL', KEYS[2], 'FIELDS', 1, 'shared'),
+                    redis.call('JSON.OBJKEYS', KEYS[1], '.'),
+                    redis.call('HKEYS', KEYS[2]),
                     redis.call('JSON.PERSIST', KEYS[1], 'PATHS', 1, '$.shared'),
                     redis.call('HPERSIST', KEYS[2], 'FIELDS', 1, 'shared')}
         """, 2, 'doc', 'hash')
-        env.assertEqual(boundary, [[now], [now], [0], [0], [1], [1]])
+        env.assertEqual(boundary, [[now], [now], [0], [0], ['shared'], ['shared'], [1], [1]])
+        now, nested = replica.execute_command('EVAL', """
+            local t = redis.call('TIME')
+            local now = t[1] * 1000 + math.floor(t[2] / 1000)
+            redis.call('JSON.SET', KEYS[1], '$.nest', '{"c":1}')
+            redis.call('JSON.PEXPIREAT', KEYS[1], now, 'PATHS', 1, '$.nest')
+            return {now, redis.call('JSON.PEXPIRETIME', KEYS[1], 'PATHS', 2, '$.nest', '$.nest.c')}
+        """, 1, 'doc')
+        env.assertEqual(nested, [now, -1])
     finally:
         replica.config_set('replica-read-only', original)
 
@@ -347,6 +359,39 @@ def test_past_deadline_deletes_immediately_in_request_order():
         env.expect('DEBUG', 'LOADAOF').ok()
         env.expect('EXISTS', 'doc').equal(0)
         env.expect('EXISTS', 'pending').equal(1)
+
+
+def test_exact_deadline_millisecond_matches_hash_on_primary():
+    env = _lazy_only_env()
+    env.skipOnVersionSmaller('8.6')
+    doc, hkey = '{ms}:doc', '{ms}:hash'
+    sampled, mismatches = False, []
+    for _ in range(20):
+        env.expect('JSON.SET', doc, '$', '{"a":1,"keep":2}').ok()
+        env.cmd('HSET', hkey, 'a', 1, 'keep', 2)
+        deadline = env.cmd('EVAL', """
+            local t = redis.call('TIME')
+            local deadline = t[1] * 1000 + math.floor(t[2] / 1000) + 20
+            redis.call('JSON.PEXPIREAT', KEYS[1], deadline, 'PATHS', 1, '$.a')
+            redis.call('HPEXPIREAT', KEYS[2], deadline, 'FIELDS', 1, 'a')
+            return deadline
+        """, 2, doc, hkey)
+        now = 0
+        while now <= deadline:
+            now, jkeys, hkeys, jpe, hfe = env.cmd('EVAL', """
+                local t = redis.call('TIME')
+                return {t[1] * 1000 + math.floor(t[2] / 1000),
+                        redis.call('JSON.OBJKEYS', KEYS[1], '.'),
+                        redis.call('HKEYS', KEYS[2]),
+                        redis.call('JSON.PEXPIREAT', KEYS[1], ARGV[1], 'PATHS', 1, '$.a'),
+                        redis.call('HPEXPIREAT', KEYS[2], ARGV[1], 'FIELDS', 1, 'a')}
+            """, 2, doc, hkey, deadline)
+            if now <= deadline and (sorted(jkeys), jpe) != (sorted(hkeys), hfe):
+                mismatches.append((now - deadline, jkeys, hkeys, jpe, hfe))
+            sampled = sampled or now == deadline
+        if sampled:
+            break
+    env.assertEqual(mismatches, [])
 
 
 def test_json_pexpireat_member_identity_and_atomic_validation():

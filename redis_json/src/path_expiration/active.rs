@@ -64,7 +64,7 @@ impl Index {
         self.next_db = db + 1;
         let key = keys
             .first()
-            .filter(|(deadline, _)| *deadline <= now)
+            .filter(|(deadline, _)| *deadline < now)
             .map(|(_, key)| key.clone());
         Some((db, key))
     }
@@ -184,13 +184,13 @@ mod tests {
         index.set(4, b"b", Some(20));
         index.set(9, b"a", Some(15));
         index.set(4, b"a", Some(30));
-        assert_eq!(index.visit_db(20), Some((4, Some(b"b".to_vec()))));
+        assert_eq!(index.visit_db(20), Some((4, None)));
         assert_eq!(index.visit_db(10), Some((9, None)));
         index.set(4, b"a", Some(5));
         assert_eq!(index.visit_db(10), Some((4, Some(b"a".to_vec()))));
         index.set(4, b"a", None);
         index.set(4, b"b", None);
-        assert_eq!(index.visit_db(15), Some((9, Some(b"a".to_vec()))));
+        assert_eq!(index.visit_db(16), Some((9, Some(b"a".to_vec()))));
         index.set(9, b"a", None);
         assert_eq!(index.visit_db(30), None);
     }
