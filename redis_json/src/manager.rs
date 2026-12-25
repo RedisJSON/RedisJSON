@@ -64,6 +64,14 @@ pub trait ReadHolder<V: SelectValue> {
     fn get_value(&self) -> RedisResult<Option<&V>>;
 }
 
+pub(crate) fn member_exists<V: SelectValue>(value: &V, path: &[String]) -> bool {
+    path.split_first().is_some_and(|(name, rest)| {
+        value
+            .get_key(name)
+            .is_some_and(|child| rest.is_empty() || member_exists(child.as_ref(), rest))
+    })
+}
+
 pub trait WriteHolder<O: Clone, V: SelectValue> {
     fn delete(&mut self) -> RedisResult<()>;
     fn get_value(&mut self) -> RedisResult<Option<&mut V>>;
@@ -71,6 +79,13 @@ pub trait WriteHolder<O: Clone, V: SelectValue> {
     fn merge_value(&mut self, path: Vec<String>, v: O) -> RedisResult<bool>;
     fn dict_add(&mut self, path: Vec<String>, key: &str, v: O) -> RedisResult<bool>;
     fn delete_path(&mut self, path: Vec<String>) -> RedisResult<bool>;
+    fn delete_member_path(&mut self, path: &[String]) -> RedisResult<bool> {
+        if self.get_value()?.is_some_and(|v| member_exists(v, path)) {
+            self.delete_path(path.to_vec())
+        } else {
+            Ok(false)
+        }
+    }
     fn incr_by(&mut self, path: Vec<String>, num: &str) -> RedisResult<Number>;
     fn mult_by(&mut self, path: Vec<String>, num: &str) -> RedisResult<Number>;
     fn pow_by(&mut self, path: Vec<String>, num: &str) -> RedisResult<Number>;
@@ -223,6 +238,13 @@ pub trait Manager {
 
     /// Copy a JSON value into detached storage, preserving its value representation.
     fn clone_value(&self, value: &Self::V) -> Self::O;
+
+    fn clone_without_members(&self, value: &Self::V, paths: &[&[String]]) -> RedisResult<Self::O>
+    where
+        Self: Sized,
+    {
+        crate::path_expiration::clone_without_members(self, value, paths)
+    }
 
     /// Construct an object from unique fields, in the supplied order, taking ownership
     /// of their values. On failure, release any values already consumed.

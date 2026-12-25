@@ -61,6 +61,7 @@ pub mod ivalue_manager;
 mod key_value;
 pub mod manager;
 pub mod number;
+pub mod path_expiration;
 pub mod rdb_persistence;
 #[doc(hidden)]
 pub use rdb_persistence::{
@@ -190,7 +191,9 @@ macro_rules! redis_json_module_create {
         use $crate::c_api::create_rmstring;
 
         macro_rules! json_command {
-            ($cmd:ident) => {
+            (@auto_sweep sweep_first_key) => { true };
+            (@auto_sweep no_auto_sweep) => { false };
+            ($cmd:path, $policy:ident) => {
                 |ctx: &Context, args: Vec<RedisString>| -> RedisResult {
                     $($pre_command_function_expr(ctx, &args)?;)?
                     run_on_manager!(
@@ -198,7 +201,14 @@ macro_rules! redis_json_module_create {
                             $( $condition => $manager_ident { $($field: $value),* } ),*
                             _ => $default_manager
                         },
-                        run: |mngr|$cmd(mngr, ctx, args),
+                        run: |mngr| {
+                            if json_command!(@auto_sweep $policy) {
+                                if let Some(key) = args.get(1) {
+                                    $crate::path_expiration::sweep(&mngr, ctx, key)?;
+                                }
+                            }
+                            $cmd(mngr, ctx, args)
+                        },
                     )
                 }
             };
@@ -209,62 +219,130 @@ macro_rules! redis_json_module_create {
 
         json_get_command!(
             pub fn json_get(ctx: &Context, args: Vec<RedisString>) -> RedisResult {
-                json_command!(json_get_command_impl)(ctx, args)
+                json_command!(json_get_command_impl, sweep_first_key)(ctx, args)
             }
         );
 
         json_copy_command!(
             pub fn json_copy(ctx: &Context, args: Vec<RedisString>) -> RedisResult {
-                json_command!(json_copy_command_impl)(ctx, args)
+                json_command!(json_copy_command_impl, no_auto_sweep)(ctx, args)
             }
         );
 
         json_set_command!(
             pub fn json_set(ctx: &Context, args: Vec<RedisString>) -> RedisResult {
-                json_command!(json_set_command_impl)(ctx, args)
+                json_command!(json_set_command_impl, sweep_first_key)(ctx, args)
             }
         );
 
         json_merge_command!(
             pub fn json_merge(ctx: &Context, args: Vec<RedisString>) -> RedisResult {
-                json_command!(json_merge_command_impl)(ctx, args)
+                json_command!(json_merge_command_impl, sweep_first_key)(ctx, args)
             }
         );
 
         json_mset_command!(
             pub fn json_mset(ctx: &Context, args: Vec<RedisString>) -> RedisResult {
-                json_command!(json_mset_command_impl)(ctx, args)
+                // TODO(MOD-20230): Sweep path expirations for each JSON.MSET key.
+                json_command!(json_mset_command_impl, no_auto_sweep)(ctx, args)
             }
         );
 
         json_mget_command!(
             pub fn json_mget(ctx: &Context, args: Vec<RedisString>) -> RedisResult {
-                json_command!(json_mget_command_impl)(ctx, args)
+                // TODO(MOD-20230): Sweep path expirations for each JSON.MGET key.
+                json_command!(json_mget_command_impl, no_auto_sweep)(ctx, args)
             }
         );
 
         json_count_command!(
             pub fn json_count(ctx: &Context, args: Vec<RedisString>) -> RedisResult {
-                json_command!(json_count_command_impl)(ctx, args)
+                json_command!(json_count_command_impl, sweep_first_key)(ctx, args)
             }
         );
 
         json_path_command!(
             pub fn json_path(ctx: &Context, args: Vec<RedisString>) -> RedisResult {
-                json_command!(json_path_command_impl)(ctx, args)
+                json_command!(json_path_command_impl, sweep_first_key)(ctx, args)
+            }
+        );
+
+        json_expire_command!(
+            "json.expireat",
+            "Set expiry for JSON path using an absolute Unix timestamp (seconds)",
+            "unix-time-seconds", UnixTime,
+            pub fn json_expireat(ctx: &Context, args: Vec<RedisString>) -> RedisResult {
+                json_command!($crate::commands::json_expire_command_impl::<_, 1000, false>, sweep_first_key)(ctx, args)
+            }
+        );
+
+        json_expire_command!(
+            "json.pexpireat",
+            "Set expiry for JSON path using an absolute Unix timestamp (milliseconds)",
+            "unix-time-milliseconds", UnixTime,
+            pub fn json_pexpireat(ctx: &Context, args: Vec<RedisString>) -> RedisResult {
+                json_command!($crate::commands::json_expire_command_impl::<_, 1, false>, sweep_first_key)(ctx, args)
+            }
+        );
+
+        json_expire_command!(
+            "json.expire",
+            "Set the time to live for JSON paths in seconds",
+            "seconds", Integer,
+            pub fn json_expire(ctx: &Context, args: Vec<RedisString>) -> RedisResult {
+                json_command!($crate::commands::json_expire_command_impl::<_, 1000, true>, sweep_first_key)(ctx, args)
+            }
+        );
+
+        json_expire_command!(
+            "json.pexpire",
+            "Set the time to live for JSON paths in milliseconds",
+            "milliseconds", Integer,
+            pub fn json_pexpire(ctx: &Context, args: Vec<RedisString>) -> RedisResult {
+                json_command!($crate::commands::json_expire_command_impl::<_, 1, true>, sweep_first_key)(ctx, args)
+            }
+        );
+
+        $crate::json_deadline_command!("json.expiretime", "Get the absolute path expiration time in seconds", ReadOnly, Read, [ReadOnly, Access],
+            pub fn json_expiretime(ctx: &Context, args: Vec<RedisString>) -> RedisResult {
+                json_command!($crate::commands::json_expiretime_command_impl::<_, 1000, false>, no_auto_sweep)(ctx, args)
+            }
+        );
+
+        $crate::json_deadline_command!("json.pexpiretime", "Get the absolute path expiration time in milliseconds", ReadOnly, Read, [ReadOnly, Access],
+            pub fn json_pexpiretime(ctx: &Context, args: Vec<RedisString>) -> RedisResult {
+                json_command!($crate::commands::json_expiretime_command_impl::<_, 1, false>, no_auto_sweep)(ctx, args)
+            }
+        );
+
+        $crate::json_deadline_command!("json.ttl", "Get the remaining time to live for JSON paths in seconds", ReadOnly, Read, [ReadOnly, Access],
+            pub fn json_ttl(ctx: &Context, args: Vec<RedisString>) -> RedisResult {
+                json_command!($crate::commands::json_expiretime_command_impl::<_, 1000, true>, no_auto_sweep)(ctx, args)
+            }
+        );
+
+        $crate::json_deadline_command!("json.pttl", "Get the remaining time to live for JSON paths in milliseconds", ReadOnly, Read, [ReadOnly, Access],
+            pub fn json_pttl(ctx: &Context, args: Vec<RedisString>) -> RedisResult {
+                json_command!($crate::commands::json_expiretime_command_impl::<_, 1, true>, no_auto_sweep)(ctx, args)
+            }
+        );
+
+        $crate::json_deadline_command!("json.persist", "Remove path expiration without deleting the value", Write, Write, [ReadWrite, Update],
+            pub fn json_persist(ctx: &Context, args: Vec<RedisString>) -> RedisResult {
+                json_command!($crate::commands::json_persist_command_impl, no_auto_sweep)(ctx, args)
             }
         );
 
         json_type_command!(
             pub fn json_type(ctx: &Context, args: Vec<RedisString>) -> RedisResult {
-                json_command!(json_type_command_impl)(ctx, args)
+                json_command!(json_type_command_impl, sweep_first_key)(ctx, args)
             }
         );
 
         json_del_command!(
             "json.del",
             pub fn json_del(ctx: &Context, args: Vec<RedisString>) -> RedisResult {
-                json_command!(json_del_command_impl)(ctx, args)
+                json_command!(json_del_command_impl, sweep_first_key)(ctx, args)
             }
         );
 
@@ -277,103 +355,103 @@ macro_rules! redis_json_module_create {
 
         json_numincrby_command!(
             pub fn json_num_incrby(ctx: &Context, args: Vec<RedisString>) -> RedisResult {
-                json_command!(json_num_incrby_command_impl)(ctx, args)
+                json_command!(json_num_incrby_command_impl, sweep_first_key)(ctx, args)
             }
         );
 
         json_nummultby_command!(
             pub fn json_num_multby(ctx: &Context, args: Vec<RedisString>) -> RedisResult {
-                json_command!(json_num_multby_command_impl)(ctx, args)
+                json_command!(json_num_multby_command_impl, sweep_first_key)(ctx, args)
             }
         );
 
         json_numpowby_command!(
             pub fn json_num_powby(ctx: &Context, args: Vec<RedisString>) -> RedisResult {
-                json_command!(json_num_powby_command_impl)(ctx, args)
+                json_command!(json_num_powby_command_impl, sweep_first_key)(ctx, args)
             }
         );
 
         json_toggle_command!(
             pub fn json_toggle(ctx: &Context, args: Vec<RedisString>) -> RedisResult {
-                json_command!(json_bool_toggle_command_impl)(ctx, args)
+                json_command!(json_bool_toggle_command_impl, sweep_first_key)(ctx, args)
             }
         );
 
         json_strappend_command!(
             pub fn json_strappend(ctx: &Context, args: Vec<RedisString>) -> RedisResult {
-                json_command!(json_str_append_command_impl)(ctx, args)
+                json_command!(json_str_append_command_impl, sweep_first_key)(ctx, args)
             }
         );
 
         json_strlen_command!(
             pub fn json_strlen(ctx: &Context, args: Vec<RedisString>) -> RedisResult {
-                json_command!(json_str_len_command_impl)(ctx, args)
+                json_command!(json_str_len_command_impl, sweep_first_key)(ctx, args)
             }
         );
 
         json_arrappend_command!(
             pub fn json_arrappend(ctx: &Context, args: Vec<RedisString>) -> RedisResult {
-                json_command!(json_arr_append_command_impl)(ctx, args)
+                json_command!(json_arr_append_command_impl, sweep_first_key)(ctx, args)
             }
         );
 
         json_arrindex_command!(
             pub fn json_arrindex(ctx: &Context, args: Vec<RedisString>) -> RedisResult {
-                json_command!(json_arr_index_command_impl)(ctx, args)
+                json_command!(json_arr_index_command_impl, sweep_first_key)(ctx, args)
             }
         );
 
         json_arrinsert_command!(
             pub fn json_arrinsert(ctx: &Context, args: Vec<RedisString>) -> RedisResult {
-                json_command!(json_arr_insert_command_impl)(ctx, args)
+                json_command!(json_arr_insert_command_impl, sweep_first_key)(ctx, args)
             }
         );
 
         json_arrlen_command!(
             pub fn json_arrlen(ctx: &Context, args: Vec<RedisString>) -> RedisResult {
-                json_command!(json_arr_len_command_impl)(ctx, args)
+                json_command!(json_arr_len_command_impl, sweep_first_key)(ctx, args)
             }
         );
 
         json_arrpop_command!(
             pub fn json_arrpop(ctx: &Context, args: Vec<RedisString>) -> RedisResult {
-                json_command!(json_arr_pop_command_impl)(ctx, args)
+                json_command!(json_arr_pop_command_impl, sweep_first_key)(ctx, args)
             }
         );
 
         json_arrtrim_command!(
             pub fn json_arrtrim(ctx: &Context, args: Vec<RedisString>) -> RedisResult {
-                json_command!(json_arr_trim_command_impl)(ctx, args)
+                json_command!(json_arr_trim_command_impl, sweep_first_key)(ctx, args)
             }
         );
 
         json_objkeys_command!(
             pub fn json_objkeys(ctx: &Context, args: Vec<RedisString>) -> RedisResult {
-                json_command!(json_obj_keys_command_impl)(ctx, args)
+                json_command!(json_obj_keys_command_impl, sweep_first_key)(ctx, args)
             }
         );
 
         json_objlen_command!(
             pub fn json_objlen(ctx: &Context, args: Vec<RedisString>) -> RedisResult {
-                json_command!(json_obj_len_command_impl)(ctx, args)
+                json_command!(json_obj_len_command_impl, sweep_first_key)(ctx, args)
             }
         );
 
         json_clear_command!(
             pub fn json_clear(ctx: &Context, args: Vec<RedisString>) -> RedisResult {
-                json_command!(json_clear_command_impl)(ctx, args)
+                json_command!(json_clear_command_impl, sweep_first_key)(ctx, args)
             }
         );
 
         json_debug_command!(
             pub fn json_debug(ctx: &Context, args: Vec<RedisString>) -> RedisResult {
-                json_command!(json_debug_command_impl)(ctx, args)
+                json_command!(json_debug_command_impl, no_auto_sweep)(ctx, args)
             }
         );
 
         json_resp_command!(
             pub fn json_resp(ctx: &Context, args: Vec<RedisString>) -> RedisResult {
-                json_command!(json_resp_command_impl)(ctx, args)
+                json_command!(json_resp_command_impl, sweep_first_key)(ctx, args)
             }
         );
 
@@ -399,6 +477,22 @@ macro_rules! redis_json_module_create {
             $(pre_command_function: $pre_command_function_expr,)?
         }
 
+        unsafe extern "C" fn json_expiration_cron(raw_ctx: *mut rawmod::RedisModuleCtx, _: rawmod::RedisModuleEvent, _: u64, data: *mut c_void) {
+            let ctx = &Context::new(raw_ctx);
+            // SAFETY: the CronLoop v1 subscription supplies RedisModuleCronLoopV1 for this call.
+            let hz = unsafe { (*data.cast::<rawmod::RedisModuleCronLoopV1>()).hz };
+            $crate::path_expiration::active::cycle(ctx, hz, |key| {
+                $($pre_command_function_expr(ctx, &Vec::new())?;)?
+                run_on_manager!(
+                    get_manage: {
+                        $( $condition => $manager_ident { $($field: $value),* } ),*
+                        _ => $default_manager
+                    },
+                    run: |mngr| $crate::path_expiration::sweep(&mngr, ctx, key),
+                )
+            });
+        }
+
         fn initialize(ctx: &Context, args: &[RedisString]) -> Status {
             $crate::setup_panic_handler();
 
@@ -417,7 +511,7 @@ macro_rules! redis_json_module_create {
                 return Status::Err;
             }
             ctx.log_notice("Initialized shared string cache, thread safe: true.");
-            if $crate::init_rdb_persistence(ctx) != Status::Ok {
+            if $crate::path_expiration::init(ctx, Some(json_expiration_cron)) != Status::Ok || $crate::init_rdb_persistence(ctx) != Status::Ok {
                 return Status::Err;
             }
             // Mirror Redis core's `hide-user-data-from-log` so our trace logs
@@ -451,6 +545,14 @@ macro_rules! redis_json_module_create {
             info: $info_func,
             configurations: [
                 i64: [[
+                    "json-active-expire-time-percent",
+                    &$crate::path_expiration::active::TIME_PERCENT,
+                    $crate::path_expiration::active::DEFAULT_TIME_PERCENT,
+                    0,
+                    $crate::path_expiration::active::MAX_TIME_PERCENT,
+                    ::redis_module::configuration::ConfigurationFlags::UNPREFIXED,
+                    None
+                ], [
                     "json-rdb-dictionary-max-memory-percent",
                     &$crate::RDB_DICTIONARY_MAX_MEMORY_PERCENT,
                     $crate::DEFAULT_RDB_DICTIONARY_MAX_MEMORY_PERCENT,
@@ -695,7 +797,7 @@ mod tests {
             Ok(RedisValue::SimpleStringStatic("executed"))
         }
 
-        let result = json_command!(command_handler)(&Context::dummy(), Vec::new());
+        let result = json_command!(command_handler, sweep_first_key)(&Context::dummy(), Vec::new());
 
         assert_eq!(result.unwrap(), RedisValue::SimpleStringStatic("executed"));
     }
@@ -708,7 +810,7 @@ mod tests {
         }
 
         HOOK_FAILS.set(true);
-        let result = json_command!(command_handler)(&Context::dummy(), Vec::new());
+        let result = json_command!(command_handler, sweep_first_key)(&Context::dummy(), Vec::new());
 
         assert!(matches!(
             result,
@@ -724,7 +826,7 @@ mod tests {
         }
 
         HOOK_FAILS.set(false);
-        let result = json_command!(command_handler)(&Context::dummy(), Vec::new());
+        let result = json_command!(command_handler, sweep_first_key)(&Context::dummy(), Vec::new());
 
         assert_eq!(result.unwrap(), RedisValue::SimpleStringStatic("executed"));
     }
