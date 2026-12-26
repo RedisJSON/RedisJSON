@@ -10,7 +10,6 @@ READIES=$ROOT/deps/readies
 
 export PYTHONUNBUFFERED=1
 
-VALGRIND_REDIS_VER=7.4
 SAN_REDIS_VER=7.4
 SAN_REDIS_SUFFIX=7.4
 # SAN_REDIS_VER=6.2
@@ -270,8 +269,12 @@ setup_redis_server() {
 setup_valgrind() {
 	REDIS_SERVER=${REDIS_SERVER:-redis-server-vg}
 	if ! is_command $REDIS_SERVER; then
-		echo "Building Redis $VALGRIND_REDIS_VER for Valgrind ..."
-		$READIES/bin/getredis -v $VALGRIND_REDIS_VER --valgrind --suffix vg
+		# Same Redis as the other tests. "--debug --libc-malloc" is what --valgrind
+		# builds, but getredis --valgrind can't install Redis 8 and up.
+		local redis_ref
+		redis_ref="$("$ROOT/.install/get-redis-ref.sh")" || exit 1
+		echo "Building Redis $redis_ref for Valgrind ..."
+		$READIES/bin/getredis -b "$redis_ref" --debug --libc-malloc --suffix vg --no-run
 	fi
 
 	if [[ $VG_LEAKS == 0 ]]; then
@@ -295,7 +298,6 @@ setup_valgrind() {
 		--use-valgrind \
 		--vg-verbose \
 		$RLTEST_VG_NOLEAKS \
-		--vg-no-fail-on-errors \
 		--vg-suppressions $VALGRIND_SUPRESSIONS"
 
 

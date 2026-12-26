@@ -1,0 +1,21 @@
+# Valgrind suppressions for the flow tests.
+
+# lzf_compress() leaves its hash table uninitialised on purpose.
+# Redis ignores the same reports in its own src/valgrind.sup.
+{
+   <lzf_uninitialized_hash_table>
+   Memcheck:Cond
+   fun:lzf_compress
+}
+
+{
+   <lzf_uninitialized_hash_table>
+   Memcheck:Value4
+   fun:lzf_compress
+}
+
+{
+   <lzf_uninitialized_hash_table>
+   Memcheck:Value8
+   fun:lzf_compress
+}
