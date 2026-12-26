@@ -26,8 +26,8 @@ valgrind_summary() {
 
 	local leaks_head=0
 	for file in $(ls $logdir/*.valgrind.log 2>/dev/null); do
-		# If the last "definitely lost: " line of a logfile has a nonzero value, print the file name
-		if tac "$file" | grep -a -m 1 "definitely lost: " | grep "definitely lost: [1-9][0-9,]* bytes" &> /dev/null; then
+		# tests.sh runs Valgrind with -q, which leaves out the leak summary, so look for the leak records
+		if grep -a "are definitely lost in loss record" "$file" &> /dev/null; then
 			if [[ $leaks_head == 0 ]]; then
 				echo
 				echo "${LIGHTRED}### Valgrind: leaks detected:${RED}"
@@ -77,7 +77,7 @@ if [[ $UNIT == 1 ]]; then
 	DIRS+=" ."
 fi
 if [[ $FLOW == 1 ]]; then
-	DIRS+=" pytests"
+	DIRS+=" pytest"
 fi
 
 if [[ $VG == 1 ]]; then
