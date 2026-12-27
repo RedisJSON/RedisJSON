@@ -238,14 +238,14 @@ fn propagate_deletion(ctx: &Context, key: &RedisString, path: &[String]) -> Redi
     Ok(())
 }
 
-#[expect(dead_code)]
 pub(crate) fn notify(
     ctx: &Context,
     key: &RedisString,
+    class: NotifyEvent,
     event: &CStr,
     paths: &[RedisString],
 ) -> RedisResult<()> {
-    let class = NotifyEvent::MODULE.bits();
+    let class = class.bits();
     let mut subkeys: Vec<_> = paths.iter().map(|path| path.inner).collect();
     // SAFETY: Redis fills the API table once at module load; the key, event and subkeys outlive the call.
     let status = unsafe {

@@ -24,7 +24,7 @@ use crate::path_expiration::open_key_read_view;
 use crate::redisjson::{Format, Path, ReplyFormat, SetOptions, JSON_ROOT_PATH};
 use ijson::FloatType;
 use json_path::select_value::{SelectValue, SelectValueType, ValueRef};
-use redis_module::{Context, RedisValue};
+use redis_module::{Context, NotifyEvent, RedisValue};
 use redis_module::{NextArg, RedisError, RedisResult, RedisString, REDIS_OK};
 use std::borrow::Borrow;
 use std::cmp::Ordering;
@@ -504,6 +504,11 @@ pub fn json_expire_command_impl<M: Manager, const MILLIS_PER_UNIT: i64, const RE
     drop(holder);
     let replies = path_expiration::apply(&manager, ctx, key, paths, timestamp_ms, condition)?;
     let accepted = replies.iter().filter(|&&reply| reply == 1).count();
+    let notified = if accepted != 0 {
+        path_expiration::notify(ctx, key, NotifyEvent::MODULE, c"json.expire", &[])
+    } else {
+        Ok(())
+    };
     let canonical = !RELATIVE && MILLIS_PER_UNIT == 1;
     if canonical && accepted == replies.len() {
         manager.apply_changes(ctx);
@@ -530,6 +535,7 @@ pub fn json_expire_command_impl<M: Manager, const MILLIS_PER_UNIT: i64, const RE
             ));
         }
     }
+    notified?;
     Ok(replies.into())
 }
 
@@ -615,11 +621,19 @@ pub fn json_persist_command_impl<M: Manager>(
 ) -> RedisResult {
     let replies = deadline_replies(&manager, ctx, &args, true)?;
     if replies.contains(&1) {
+        let notified = crate::path_expiration::notify(
+            ctx,
+            &args[1],
+            NotifyEvent::MODULE,
+            c"json.persist",
+            &[],
+        );
         if replies.iter().all(|&r| r == 1) {
             manager.apply_changes(ctx);
         } else {
             crate::path_expiration::propagate_partial_persist(ctx, &args[1..], &replies)?;
         }
+        notified?;
     }
     Ok(replies.into())
 }
