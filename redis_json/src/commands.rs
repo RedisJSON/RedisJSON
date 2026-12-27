@@ -1409,10 +1409,10 @@ fn find_paths_compiled<T: SelectValue, F: Fn(&ValueRef<'_, T>) -> bool>(
     })
 }
 
-pub(crate) fn find_paths_with<T: SelectValue, U>(
+pub(crate) fn find_paths_with<'a, T: SelectValue, U>(
     query: Query,
-    doc: &T,
-    select: impl Fn(&ValueRef<'_, T>, PTracker) -> Option<U>,
+    doc: &'a T,
+    select: impl Fn(&ValueRef<'a, T>, PTracker) -> Option<U>,
 ) -> Vec<U> {
     calc_once_with_paths(query, doc)
         .into_iter()
@@ -1457,10 +1457,10 @@ where
 }
 
 /// Keep one reply slot per match, including those rejected by the selector.
-pub(crate) fn find_all_paths_compiled<T: SelectValue, U>(
+pub(crate) fn find_all_paths_compiled<'a, T: SelectValue, U>(
     query: Query,
-    doc: &T,
-    select: impl Fn(&ValueRef<'_, T>, PTracker) -> Option<U>,
+    doc: &'a T,
+    select: impl Fn(&ValueRef<'a, T>, PTracker) -> Option<U>,
 ) -> Vec<Option<U>> {
     find_paths_with(query, doc, |value, path| Some(select(value, path)))
 }
@@ -2347,7 +2347,7 @@ macro_rules! json_strappend_command {
     };
 }
 
-pub fn json_str_append_command_impl<M: Manager>(
+pub fn json_str_append_command_impl<M: Manager<V = ijson::IValue, O = ijson::IValue>>(
     manager: M,
     ctx: &Context,
     args: Vec<RedisString>,
@@ -2370,36 +2370,51 @@ pub fn json_str_append_command_impl<M: Manager>(
     }
 
     let mut redis_key = manager.open_key_write(ctx, key)?;
-    redis_key
-        .get_value()?
-        .ok_or_else(RedisError::nonexistent_key)?;
-    let mut query = compile_readonly(path.get_path())?;
-    if let Some(steps) = query.write_steps() {
-        // Every match at one depth and nothing to create: append where the walk finds
-        // it, unless this holder leaves it to the two-phase path below (`None`).
-        if seeds_nothing(&mut redis_key, &steps)? {
-            if let Some(results) = redis_key.str_append_steps(&steps, json)? {
-                return finish_multi_write(
-                    manager,
-                    &mut redis_key,
-                    ctx,
-                    "json.strappend",
-                    results,
-                    path.is_legacy().then_some("not a string"),
-                    RedisValue::from,
-                );
+    let (key, current) = redis_key.get_value_with_key()?;
+    let doc = current.ok_or_else(RedisError::nonexistent_key)?;
+    let prepared = crate::schema::validate_strappend(
+        &manager,
+        ctx,
+        key.as_slice(),
+        doc,
+        path.get_path(),
+        json,
+    )?;
+    // Auto-creation still needs the original seeding pass for missing destinations.
+    let paths = if let Some(targets) = prepared.filter(|_| !auto_create_enabled()) {
+        targets
+            .into_iter()
+            .map(|target| target.map(|(update, _)| update.into_path().to_string_path()))
+            .collect()
+    } else {
+        let mut query = compile_readonly(path.get_path())?;
+        if let Some(steps) = query.write_steps() {
+            // Every match at one depth and nothing to create: append where the walk finds
+            // it, unless this holder leaves it to the two-phase path below (`None`).
+            if seeds_nothing(&mut redis_key, &steps)? {
+                if let Some(results) = redis_key.str_append_steps(&steps, json)? {
+                    return finish_multi_write(
+                        manager,
+                        &mut redis_key,
+                        ctx,
+                        "json.strappend",
+                        results,
+                        path.is_legacy().then_some("not a string"),
+                        RedisValue::from,
+                    );
+                }
             }
         }
-    }
-    // The empty string leaves the append below to produce `json` on its own.
-    let paths = seed_missing_paths_compiled(
-        &manager,
-        &mut redis_key,
-        ctx,
-        "json.strappend",
-        query,
-        Seed::EmptyString { suffix: json },
-    )?;
+        // The empty string leaves the append below to produce `json` on its own.
+        seed_missing_paths_compiled(
+            &manager,
+            &mut redis_key,
+            ctx,
+            "json.strappend",
+            query,
+            Seed::EmptyString { suffix: json },
+        )?
+    };
 
     if path.is_legacy() {
         json_str_append_legacy(

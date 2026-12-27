@@ -308,6 +308,73 @@ pub(crate) fn prepare_toggle<T: SelectValue>(query: Query, doc: &T) -> ToggleTar
     })
 }
 
+pub(crate) fn prepare_strappend<'a, T: SelectValue>(
+    query: Query,
+    doc: &'a T,
+) -> Vec<Option<(TypedUpdate, &'a str)>> {
+    find_all_paths_compiled(query, doc, |value, path| {
+        // RedisJSON borrows strings from the document. Owned matches are temporary
+        // numbers from packed arrays, so STRAPPEND can skip them.
+        let ValueRef::Borrowed(value) = *value else {
+            return None;
+        };
+        Some((TypedUpdate::Set(SetUpdateInfo { path }), value.as_str()?))
+    })
+}
+
+/// Project only missing STRAPPEND branches. Keep the original write path for replies.
+pub(crate) fn prepare_strappend_inserts<M: Manager<V = ijson::IValue, O = ijson::IValue>>(
+    manager: &M,
+    mut query: Query,
+    doc: &ijson::IValue,
+    json: &str,
+) -> RedisResult<Vec<(TypedUpdate, ijson::IValue)>> {
+    use ijson::IValue;
+
+    let suffix = object_suffix(&mut query);
+    if suffix.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut resolved = resolve_paths(query, doc, &suffix)?;
+    if resolved.pending.is_empty() {
+        return Ok(Vec::new());
+    }
+    let text = crate::ivalue_manager::str_append_operand(json)?;
+    let leaf = IValue::from(text.as_str());
+    let mut inserts = SmallVec::new();
+    let groups = group_creations(
+        resolved.pending,
+        &mut resolved.targets,
+        &suffix,
+        &leaf,
+        false,
+        false,
+        Some(&mut inserts),
+    )?;
+    inserts
+        .into_iter()
+        .zip(groups)
+        .map(|(update, group)| {
+            // Equal suffixes are adjacent in prefix-depth order. Each match appends once.
+            let mut branch = if group.paths.len() == 1 {
+                build_branch(manager, group.paths[0], leaf.clone())?
+            } else {
+                build_creation_subtree(manager, &group.paths, None, &leaf)?
+            };
+            for repeated in group.paths.chunk_by(|a, b| a == b).filter(|p| p.len() > 1) {
+                let value = repeated[0]
+                    .iter()
+                    .try_fold(&mut branch, |node, key| {
+                        node.as_object_mut()?.get_mut(key.as_str())
+                    })
+                    .ok_or_else(err_invalid_path)?;
+                *value = IValue::from(text.repeat(repeated.len()).as_str());
+            }
+            Ok((update, branch))
+        })
+        .collect()
+}
+
 pub(crate) fn cleared_value(value: &ijson::IValue) -> ijson::IValue {
     match value.get_type() {
         SelectValueType::Object => ijson::IObject::new().into(),

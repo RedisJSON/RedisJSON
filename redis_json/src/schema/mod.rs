@@ -507,6 +507,58 @@ pub(crate) fn validate_toggle(
     Ok(prepared)
 }
 
+pub(crate) fn validate_strappend<'a, M: crate::manager::Manager<V = IValue, O = IValue>>(
+    manager: &M,
+    ctx: &Context,
+    key: &[u8],
+    document: &'a IValue,
+    path: &str,
+    json: &str,
+) -> RedisResult<Option<Vec<Option<(TypedUpdate, &'a str)>>>> {
+    use crate::auto_create::{auto_create_enabled, prepare_strappend, prepare_strappend_inserts};
+    use crate::ivalue_manager::{str_append_operand, str_append_result};
+    use crate::manager::compile_readonly;
+
+    let mut prepared = None;
+    let mut values = SmallVec::<[_; 4]>::new();
+    let mut inserts = Vec::new();
+    validate_changes(ctx, key, document, || {
+        let query = compile_readonly(path)?;
+        if auto_create_enabled() {
+            inserts = prepare_strappend_inserts(manager, query.clone(), document, json)?;
+        }
+        let paths = prepared.insert(prepare_strappend(query, document));
+        // Keep every match for writing, but validate only the final string per path.
+        let mut targets: SmallVec<[_; 4]> = paths.iter().flatten().collect();
+        targets.sort_unstable_by_key(|(update, _)| update.path());
+        if !targets.is_empty() {
+            let suffix = str_append_operand(json)?;
+            for (count, (update, original)) in targets
+                .into_iter()
+                .dedup_by_with_count(|a, b| a.0.path() == b.0.path())
+            {
+                let mut result = str_append_result(original, &suffix);
+                for _ in 1..count {
+                    result.push_str(&suffix);
+                }
+                values.push((update, IValue::from(result.as_str())));
+            }
+        }
+        Ok(values
+            .iter()
+            .filter(|(update, _)| !update.path().is_empty())
+            .map(|(u, v)| (*u, Some(v)))
+            .chain(inserts.iter().map(|(u, v)| (u, Some(v)))))
+    })?;
+    if let [(update, value)] = values.as_slice() {
+        if update.path().is_empty() {
+            validate_document(ctx, key, value)?;
+        }
+    }
+    drop(values);
+    Ok(prepared)
+}
+
 pub(crate) fn validate_clear(
     ctx: &Context,
     key: &[u8],
