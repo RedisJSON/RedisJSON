@@ -1938,11 +1938,18 @@ pub fn json_del_command_impl<M: Manager>(
             .get_value()?
             .and_then(|v| v.is_empty())
             .unwrap_or(false);
-        if is_empty || path == JSON_ROOT_PATH {
+        let removed_key = is_empty || path == JSON_ROOT_PATH;
+        if removed_key {
             redis_key.delete()?;
         }
         redis_key.notify_keyspace_event(ctx, "json.del")?;
+        let notified = if removed_key {
+            crate::path_expiration::notify(ctx, &key, NotifyEvent::GENERIC, c"del", &[])
+        } else {
+            Ok(())
+        };
         manager.apply_changes(ctx);
+        notified?;
     }
 
     Ok(deleted.into())

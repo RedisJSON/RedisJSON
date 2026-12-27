@@ -433,13 +433,17 @@ fn expire_now<M: Manager>(
         Ok(replies)
     });
     if deleted {
-        if holder
+        let removed_key = holder
             .get_value()?
-            .is_some_and(|v| v.is_empty() == Some(true))
-        {
+            .is_some_and(|v| v.is_empty() == Some(true));
+        if removed_key {
             holder.delete()?;
         }
         refresh_index(ctx, key);
+        notify(ctx, key, NotifyEvent::MODULE, c"json.del", &[])?;
+        if removed_key {
+            notify(ctx, key, NotifyEvent::GENERIC, c"del", &[])?;
+        }
     }
     result
 }

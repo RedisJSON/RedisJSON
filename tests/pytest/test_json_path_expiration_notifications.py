@@ -82,3 +82,26 @@ def test_deadline_changes_publish_one_event_per_command():
         pipe.execute_command('JSON.PEXPIREAT', 'doc', FUTURE, 'PATHS', 1, '$.k')
         pipe.execute()
         env.assertEqual(drain().get('doc', []), ['json.expire', 'json.expire'], message='MULTI')
+
+
+def test_removing_the_last_member_publishes_del():
+    env = _env()
+    conn = env.getConnection()
+    with _events(conn) as drain:
+        for document, command, events in [
+            ('{"a":1,"k":1}', ('JSON.PEXPIREAT', 'doc', 1, 'PATHS', 2, '$.a', '$.missing'), ['json.del']),
+            ('{"a":1,"k":1}', ('JSON.PEXPIREAT', 'doc', 1, 'XX', 'PATHS', 1, '$.a'), []),
+            ('{"a":1}', ('JSON.PEXPIREAT', 'doc', 1, 'PATHS', 1, '$.a'), ['json.del', 'del']),
+            ('{"a":1,"k":1}', ('JSON.DEL', 'doc', '$.a'), ['json.del']),
+            ('{"a":1,"k":1}', ('JSON.DEL', 'doc', '$.missing'), []),
+            ('{"a":1}', ('JSON.FORGET', 'doc', '$.a'), ['json.del', 'del']),
+            ('{"a":1,"k":1}', ('JSON.DEL', 'doc'), ['json.del', 'del']),
+            ('[1]', ('JSON.DEL', 'doc', '$[0]'), ['json.del', 'del']),
+            ('1', ('JSON.DEL', 'doc', '$'), ['json.del', 'del']),
+        ]:
+            conn.delete('doc')
+            conn.execute_command('JSON.SET', 'doc', '$', document)
+            drain()
+            conn.execute_command(*command)
+            env.assertEqual(drain().get('doc', []), events, message=f'{document} {command}')
+            env.assertEqual(conn.exists('doc'), 0 if 'del' in events else 1, message=f'{document} {command}')
