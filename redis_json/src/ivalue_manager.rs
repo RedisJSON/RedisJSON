@@ -157,6 +157,15 @@ fn remove(mut path: Vec<String>, root: &mut IValue) -> bool {
         .is_some()
 }
 
+fn remove_member_path(mut root: &mut IValue, path: &[String]) -> Option<IValue> {
+    // A missing field or non-object parent is already a no-op; no existence check is needed.
+    let (field, parents) = path.split_last()?;
+    for name in parents {
+        root = root.as_object_mut()?.get_mut(name.as_str())?;
+    }
+    root.as_object_mut()?.remove(field.as_str())
+}
+
 /// Visit every node `steps` selects below `node`, in match order, with mutable access.
 /// `depth` is the depth of `node`. Mirrors json_path's evaluators,
 /// `PathCalculator::calc_with_paths_on_ir` and `PathCalculator::calc_static`, for the
@@ -990,6 +999,13 @@ impl<'a> WriteHolder<IValue, IValue> for IValueKeyHolderWrite<'a> {
         Ok(remove(path, root))
     }
 
+    fn delete_member_path(&mut self, path: &[String]) -> RedisResult<bool> {
+        Ok(self
+            .get_value()?
+            .and_then(|root| remove_member_path(root, path))
+            .is_some())
+    }
+
     fn incr_by(&mut self, path: Vec<String>, num: &str) -> RedisResult<Number> {
         self.do_num_op(path, num, i128::checked_add, |f1, f2| f1 + f2)
     }
@@ -1372,6 +1388,14 @@ impl<'a> Manager for RedisIValueJsonKeyManager<'a> {
         value.clone()
     }
 
+    fn clone_without_members(&self, value: &IValue, paths: &[&[String]]) -> RedisResult<IValue> {
+        let mut visible = value.clone();
+        for path in paths {
+            remove_member_path(&mut visible, path);
+        }
+        Ok(visible)
+    }
+
     fn create_object(&self, fields: Vec<(String, IValue)>) -> RedisResult<IValue> {
         let mut object =
             IObject::with_capacity(fields.len()).map_err(|e| RedisError::String(e.to_string()))?;
@@ -1742,6 +1766,43 @@ mod tests {
             });
         }
         assert_eq!(checked, paths.len());
+    }
+
+    #[test]
+    fn remove_member_path_follows_only_object_keys() {
+        let mut doc: IValue =
+            serde_json::from_str(r#"{"obj":{"0":{"a.b":1}},"arr":[{"a.b":2}]}"#).unwrap();
+        let path = keys(&["obj", "0", "a.b"]);
+        assert_eq!(remove_member_path(&mut doc, &path), Some(1.into()));
+        assert_eq!(remove_member_path(&mut doc, &path), None);
+        assert_eq!(
+            remove_member_path(&mut doc, &keys(&["arr", "0", "a.b"])),
+            None
+        );
+        assert_eq!(remove_member_path(&mut doc, &keys(&["arr", "0"])), None);
+        assert_eq!(
+            serde_json::to_string(&doc).unwrap(),
+            r#"{"obj":{"0":{}},"arr":[{"a.b":2}]}"#
+        );
+    }
+
+    #[test]
+    fn generic_clone_without_members_filters_only_requested_object_members() {
+        let original = r#"{"obj":{"a.b":1,"a":{"b":2},"drop":3},"arr":[4]}"#;
+        let doc: IValue = serde_json::from_str(original).unwrap();
+        let visible = crate::path_expiration::clone_without_members(
+            &manager(),
+            &doc,
+            &[
+                &keys(&["obj", "a.b"]),
+                &keys(&["obj", "drop"]),
+                &keys(&["arr", "0"]),
+            ],
+        )
+        .unwrap();
+        let expected: IValue = serde_json::from_str(r#"{"obj":{"a":{"b":2}},"arr":[4]}"#).unwrap();
+        assert_eq!(visible, expected);
+        assert_eq!(serde_json::to_string(&doc).unwrap(), original);
     }
 
     #[test]

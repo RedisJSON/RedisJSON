@@ -282,6 +282,10 @@ coverage:
 	$(SHOW)$(MAKE) build COV=1
 	$(SHOW)$(COVERAGE_RESET.llvm)
 	$(SHOW)$(MAKE) test COV=1
+ifeq ($(QUICK):$(SLAVES):$(TEST),1::)
+	$(SHOW)$(MAKE) pytest COV=1 GEN=0 SLAVES=1 AOF=0 CLUSTER=0 PARALLEL=0 \
+		TEST=test_json_path_expiration.py:test_replica_reads_hide_expired_members_without_sweeping
+endif
 	$(SHOW)$(COVERAGE_COLLECT_REPORT.llvm)
 
 .PHONY: coverage
