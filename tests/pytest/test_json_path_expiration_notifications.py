@@ -189,3 +189,80 @@ def test_active_expiration_publishes_in_the_keys_db():
                 finally:
                     conn.execute_command('CONFIG', 'SET', TIME_PERCENT, 0)
                 env.assertEqual(drain().get('doc', []), events, message=document)
+
+
+def test_replica_publishes_what_it_replays():
+    env = _env()
+    if not env.useSlaves:
+        env.skip()
+    primary, replica = env.getConnection(), env.getSlaveConnection()
+    with _events(primary) as on_primary, _events(replica) as on_replica:
+        def step(command, primary_events, replica_events):
+            primary.execute_command(*command)
+            env.assertEqual(primary.execute_command('WAIT', 1, 10000), 1)
+            env.assertEqual(on_primary().get('doc', []), primary_events, message=f'primary: {command}')
+            env.assertEqual(on_replica().get('doc', []), replica_events, message=f'replica: {command}')
+
+        _both(primary, 'abk')
+        env.assertEqual(primary.execute_command('WAIT', 1, 10000), 1)
+        on_primary(), on_replica()
+        step(('JSON.PEXPIREAT', 'doc', FUTURE, 'PATHS', 2, '$.a', '$.missing'), ['json.expire'], ['json.expire'])
+        step(('JSON.PERSIST', 'doc', 'PATHS', 1, '$.a'), ['json.persist'], ['json.persist'])
+        step(('JSON.PEXPIRE', 'doc', 25, 'PATHS', 2, '$.a', '$.b'), ['json.expire'], ['json.expire'])
+        sleep(0.05)
+        env.assertEqual(replica.execute_command('JSON.GET', 'doc'), '{"k":1}')
+        env.assertEqual(on_replica().get('doc', []), [], message='replica read of hidden members')
+        step(('JSON.GET', 'doc'), ['json.expired'], ['json.del', 'json.del'])
+        original = replica.config_get('replica-read-only')['replica-read-only']
+        replica.config_set('replica-read-only', 'no')
+        try:
+            env.assertEqual(replica.execute_command('JSON.PEXPIREAT', 'doc', 1, 'PATHS', 1, '$.k'), [1])
+            env.assertEqual(on_replica().get('doc', []), ['json.expire'], message='past deadline on a writable replica')
+            env.assertEqual(replica.execute_command('JSON.PEXPIREAT', 'doc', FUTURE, 'PATHS', 1, '$.k'), [-2])
+            env.assertEqual(on_replica().get('doc', []), [], message='deadline command on a hidden member')
+        finally:
+            replica.config_set('replica-read-only', original)
+        step(('JSON.PEXPIREAT', 'doc', 1, 'PATHS', 1, '$.k'), ['json.del', 'del'], ['json.del', 'del'])
+
+
+def test_events_match_hash():
+    env = _env()
+    conn = env.getConnection()
+
+    def check(seen, events, message):
+        env.assertEqual(seen.get('doc', []), events, message=f'json: {message}')
+        env.assertEqual([HASH_TO_JSON[e] for e in seen.get('hash', [])], events, message=f'hash: {message}')
+
+    with _events(conn) as drain:
+        for setup, commands, events in [
+            (('abk',), _deadline(FUTURE, ['a', 'b']), ['json.expire']),
+            (('abk',), _deadline(FUTURE, ['a', 'zz'], 'XX'), []),
+            (('abk',), _deadline(FUTURE, ['a', 'zz']), ['json.expire']),
+            (('abk', '', 'a'), (('JSON.PERSIST', 'doc', 'PATHS', 2, '$.a', '$.b'),
+                                ('HPERSIST', 'hash', 'FIELDS', 2, 'a', 'b')), ['json.persist']),
+            (('abk',), _deadline(1, ['a', 'b']), ['json.del']),
+            (('a',), _deadline(1, ['a']), ['json.del', 'del']),
+            (('abk', 'ab'), _deadline(FUTURE, ['a', 'b']), ['json.expired']),
+            (('ab', 'ab'), _deadline(FUTURE, ['a', 'b']), ['json.expired', 'del']),
+            (('abk',), (('JSON.DEL', 'doc', '$.a'), ('HDEL', 'hash', 'a')), ['json.del']),
+            (('a',), (('JSON.DEL', 'doc', '$.a'), ('HDEL', 'hash', 'a')), ['json.del', 'del']),
+        ]:
+            _both(conn, *setup)
+            drain()
+            for command in commands:
+                conn.execute_command(*command)
+            check(drain(), events, f'{setup} {commands[0]}')
+        for members, events in [('abk', ['json.expired']), ('ab', ['json.expired', 'del'])]:
+            _both(conn, members, 'ab')
+            drain()
+            conn.execute_command('DEBUG', 'SET-ACTIVE-EXPIRE', 1)
+            conn.execute_command('CONFIG', 'SET', TIME_PERCENT, 5)
+            try:
+                end = monotonic() + 3
+                while (conn.hlen('hash') > len(members) - 2
+                       or conn.execute_command('JSON.MGET', 'doc', '$.a') == ['[1]']) and monotonic() < end:
+                    sleep(0.02)
+            finally:
+                conn.execute_command('CONFIG', 'SET', TIME_PERCENT, 0)
+                conn.execute_command('DEBUG', 'SET-ACTIVE-EXPIRE', 0)
+            check(drain(), events, f'active expiration of a and b in {members}')
