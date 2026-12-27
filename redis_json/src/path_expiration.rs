@@ -283,6 +283,7 @@ pub fn sweep<M: Manager>(manager: &M, ctx: &Context, key: &RedisString) -> Redis
         return Ok(0);
     }
     let mut empty_key = None;
+    let mut expired = false;
     let result = with_due_entries(ctx, key, id, |entries, now, _read_key| {
         let mut holder = manager.open_key_write(ctx, key.safe_clone(ctx))?;
         let mut deleted = HashSet::new();
@@ -292,7 +293,8 @@ pub fn sweep<M: Manager>(manager: &M, ctx: &Context, key: &RedisString) -> Redis
             }
             propagate_deletion(ctx, key, path)
         });
-        if !deleted.is_empty() {
+        expired = !deleted.is_empty();
+        if expired {
             if holder
                 .get_value()?
                 .is_some_and(|v| v.is_empty() == Some(true))
@@ -307,9 +309,19 @@ pub fn sweep<M: Manager>(manager: &M, ctx: &Context, key: &RedisString) -> Redis
         result
     });
     if !matches!(result, Ok(None)) {
+        let removed_key = empty_key.is_some();
         let delete_result = empty_key.map_or(Ok(()), |mut holder| holder.delete());
         refresh_index(ctx, key);
+        let notified = if expired {
+            notify(ctx, key, NotifyEvent::MODULE, c"json.expired", &[])
+        } else {
+            Ok(())
+        };
         delete_result?;
+        notified?;
+        if removed_key {
+            notify(ctx, key, NotifyEvent::GENERIC, c"del", &[])?;
+        }
     }
     Ok(result?.unwrap_or(0))
 }

@@ -105,3 +105,87 @@ def test_removing_the_last_member_publishes_del():
             conn.execute_command(*command)
             env.assertEqual(drain().get('doc', []), events, message=f'{document} {command}')
             env.assertEqual(conn.exists('doc'), 0 if 'del' in events else 1, message=f'{document} {command}')
+
+
+def test_expiry_publishes_json_expired_before_the_command_event():
+    env = _env()
+    conn = env.getConnection()
+    with _events(conn) as drain:
+        for members, expired, command, events in [
+            ('abk', 'ab', ('JSON.GET', 'doc'), ['json.expired']),
+            ('abk', 'a', ('JSON.NUMINCRBY', 'doc', '$.k', 1), ['json.expired', 'json.numincrby']),
+            ('abk', 'ab', ('JSON.PEXPIREAT', 'doc', FUTURE, 'PATHS', 1, '$.a'), ['json.expired']),
+            ('ab', 'ab', ('JSON.GET', 'doc'), ['json.expired', 'del']),
+            ('ab', 'ab', ('JSON.SET', 'doc', '$', '{}'), ['json.expired', 'del', 'json.set']),
+            ('abk', 'ab', ('JSON.MGET', 'doc', '$.k'), []),
+            ('abk', 'ab', ('JSON.PTTL', 'doc', 'PATHS', 1, '$.a'), []),
+            ('abk', 'ab', ('JSON.PERSIST', 'doc', 'PATHS', 1, '$.a'), []),
+        ]:
+            _both(conn, members, expired)
+            drain()
+            conn.execute_command(*command)
+            env.assertEqual(drain().get('doc', []), events, message=' '.join(map(str, command)))
+
+
+def test_copy_publishes_json_expired_for_source_and_destination():
+    env = _env()
+    conn = env.getConnection()
+    with _events(conn) as drain:
+        _both(conn, 'ak', 'a')
+        conn.execute_command('JSON.SET', 'dst', '$', '{"x":1,"y":1}')
+        conn.execute_command('JSON.PEXPIRE', 'dst', 25, 'PATHS', 1, '$.x')
+        sleep(0.05)
+        drain()
+        conn.execute_command('JSON.COPY', 'doc', '$.k', 'dst', '$.z')
+        seen = drain()
+        env.assertEqual(seen.get('doc', []), ['json.expired'])
+        env.assertEqual(seen.get('dst', []), ['json.expired', 'json.copy'])
+
+
+def test_stale_deadline_publishes_nothing():
+    env = _env()
+    conn = env.getConnection()
+    with _events(conn) as drain:
+        _both(conn, 'ak')
+        conn.execute_command('JSON.PEXPIRE', 'doc', 25, 'PATHS', 1, '$.a')
+        conn.execute_command('JSON.MSET', 'doc', '$', '{"k":1}')
+        sleep(0.05)
+        drain()
+        env.assertEqual(conn.execute_command('JSON.GET', 'doc'), '{"k":1}')
+        env.assertEqual(drain().get('doc', []), [])
+
+
+def test_paused_primary_publishes_nothing():
+    env = _env()
+    if env.useSlaves or env.useAof:
+        env.skip()
+    conn = env.getConnection()
+    with _events(conn) as drain:
+        _both(conn, 'ak', 'a')
+        drain()
+        conn.execute_command('CLIENT', 'PAUSE', 5000, 'WRITE')
+        try:
+            env.assertEqual(conn.execute_command('JSON.GET', 'doc'), '{"k":1}')
+            env.assertEqual(drain().get('doc', []), [])
+        finally:
+            conn.execute_command('CLIENT', 'UNPAUSE')
+
+
+def test_active_expiration_publishes_in_the_keys_db():
+    env = _env()
+    with env.getConnection().client() as conn:
+        conn.select(1)
+        with _events(conn, db=1) as drain:
+            for document, events in [('{"a":1,"k":1}', ['json.expired']), ('{"a":1}', ['json.expired', 'del'])]:
+                conn.delete('doc')
+                conn.execute_command('JSON.SET', 'doc', '$', document)
+                conn.execute_command('JSON.PEXPIRE', 'doc', 25, 'PATHS', 1, '$.a')
+                drain()
+                conn.execute_command('CONFIG', 'SET', TIME_PERCENT, 5)
+                try:
+                    end = monotonic() + 3
+                    while conn.execute_command('JSON.MGET', 'doc', '$.a') == ['[1]'] and monotonic() < end:
+                        sleep(0.02)
+                finally:
+                    conn.execute_command('CONFIG', 'SET', TIME_PERCENT, 0)
+                env.assertEqual(drain().get('doc', []), events, message=document)
