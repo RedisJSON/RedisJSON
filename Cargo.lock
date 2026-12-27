@@ -1033,7 +1033,7 @@ dependencies = [
 [[package]]
 name = "redis-module"
 version = "2.0.8"
-source = "git+https://github.com/RedisLabsModules/redismodule-rs?rev=019f2a0bb240cab7fd41f8735f242202225e0d9c#019f2a0bb240cab7fd41f8735f242202225e0d9c"
+source = "git+https://github.com/RedisLabsModules/redismodule-rs?rev=a3bb446c98165291ad7ed8fc32417d08ce68d114#a3bb446c98165291ad7ed8fc32417d08ce68d114"
 dependencies = [
  "backtrace",
  "bindgen",
@@ -1056,7 +1056,7 @@ dependencies = [
 [[package]]
 name = "redis-module-common"
 version = "0.1.1"
-source = "git+https://github.com/RedisLabsModules/redismodule-rs?rev=019f2a0bb240cab7fd41f8735f242202225e0d9c#019f2a0bb240cab7fd41f8735f242202225e0d9c"
+source = "git+https://github.com/RedisLabsModules/redismodule-rs?rev=a3bb446c98165291ad7ed8fc32417d08ce68d114#a3bb446c98165291ad7ed8fc32417d08ce68d114"
 dependencies = [
  "serde",
 ]
@@ -1064,7 +1064,7 @@ dependencies = [
 [[package]]
 name = "redis-module-macros"
 version = "2.0.8"
-source = "git+https://github.com/RedisLabsModules/redismodule-rs?rev=019f2a0bb240cab7fd41f8735f242202225e0d9c#019f2a0bb240cab7fd41f8735f242202225e0d9c"
+source = "git+https://github.com/RedisLabsModules/redismodule-rs?rev=a3bb446c98165291ad7ed8fc32417d08ce68d114#a3bb446c98165291ad7ed8fc32417d08ce68d114"
 dependencies = [
  "proc-macro2",
  "quote 1.0.45",
@@ -1077,7 +1077,7 @@ dependencies = [
 [[package]]
 name = "redis-module-macros-internals"
 version = "2.0.8"
-source = "git+https://github.com/RedisLabsModules/redismodule-rs?rev=019f2a0bb240cab7fd41f8735f242202225e0d9c#019f2a0bb240cab7fd41f8735f242202225e0d9c"
+source = "git+https://github.com/RedisLabsModules/redismodule-rs?rev=a3bb446c98165291ad7ed8fc32417d08ce68d114#a3bb446c98165291ad7ed8fc32417d08ce68d114"
 dependencies = [
  "lazy_static",
  "proc-macro2",

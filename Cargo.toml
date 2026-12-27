@@ -4,11 +4,11 @@ resolver = "2"
 members = ["json_path", "redis_json"]
 
 [workspace.dependencies]
-redis-module = { git = "https://github.com/RedisLabsModules/redismodule-rs", rev = "019f2a0bb240cab7fd41f8735f242202225e0d9c", default-features = false, features = [
+redis-module = { git = "https://github.com/RedisLabsModules/redismodule-rs", rev = "a3bb446c98165291ad7ed8fc32417d08ce68d114", default-features = false, features = [
     "min-redis-compatibility-version-7-4",
     "bindgen-runtime",
 ] }
-redis-module-macros = { git = "https://github.com/RedisLabsModules/redismodule-rs", rev = "019f2a0bb240cab7fd41f8735f242202225e0d9c" }
+redis-module-macros = { git = "https://github.com/RedisLabsModules/redismodule-rs", rev = "a3bb446c98165291ad7ed8fc32417d08ce68d114" }
 ijson = { git = "https://github.com/RedisJSON/ijson", rev = "8489133f42ed4c811a01fb36ac410cf71d4fc595", default-features = false }
 # Pin serde_json below the version range that switched float formatting (ryu -> zmij),
 # to keep exponent formatting stable (e.g. `e308` vs `e+308`) and avoid test churn on `cargo update`.

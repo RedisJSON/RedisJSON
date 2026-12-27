@@ -1,11 +1,12 @@
 use crate::manager::{Manager, ReadHolder, WriteHolder};
 use json_path::select_value::SelectValue;
 use redis_module::{
-    key::RedisKey, raw, Context, ContextFlags, RedisError, RedisResult, RedisString, Status,
+    key::RedisKey, raw, Context, ContextFlags, NotifyEvent, RedisError, RedisResult, RedisString,
+    Status,
 };
 use std::borrow::Borrow;
 use std::collections::{HashMap, HashSet};
-use std::ffi::{c_char, c_int, c_void};
+use std::ffi::{c_char, c_int, c_void, CStr};
 use std::sync::atomic::{AtomicI32, Ordering};
 
 pub mod active;
@@ -233,6 +234,40 @@ fn propagate_deletion(ctx: &Context, key: &RedisString, path: &[String]) -> Redi
         return Err(RedisError::Str(
             "ERR could not propagate JSON path deletion",
         ));
+    }
+    Ok(())
+}
+
+#[expect(dead_code)]
+pub(crate) fn notify(
+    ctx: &Context,
+    key: &RedisString,
+    event: &CStr,
+    paths: &[RedisString],
+) -> RedisResult<()> {
+    let class = NotifyEvent::MODULE.bits();
+    let mut subkeys: Vec<_> = paths.iter().map(|path| path.inner).collect();
+    // SAFETY: Redis fills the API table once at module load; the key, event and subkeys outlive the call.
+    let status = unsafe {
+        match raw::RedisModule_NotifyKeyspaceEventWithSubkeys {
+            Some(with_subkeys) if !subkeys.is_empty() => with_subkeys(
+                ctx.get_raw(),
+                class,
+                event.as_ptr(),
+                key.inner,
+                subkeys.as_mut_ptr(),
+                subkeys.len() as c_int,
+            ),
+            _ => raw::RedisModule_NotifyKeyspaceEvent.unwrap()(
+                ctx.get_raw(),
+                class,
+                event.as_ptr(),
+                key.inner,
+            ),
+        }
+    };
+    if status != raw::REDISMODULE_OK as c_int {
+        return Err(RedisError::Str("failed notify key space event"));
     }
     Ok(())
 }
