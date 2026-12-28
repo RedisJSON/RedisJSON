@@ -3365,7 +3365,7 @@ macro_rules! json_arrpop_command {
     };
 }
 
-pub fn json_arr_pop_command_impl<M: Manager>(
+pub fn json_arr_pop_command_impl<M: Manager<V = ijson::IValue, O = ijson::IValue>>(
     manager: M,
     ctx: &Context,
     args: Vec<RedisString>,
@@ -3414,6 +3414,7 @@ pub fn json_arr_pop_command_impl<M: Manager>(
     };
     //args.done()?;
 
+    let rules = Rules::for_key(ctx, key.as_slice());
     let mut redis_key = manager.open_key_write(ctx, key)?;
     if path.is_legacy() {
         if format_options.format != ReplyFormat::STRINGS {
@@ -3421,62 +3422,80 @@ pub fn json_arr_pop_command_impl<M: Manager>(
                 "Legacy paths are supported only with FORMAT STRINGS",
             ));
         }
-
-        json_arr_pop_legacy(manager, &mut redis_key, ctx, path.get_path(), index)
-    } else {
-        json_arr_pop_impl(
-            manager,
-            &mut redis_key,
-            ctx,
-            path.get_path(),
-            index,
-            &format_options,
-        )
+        if rules.is_empty() {
+            return json_arr_pop_legacy(manager, &mut redis_key, ctx, path.get_path(), index);
+        }
     }
+    json_arr_pop_impl(
+        manager,
+        &mut redis_key,
+        ctx,
+        &path,
+        index,
+        &format_options,
+        &rules,
+    )
 }
 
-fn json_arr_pop_impl<M: Manager>(
+fn json_arr_pop_impl<M: Manager<V = ijson::IValue, O = ijson::IValue>>(
     manager: M,
     redis_key: &mut M::WriteHolder,
     ctx: &Context,
-    path: &str,
+    path: &Path,
     index: i64,
     format_options: &ReplyFormatOptions,
+    rules: &Rules,
 ) -> RedisResult {
+    let finish =
+        |manager: M, redis_key: &mut M::WriteHolder, popped: Vec<Option<Option<ijson::IValue>>>| {
+            if path.is_legacy() {
+                let last = popped
+                    .into_iter()
+                    .flatten()
+                    .last()
+                    .ok_or_else(|| err_invalid_path_or("not an array"))?;
+                let reply = last.map_or(Ok(RedisValue::Null), |v| {
+                    serde_json::to_string(&v).map(Into::into)
+                })?;
+                redis_key.notify_keyspace_event(ctx, "json.arrpop")?;
+                manager.apply_changes(ctx);
+                return Ok(reply);
+            }
+            let mut need_notify = false;
+            let res = popped
+                .into_iter()
+                .map(|p| match p.flatten() {
+                    None => Ok(RedisValue::Null),
+                    Some(v) => {
+                        let v = &v;
+                        need_notify = true;
+                        if format_options.is_resp3_reply() {
+                            Ok(KeyValue::value_to_resp3(v, format_options))
+                        } else {
+                            Ok(serde_json::to_string(v)?.into())
+                        }
+                    }
+                })
+                .collect::<RedisResult<Vec<_>>>()?;
+            if need_notify {
+                redis_key.notify_keyspace_event(ctx, "json.arrpop")?;
+                manager.apply_changes(ctx);
+            }
+            Ok(res.into())
+        };
+
+    if !rules.is_empty() {
+        let popped = crate::write_plan::pop(&manager, rules, redis_key, path, index)?;
+        return finish(manager, redis_key, popped);
+    }
     redis_key
         .get_value()?
         .ok_or_else(RedisError::nonexistent_key)?;
-
-    let mut query = compile_readonly(path)?;
-    // Every match at one depth, unless this holder leaves it to the two-phase path
-    // below (`None`): each is a different array, so the order the two-phase command
-    // pops in (higher indexes first) changes nothing.
-    let popped = match query.write_steps() {
-        Some(steps) => redis_key.arr_pop_steps(&steps, index)?,
-        None => None,
-    };
-    if let Some(popped) = popped {
-        let mut need_notify = false;
-        let res = popped
-            .into_iter()
-            .map(|p| match p.flatten() {
-                None => Ok(RedisValue::Null),
-                Some(v) => {
-                    let v: &M::V = v.borrow();
-                    need_notify = true;
-                    if format_options.is_resp3_reply() {
-                        Ok(KeyValue::value_to_resp3(v, format_options))
-                    } else {
-                        Ok(serde_json::to_string(v)?.into())
-                    }
-                }
-            })
-            .collect::<RedisResult<Vec<_>>>()?;
-        if need_notify {
-            redis_key.notify_keyspace_event(ctx, "json.arrpop")?;
-            manager.apply_changes(ctx);
+    let mut query = compile_readonly(path.get_path())?;
+    if let Some(steps) = query.write_steps() {
+        if let Some(popped) = redis_key.arr_pop_steps(&steps, index)? {
+            return finish(manager, redis_key, popped);
         }
-        return Ok(res.into());
     }
 
     let root = redis_key

@@ -504,7 +504,7 @@ pub(crate) fn arr_insert_at(
 }
 
 /// ARRPOP on one array: the element removed (none for an empty array).
-fn arr_pop_at(v: PathValue<'_, '_>, index: i64) -> RedisResult<Option<IValue>> {
+pub(crate) fn arr_pop_at(v: PathValue<'_, '_>, index: i64) -> RedisResult<Option<IValue>> {
     let PathValue::IValue(v) = v else {
         return Err(crate::manager::err_bad_object());
     };

@@ -115,6 +115,34 @@ def test_arrinsert_deep_creation_and_existing_targets():
         env.expect('JSON.GET', key).equal('{"x":{"data":{"a":[2,1]}},"y":{"data":{"a":[2,2]}}}')
 
 
+def test_arrpop_repeated_indices_and_clamping(env):
+    schema = '{"items":{"enum":[[1,2,3,4],[1,4],[1,2],[3,4]]}}'
+    for key in _both_policies(env, schema):
+        for index, popped, final in [(1, ['2', '3'], '[1,4]'), (-2, ['3', '2'], '[1,4]'),
+                                     (99, ['4', '3'], '[1,2]'), (-99, ['1', '2'], '[3,4]')]:
+            env.expect('JSON.SET', key, '$', '[[1,2,3,4]]').ok()
+            env.expect('JSON.ARRPOP', key, '$[0]', index).error().contains('$[0]')
+            env.expect('JSON.ARRPOP', key, '$[0,0]', index).equal(popped)
+            env.expect('JSON.GET', key, '.[0]').equal(final)
+
+
+def test_arrpop_empty_and_null(env):
+    for key in _both_policies(env, '{"type":"array"}'):
+        env.expect('JSON.SET', key, '$', '[[null],[],1]').ok()
+        env.expect('JSON.ARRPOP', key, '$[0,1,2,0]').equal(['null', None, None, None])
+        env.expect('JSON.ARRPOP', key, '.[1]').equal(None)
+        env.expect('JSON.GET', key).equal('[[],[],1]')
+
+
+def test_arrpop_resp3():
+    env = Env(protocol=3, decodeResponses=True)
+    for key in _both_policies(env, '{"minItems":1}'):
+        env.expect('JSON.SET', key, '$', '[0,{"a":1}]').ok()
+        env.expect('JSON.ARRPOP', key, 'FORMAT', 'EXPAND', '$').equal([{'a': 1}])
+        env.expect('JSON.ARRPOP', key).error().contains("Schema 'rule'")
+        env.expect('JSON.GET', key).equal('[0]')
+
+
 def test_arrinsert_legacy_creation_preserves_numeric_key_ties():
     env = Env(moduleArgs='json-auto-create-deep-paths yes', noDefaultModuleArgs=True)
     for key in _both_policies(env, '{"type":"object"}'):

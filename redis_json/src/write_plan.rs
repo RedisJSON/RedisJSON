@@ -495,3 +495,41 @@ pub(crate) fn insert<M: Manager<V = IValue, O = IValue>>(
         insert,
     )
 }
+
+pub(crate) fn pop<M: Manager<V = IValue, O = IValue>>(
+    manager: &M,
+    rules: &Rules,
+    key: &mut M::WriteHolder,
+    path: &Path,
+    index: i64,
+) -> RedisResult<Vec<Option<Option<IValue>>>> {
+    let doc = key.get_value()?.ok_or_else(RedisError::nonexistent_key)?;
+    let pop = |leaf: PathValue<'_, '_>, _| crate::ivalue_manager::arr_pop_at(leaf, index);
+    let mut legacy_reply = path.is_legacy().then_some(0);
+    let plan = prepare_targets(
+        manager,
+        doc,
+        compile_readonly(path.get_path())?,
+        None,
+        legacy_reply.as_mut(),
+        |v| v.as_array().map(|a| a.len() as usize),
+        pop,
+    )?;
+    validate_arrays(rules, doc, &plan, |len, repeats, _| {
+        if len == 0 {
+            return Ok(None);
+        }
+        // Repeated pops remove one contiguous block. Its left edge is the
+        // normalized index on the last non-empty pop, even when clamped.
+        let count = repeats.min(len);
+        let at =
+            crate::redisjson::normalize_arr_start_index(index, (len - count + 1) as i64) as usize;
+        Ok(Some(ArrayDelta {
+            before: 0..at,
+            values: &[],
+            repeats: 0,
+            after: at + count..len,
+        }))
+    })?;
+    apply_arrays(plan, manager, key, None, legacy_reply, pop)
+}
