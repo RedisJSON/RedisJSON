@@ -138,3 +138,26 @@ def test_schema_prefix_block_parsing(env):
     env.expect('JSON.SCHEMA.BINDS', 'dup').equal([['a:', 'ALWAYS']])
     env.expect('JSON.SCHEMA.BIND', 'dup', 'PREFIX', 1, 'a:', 'POLICY', 'Modified_Only').ok()
     env.expect('JSON.SCHEMA.BINDS', 'dup').equal([['a:', 'MODIFIED_ONLY']])
+
+
+def test_schema_del_then_create_same_name(env):
+    # There is no in-place replace. DEL then CREATE leaves a window where writes are not
+    # validated, the new schema starts without bindings, and nothing rechecks old documents.
+    env.expect('JSON.SCHEMA.CREATE', 'adult', '{"properties":{"age":{"minimum":18}}}', 'PREFIX', 1, 'user:').ok()
+    env.expect('JSON.SET', 'user:1', '$', '{"age":30,"name":"a"}').ok()
+    env.expect('JSON.SCHEMA.DEL', 'adult').ok()
+    env.expect('JSON.SET', 'user:1', '$.age', '1').ok()
+
+    env.expect('JSON.SCHEMA.CREATE', 'adult', '{"properties":{"age":{"minimum":21}}}').ok()
+    env.expect('JSON.SCHEMA.BINDS', 'adult').equal([])
+    env.expect('JSON.SET', 'user:2', '$', '{"age":1}').ok()
+
+    env.expect('JSON.SCHEMA.BIND', 'adult', 'PREFIX', 1, 'user:').ok()
+    env.expect('JSON.SET', 'user:3', '$', '{"age":20}').error().contains('20 is less than the minimum of 21')
+    for key in ['user:1', 'user:2']:
+        env.assertEqual([v[0] for v in env.cmd('JSON.SCHEMA.VALIDATE', key)], ['adult'], message=key)
+    # MODIFIED_ONLY: an unrelated field still updates; the invalid one must be fixed to change.
+    env.expect('JSON.SET', 'user:1', '$.name', '"b"').ok()
+    env.expect('JSON.SET', 'user:1', '$.age', '19').error().contains("Schema 'adult' failed at $['age']")
+    env.expect('JSON.SET', 'user:1', '$.age', '21').ok()
+    env.expect('JSON.SCHEMA.VALIDATE', 'user:1').equal([])
