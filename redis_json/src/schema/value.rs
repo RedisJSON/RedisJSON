@@ -7,7 +7,7 @@
  * GNU Affero General Public License v3 (AGPLv3).
  */
 
-use super::{Change, CheckError, Edit};
+use super::{ArrayDelta, Change, CheckError, Edit};
 use std::borrow::Cow;
 
 use crate::key_value::KeyValue;
@@ -41,6 +41,28 @@ impl<V> Clone for ContainerRef<'_, V> {
     }
 }
 
+impl<'a, V: SchemaValue> ArrayDelta<'a, V> {
+    fn len(&self) -> usize {
+        self.before.len() + self.values.len() * self.repeats + self.after.len()
+    }
+
+    /// Map a final index to a borrowed operand or an original array element.
+    /// Only original elements can have pending edits below them.
+    fn get(&self, array: ContainerRef<'a, V>, index: usize) -> Option<NodeRef<'a, V>> {
+        let added = self.values.len() * self.repeats;
+        let original = if index < self.before.len() {
+            self.before.start + index
+        } else {
+            let offset = index - self.before.len();
+            if offset < added {
+                return Some(view(&self.values[offset % self.values.len()]));
+            }
+            self.after.clone().nth(offset - added)?
+        };
+        array.element(original, array.0.get_index(original)?)
+    }
+}
+
 impl<'a, V: SchemaValue> ContainerRef<'a, V> {
     fn child(
         &self,
@@ -64,6 +86,7 @@ impl<'a, V: SchemaValue> ContainerRef<'a, V> {
                     Change::Remove { .. } => None,
                     Change::Replace(value) => original.map(|_| view(value)),
                     Change::Insert { value, .. } => Some(view(value)),
+                    Change::Array(_) => Some(NodeRef(original?, matches, depth + 1)),
                 };
             }
         }
@@ -75,6 +98,21 @@ impl<'a, V: SchemaValue> ContainerRef<'a, V> {
             PTrackerElement::Key(name) => name.as_str().cmp(key),
             PTrackerElement::Index(_) => std::cmp::Ordering::Greater,
         })
+    }
+
+    /// Sorted edits put a change to the array itself before its children.
+    fn split_array(mut self) -> (Self, Option<&'a ArrayDelta<'a, V>>) {
+        if let [Edit {
+            path,
+            change: Change::Array(delta),
+        }, rest @ ..] = self.1
+        {
+            if path.len() == self.2 {
+                self.1 = rest;
+                return (self, Some(delta));
+            }
+        }
+        (self, None)
     }
 
     fn element(&self, index: usize, original: ValueRef<'a, V>) -> Option<NodeRef<'a, V>> {
@@ -179,8 +217,11 @@ impl<'a, V: SchemaValue> NodeRef<'a, V> {
         match step {
             PTrackerElement::Key(name) => self.as_object()?.get(name),
             PTrackerElement::Index(index) => {
-                let array = self.as_array()?;
-                array.element(*index, array.0.get_index(*index)?)
+                let (array, delta) = self.as_array()?.split_array();
+                match delta {
+                    Some(delta) => delta.get(array, *index),
+                    None => array.element(*index, array.0.get_index(*index)?),
+                }
             }
         }
     }
@@ -353,7 +394,9 @@ impl<'a, V: SchemaValue> Array<'a, Model<V>> for ContainerRef<'a, V> {
     type Node = NodeRef<'a, V>;
     type ElementsIter = Box<dyn Iterator<Item = NodeRef<'a, V>> + 'a>;
     fn len(&self) -> usize {
-        // SET only replaces array elements and never changes the array length.
+        if let (_, Some(delta)) = self.split_array() {
+            return delta.len();
+        }
         if matches!(
             self.1.first(),
             Some(Edit {
@@ -367,7 +410,14 @@ impl<'a, V: SchemaValue> Array<'a, Model<V>> for ContainerRef<'a, V> {
     }
 
     fn elements(&self) -> Self::ElementsIter {
-        let array = *self;
+        let (array, delta) = self.split_array();
+        if let Some(delta) = delta {
+            return Box::new((0..delta.len()).map(move |i| {
+                delta
+                    .get(array, i)
+                    .expect("prepared array ranges are in bounds")
+            }));
+        }
         Box::new(
             self.0
                 .values()

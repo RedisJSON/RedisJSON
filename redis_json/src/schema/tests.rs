@@ -1265,3 +1265,174 @@ fn matching_rules_check_the_same_proposed_object_in_order() {
         ));
     }
 }
+
+fn append<'a>(len: usize, values: &'a [IValue], repeats: usize) -> ArrayDelta<'a> {
+    ArrayDelta {
+        before: 0..len,
+        values,
+        repeats,
+        after: 0..0,
+    }
+}
+
+#[test]
+fn projected_array_borrows_operands_and_reports_their_final_indices() {
+    use jsonschema::json::{Array, Node};
+    let doc = IValue::from(vec![1i64, 2]);
+    let args = [iv(json!(3)), iv(json!({"n":4}))];
+    let edits = [Edit {
+        path: &[],
+        change: Change::Array(&append(2, &args, 1)),
+    }];
+    let projected = view(&doc).with_updates(&edits);
+    assert_eq!(projected.as_array().unwrap().len(), 4);
+    assert_eq!(
+        projected.child(&Index(1)).unwrap().to_value().as_ref(),
+        &json!(2)
+    );
+    assert_eq!(
+        projected.child(&Index(3)).unwrap().identity(),
+        view(&args[1]).identity()
+    );
+    assert!(projected.child(&Index(4)).is_none());
+    assert_eq!(projected.to_value().as_ref(), &json!([1,2,3,{"n":4}]));
+    let schema = compile(json!({"items":{"properties":{"n":{"maximum":3}}}}));
+    let Err(CheckError::Violation(_, path)) = projected.validate(&schema.root().validator, &[])
+    else {
+        panic!("expected invalid appended item");
+    };
+    assert_eq!(path, "$[3]['n']");
+    assert_eq!(doc, IValue::from(vec![1i64, 2]));
+}
+
+#[test]
+fn projected_arrays_keep_nested_appends_distinct_from_replacements() {
+    use jsonschema::json::{Array, Node};
+    let doc = iv(json!({"a":[[],[1]],"b":[2]}));
+    let args = [iv(json!(2)), iv(json!(3))];
+    let edits = [
+        Edit {
+            path: &[Key("a".into())],
+            change: Change::Array(&append(2, &args, 1)),
+        },
+        Edit {
+            path: &[Key("a".into()), Index(0)],
+            change: Change::Array(&append(0, &args, 2)),
+        },
+        Edit {
+            path: &[Key("b".into())],
+            change: Change::Replace(&iv(json!([4]))),
+        },
+    ];
+    let projected = view(&doc).with_updates(&edits);
+    let a = projected.child(&Key("a".into())).unwrap();
+    let nested = a.child(&Index(0)).unwrap();
+    assert_eq!(nested.as_array().unwrap().len(), 4);
+    assert_eq!(
+        nested.child(&Index(2)).unwrap().to_value().as_ref(),
+        &json!(2)
+    );
+    assert_eq!(
+        projected.to_value().as_ref(),
+        &json!({"a":[[2,3,2,3],[1],2,3],"b":[4]})
+    );
+}
+
+fn array_rules(schema: Value, policy: ValidationPolicy) -> Rules {
+    Rules(smallvec![(
+        Arc::new(NamedSchema {
+            name: "limit".into(),
+            compiled: compile(schema)
+        }),
+        policy
+    )])
+}
+
+#[test]
+fn array_rules_see_all_targets_including_repeated_matches() {
+    use ValidationPolicy::{Always, ModifiedOnly};
+    let doc = iv(json!({"a":[],"b":[]}));
+    let args = [iv(json!(1))];
+    let one = append(0, &args, 1);
+    let two = append(0, &args, 2);
+    let mut edits = [
+        Edit {
+            path: &[Key("a".into())],
+            change: Change::Array(&one),
+        },
+        Edit {
+            path: &[Key("b".into())],
+            change: Change::Array(&one),
+        },
+    ];
+    for policy in [Always, ModifiedOnly] {
+        let rules = array_rules(
+            json!({
+                "if":{"properties":{"a":{"minItems":1}}},
+                "then":{"properties":{"b":{"minItems":1}}},
+                "properties":{"a":{"maxItems":1}}
+            }),
+            policy,
+        );
+        edits[0].change = Change::Array(&one);
+        assert!(rules.validate_sorted(&doc, &edits[..1]).is_err());
+        rules.validate_sorted(&doc, &edits).unwrap();
+        edits[0].change = Change::Array(&two);
+        let err = rules.validate_sorted(&doc, &edits).unwrap_err();
+        assert!(err.to_string().contains("$['a']"));
+        let root = array_rules(json!({"maxItems":1}), policy);
+        assert!(root
+            .validate(
+                &iv(json!([])),
+                [Edit {
+                    path: &[],
+                    change: Change::Array(&two)
+                }]
+            )
+            .is_err());
+    }
+}
+
+#[test]
+fn array_ranges_preserve_original_paths_and_report_shifted_indices() {
+    use jsonschema::json::Node;
+    let doc = iv(json!([[0], [1], [2], [3]]));
+    let insert = [iv(json!([8]))];
+    let operands = [IValue::TRUE];
+    let inner = append(1, &operands, 1);
+    for (before, values, after, expected, index) in [
+        (
+            0..2,
+            &insert[..],
+            2..4,
+            json!([[0], [1], [8], [2, true], [3]]),
+            3,
+        ),
+        (0..1, &[][..], 2..4, json!([[0], [2, true], [3]]), 1),
+        (2..3, &[][..], 0..0, json!([[2, true]]), 0),
+    ] {
+        let delta = ArrayDelta {
+            before,
+            values,
+            repeats: 1,
+            after,
+        };
+        let edits = [
+            Edit {
+                path: &[],
+                change: Change::Array(&delta),
+            },
+            Edit {
+                path: &[Index(2)],
+                change: Change::Array(&inner),
+            },
+        ];
+        let projected = view(&doc).with_updates(&edits);
+        assert_eq!(projected.to_value().as_ref(), &expected);
+        for policy in [ValidationPolicy::Always, ValidationPolicy::ModifiedOnly] {
+            let rules = array_rules(json!({"items":{"items":{"type":"integer"}}}), policy);
+            let error = rules.validate_sorted(&doc, &edits).unwrap_err();
+            assert!(error.to_string().contains(&format!("$[{index}][1]")));
+        }
+    }
+}
