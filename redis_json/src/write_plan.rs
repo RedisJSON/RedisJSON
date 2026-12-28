@@ -18,7 +18,8 @@ use crate::auto_create::{
 };
 use crate::commands::{compare_steps, prepare_typed_paths_for_updating, typed_index};
 use crate::ivalue_manager::PathValue;
-use crate::manager::{err_bad_object, Manager, WriteHolder};
+use crate::manager::{compile_readonly, err_bad_object, Manager, WriteHolder};
+use crate::redisjson::Path;
 use crate::schema::{ArrayDelta, Change, Edit, Rules};
 use ijson::IValue;
 use json_path::calc_once_with_paths;
@@ -435,43 +436,62 @@ fn apply_arrays<T, M: Manager<V = IValue, O = IValue>>(
     Ok(plan.replies)
 }
 
-pub(crate) fn append<M: Manager<V = IValue, O = IValue>>(
+/// ARRAPPEND has no explicit insertion index.
+pub(crate) fn insert<M: Manager<V = IValue, O = IValue>>(
     manager: &M,
     rules: &Rules,
     key: &mut M::WriteHolder,
     ctx: &Context,
-    query: Query,
+    path: &Path,
     values: &[IValue],
-    operand_depth: usize,
+    index: Option<i64>,
 ) -> RedisResult<Vec<Option<usize>>> {
     let doc = key.get_value()?.ok_or_else(RedisError::nonexistent_key)?;
-    let append = |leaf: PathValue<'_, '_>, depth| {
-        crate::ivalue_manager::arr_append_at(leaf, depth, values.iter().cloned(), operand_depth)
+    let depth = values
+        .iter()
+        .map(SelectValue::calculate_value_depth)
+        .max()
+        .unwrap_or(0);
+    let insert = |leaf: PathValue<'_, '_>, level| match index {
+        Some(i) => crate::ivalue_manager::arr_insert_at(leaf, level, values, i, depth),
+        None => crate::ivalue_manager::arr_append_at(leaf, level, values.iter().cloned(), depth),
     };
+    let seed = matches!(index, None | Some(0)).then(|| ijson::IArray::new().into());
+    let mut legacy_reply = (index.is_some() && path.is_legacy()).then_some(0);
     let plan = prepare_targets(
         manager,
         doc,
-        query,
-        Some(ijson::IArray::new().into()),
-        None,
+        compile_readonly(path.get_path())?,
+        seed,
+        legacy_reply.as_mut(),
         |v| v.as_array().map(|a| a.len() as usize),
-        append,
+        insert,
     )?;
-    validate_arrays(rules, doc, &plan, |len, repeats, depth| {
-        crate::auto_create::validate_array_depth(depth, operand_depth)?;
+    validate_arrays(rules, doc, &plan, |len, repeats, level| {
+        let at = match index {
+            Some(i) => crate::array_index::insertion_index(i, len)?,
+            None => len,
+        };
+        crate::auto_create::validate_array_depth(level, depth)?;
+        // Repeated inserts at a fixed offset from either end stay adjacent.
         Ok(Some(ArrayDelta {
-            before: 0..len,
+            before: 0..at,
             values,
             repeats,
-            after: 0..0,
+            after: at..len,
         }))
     })?;
+    let command = if index.is_some() {
+        "json.arrinsert"
+    } else {
+        "json.arrappend"
+    };
     apply_arrays(
         plan,
         manager,
         key,
-        Some((ctx, "json.arrappend")),
-        None,
-        append,
+        Some((ctx, command)),
+        legacy_reply,
+        insert,
     )
 }

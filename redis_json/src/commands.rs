@@ -2726,15 +2726,6 @@ pub fn json_arr_append_command_impl<M: Manager<V = ijson::IValue, O = ijson::IVa
 
     let rules = Rules::for_key(ctx, key.as_slice());
     let mut redis_key = manager.open_key_write(ctx, key)?;
-    let operand_depth = args
-        .iter()
-        .map(SelectValue::calculate_value_depth)
-        .max()
-        .unwrap_or(0);
-    redis_key
-        .get_value()?
-        .ok_or_else(RedisError::nonexistent_key)?;
-    let mut query = compile_readonly(path.get_path())?;
     let finish = |manager, key: &mut M::WriteHolder, results| {
         finish_multi_write(
             manager,
@@ -2747,17 +2738,19 @@ pub fn json_arr_append_command_impl<M: Manager<V = ijson::IValue, O = ijson::IVa
         )
     };
     if !rules.is_empty() {
-        let results = crate::write_plan::append(
-            &manager,
-            &rules,
-            &mut redis_key,
-            ctx,
-            query,
-            &args,
-            operand_depth,
-        )?;
+        let results =
+            crate::write_plan::insert(&manager, &rules, &mut redis_key, ctx, &path, &args, None)?;
         return finish(manager, &mut redis_key, results);
     }
+    let operand_depth = args
+        .iter()
+        .map(SelectValue::calculate_value_depth)
+        .max()
+        .unwrap_or(0);
+    redis_key
+        .get_value()?
+        .ok_or_else(RedisError::nonexistent_key)?;
+    let mut query = compile_readonly(path.get_path())?;
     if let Some(steps) = query.write_steps() {
         // Every match at one depth and nothing to create: append where the walk finds
         // it, unless this holder leaves it to the two-phase path below (`None`).
@@ -3003,7 +2996,7 @@ macro_rules! json_arrinsert_command {
     };
 }
 
-pub fn json_arr_insert_command_impl<M: Manager>(
+pub fn json_arr_insert_command_impl<M: Manager<V = ijson::IValue, O = ijson::IValue>>(
     manager: M,
     ctx: &Context,
     args: Vec<RedisString>,
@@ -3022,10 +3015,31 @@ pub fn json_arr_insert_command_impl<M: Manager>(
             acc.push(manager.from_str(json, Format::JSON, true, None)?);
             Ok(acc)
         })?;
+    let rules = Rules::for_key(ctx, key.as_slice());
     let mut redis_key = manager.open_key_write(ctx, key)?;
+    if !rules.is_empty() {
+        let results = crate::write_plan::insert(
+            &manager,
+            &rules,
+            &mut redis_key,
+            ctx,
+            &path,
+            &args,
+            Some(index),
+        )?;
+        return finish_multi_write(
+            manager,
+            &mut redis_key,
+            ctx,
+            "json.arrinsert",
+            results,
+            path.is_legacy().then_some("not an array"),
+            |n| RedisValue::Integer(n as i64),
+        );
+    }
     let operand_depth = args
         .iter()
-        .map(|arg| arg.borrow().calculate_value_depth())
+        .map(SelectValue::calculate_value_depth)
         .max()
         .unwrap_or(0);
     // Index zero is valid for every array, including newly created ones, so only

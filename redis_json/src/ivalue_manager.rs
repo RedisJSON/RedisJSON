@@ -463,7 +463,7 @@ pub(crate) fn bool_toggle_at(v: PathValue<'_, '_>) -> RedisResult<bool> {
 }
 
 /// ARRINSERT on one array: its new length.
-fn arr_insert_at(
+pub(crate) fn arr_insert_at(
     v: PathValue<'_, '_>,
     depth: usize,
     args: &[IValue],
