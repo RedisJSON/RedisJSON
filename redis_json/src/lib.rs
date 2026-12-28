@@ -55,7 +55,6 @@ use crate::redisjson::Format;
 
 mod array_index;
 pub mod auto_create;
-mod write_plan;
 mod backward;
 pub mod c_api;
 pub mod commands;
@@ -66,6 +65,7 @@ mod key_value;
 pub mod manager;
 pub mod number;
 pub mod rdb_persistence;
+mod write_plan;
 #[doc(hidden)]
 pub use rdb_persistence::{
     DEFAULT_RDB_DICTIONARY_MAX_MEMORY_PERCENT, RDB_DICTIONARY_MAX_MEMORY_PERCENT,
