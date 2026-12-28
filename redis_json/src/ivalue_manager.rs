@@ -613,7 +613,7 @@ fn takes(v: &PathValue<'_, '_>, pred: impl Fn(&IValue) -> bool) -> bool {
 }
 
 /// STRAPPEND on one string.
-fn str_append_at(v: PathValue<'_, '_>, s: &str) -> RedisResult<usize> {
+pub(crate) fn str_append_at(v: PathValue<'_, '_>, s: &str) -> RedisResult<usize> {
     let PathValue::IValue(v) = v else {
         return Err(crate::manager::err_bad_object());
     };
@@ -648,7 +648,7 @@ fn arr_append_at(
 }
 
 /// Decode a STRAPPEND operand: it must be a JSON string.
-fn str_append_operand(val: &str) -> RedisResult<String> {
+pub(crate) fn str_append_operand(val: &str) -> RedisResult<String> {
     match serde_json::from_str(val)? {
         serde_json::Value::String(s) => Ok(s),
         _ => Err(err_json("string")),

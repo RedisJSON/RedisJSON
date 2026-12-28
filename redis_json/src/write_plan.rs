@@ -10,15 +10,16 @@
 //! Prepare mutations for keys with schema bindings. Writers own their paths
 //! and results, and lend only the final changes to validation.
 
+use crate::auto_create::{attach_creations, auto_create_enabled, prepare_paths, Addition};
 use crate::commands::prepare_typed_paths_for_updating;
 use crate::ivalue_manager::PathValue;
-use crate::manager::err_bad_object;
+use crate::manager::{err_bad_object, Manager, WriteHolder};
 use crate::schema::{Change, Edit, Rules};
 use ijson::IValue;
 use json_path::calc_once_with_paths;
 use json_path::json_path::{PTracker, PTrackerElement, Query};
 use json_path::select_value::{SelectValue, ValueRef};
-use redis_module::RedisResult;
+use redis_module::{Context, RedisError, RedisResult};
 use smallvec::SmallVec;
 
 fn node_at<'a>(root: &'a IValue, path: &[PTrackerElement]) -> RedisResult<&'a IValue> {
@@ -121,26 +122,95 @@ fn node_mut<'a>(doc: &'a mut IValue, path: &[PTrackerElement]) -> RedisResult<&'
     })
 }
 
+/// The original reply order is independent of the order of the unique writes.
+pub(crate) struct ScalarPlan<T> {
+    replacements: SmallVec<[(PTracker, IValue); 4]>,
+    additions: Vec<Addition<IValue>>,
+    replies: Vec<Option<T>>,
+}
+
+impl<T> ScalarPlan<T> {
+    pub(crate) fn apply<M: Manager<V = IValue, O = IValue>>(
+        self,
+        manager: &M,
+        key: &mut M::WriteHolder,
+        ctx: &Context,
+        command: &str,
+    ) -> RedisResult<Vec<Option<T>>> {
+        if !self.additions.is_empty() {
+            attach_creations::<M>(key, Ok(self.additions))
+                .apply_partial_changes_on_error(manager, key, ctx, command)?;
+        }
+        if !self.replacements.is_empty() {
+            let doc = key.get_value()?.ok_or_else(RedisError::nonexistent_key)?;
+            for (path, value) in self.replacements {
+                *node_mut(doc, &path.elements)? = value;
+            }
+        }
+        Ok(self.replies)
+    }
+}
+
+fn lookup<'a>(doc: &'a IValue, path: &[PTrackerElement]) -> RedisResult<ValueRef<'a, IValue>> {
+    let Some((step, parent)) = path.split_last() else {
+        return Ok(ValueRef::Borrowed(doc));
+    };
+    let node = node_at(doc, parent)?;
+    match step {
+        PTrackerElement::Key(key) => node.get_key(key),
+        PTrackerElement::Index(i) => node.get_index(*i),
+    }
+    .ok_or_else(err_bad_object)
+}
+
 /// Run the ordinary scalar operation on detached leaves. Keep one reply per
 /// occurrence, but validate and store only the final value of each path.
 pub(crate) fn transform<T>(
+    manager: &impl Manager<V = IValue, O = IValue>,
     rules: &Rules,
-    doc: &mut IValue,
+    doc: &IValue,
     query: Query,
+    seed: Option<IValue>,
     accepts: impl Fn(&IValue) -> bool,
     mut apply: impl FnMut(PathValue<'_, '_>) -> RedisResult<T>,
-) -> RedisResult<Vec<Option<T>>> {
+) -> RedisResult<ScalarPlan<T>> {
     let mut replies = Vec::new();
     let mut targets: SmallVec<[_; 4]> = SmallVec::new();
-    let _ = json_path::visit_once_with_paths(query, &*doc, |m| {
-        if accepts(m.res.as_ref()) {
-            targets.push((m.path_tracker.unwrap(), replies.len(), m.res));
+    let additions = if let Some(seed) = seed.filter(|_| auto_create_enabled()) {
+        // Resolve the prefix once. Apply to detached branches before checking
+        // their parent, including repeated hits on the same newly created leaf.
+        let mut matches = Vec::new();
+        let mut additions =
+            prepare_paths(manager, query, doc, &seed, false, true, |m| matches.push(m))??;
+        replies.resize_with(matches.len(), || None);
+        for addition in &mut additions {
+            for &index in &addition.destination_indices {
+                let relative = &matches[index].path.elements[addition.path.elements.len()..];
+                let leaf = node_mut(&mut addition.value, relative)?;
+                replies[index] = Some(apply(PathValue::IValue(leaf))?);
+            }
         }
-        replies.push(None);
-        std::ops::ControlFlow::<()>::Continue(())
-    });
+        for (index, m) in matches.into_iter().enumerate() {
+            if m.value_type.is_some() {
+                let value = lookup(doc, &m.path.elements)?;
+                if accepts(&value) {
+                    targets.push((m.path, index, value));
+                }
+            }
+        }
+        additions
+    } else {
+        let _ = json_path::visit_once_with_paths(query, doc, |m| {
+            if accepts(m.res.as_ref()) {
+                targets.push((m.path_tracker.unwrap(), replies.len(), m.res));
+            }
+            replies.push(None);
+            std::ops::ControlFlow::<()>::Continue(())
+        });
+        Vec::new()
+    };
     targets.sort_unstable_by(|a, b| a.0.elements.cmp(&b.0.elements).then(a.1.cmp(&b.1)));
-    let mut changes: SmallVec<[_; 4]> = SmallVec::new();
+    let mut replacements: SmallVec<[_; 4]> = SmallVec::new();
     let mut targets = targets.into_iter().peekable();
     while let Some((path, index, original)) = targets.next() {
         let mut result = match original {
@@ -151,18 +221,16 @@ pub(crate) fn transform<T>(
         while let Some((_, index, _)) = targets.next_if(|next| next.0 == path) {
             replies[index] = Some(apply(PathValue::IValue(&mut result))?);
         }
-        changes.push((path.elements, result));
+        replacements.push((path, result));
     }
-    drop(targets);
-    rules.validate(
-        doc,
-        changes.iter().map(|(path, value)| Edit {
-            path,
-            change: Change::Replace(value),
-        }),
-    )?;
-    for (path, value) in changes {
-        *node_mut(doc, &path)? = value;
-    }
-    Ok(replies)
+    let edits = replacements.iter().map(|(path, value)| Edit {
+        path: &path.elements,
+        change: Change::Replace(value),
+    });
+    rules.validate(doc, edits.chain(additions.iter().map(Addition::edit)))?;
+    Ok(ScalarPlan {
+        replacements,
+        additions,
+        replies,
+    })
 }
