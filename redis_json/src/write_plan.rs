@@ -12,7 +12,10 @@
 
 mod packed;
 
-use crate::auto_create::{attach_creations, auto_create_enabled, prepare_paths, Addition};
+use crate::auto_create::{
+    attach_creations, auto_create_enabled, prepare_paths, Addition, CopyPlan, PreparedSet,
+    SetTarget,
+};
 use crate::commands::prepare_typed_paths_for_updating;
 use crate::ivalue_manager::PathValue;
 use crate::manager::{err_bad_object, Manager, WriteHolder};
@@ -23,6 +26,65 @@ use json_path::json_path::{PTracker, PTrackerElement, Query};
 use json_path::select_value::{SelectValue, ValueRef};
 use redis_module::{Context, RedisError, RedisResult};
 use smallvec::SmallVec;
+use std::borrow::Borrow;
+
+impl SetTarget {
+    fn edit<'a>(&'a self, value: &'a IValue) -> Option<Edit<'a>> {
+        let (path, change) = match self {
+            Self::Replace(path) => (path, Change::Replace(value)),
+            Self::Add { path, final_len } => (
+                path,
+                Change::Insert {
+                    value,
+                    final_len: (*final_len)?.get(),
+                },
+            ),
+        };
+        Some(Edit {
+            path: &path.elements,
+            change,
+        })
+    }
+}
+
+impl<O: Borrow<IValue>> Addition<O> {
+    fn edit(&self) -> Edit<'_> {
+        Edit {
+            path: &self.path.elements,
+            change: Change::Insert {
+                value: self.value.borrow(),
+                final_len: self.final_len,
+            },
+        }
+    }
+}
+
+impl<O: Borrow<IValue>> PreparedSet<O, SetTarget> {
+    pub(crate) fn validation_edits<'a>(
+        &'a self,
+        value: &'a IValue,
+    ) -> impl Iterator<Item = Edit<'a>> {
+        self.updates
+            .iter()
+            .filter_map(move |target| target.edit(value))
+            .chain(self.additions.iter().flatten().map(Addition::edit))
+    }
+}
+
+impl<O: Borrow<IValue>> CopyPlan<O> {
+    pub(crate) fn validation_edits<'a>(
+        &'a self,
+        value: &'a IValue,
+    ) -> impl Iterator<Item = Edit<'a>> {
+        self.replacement_indices
+            .iter()
+            .map(move |&index| Edit {
+                path: &self.trackers[index].elements,
+                change: Change::Replace(value),
+            })
+            .chain(self.creations.iter().map(Addition::edit))
+    }
+}
 
 fn node_at<'a>(root: &'a IValue, path: &[PTrackerElement]) -> RedisResult<&'a IValue> {
     path.iter().try_fold(root, |node, step| {

@@ -59,8 +59,6 @@
 //! For an absent key, SET/MSET/MERGE instead use `root_key_chain` and
 //! `nest_in_objects` to build the whole document before storing it.
 
-use crate::schema::{Change, Edit};
-use ijson::IValue;
 use std::borrow::Borrow;
 use std::collections::{HashMap, HashSet};
 use std::num::NonZeroUsize;
@@ -167,30 +165,13 @@ impl SetTarget {
             }
         }
     }
-
-    fn edit<'a>(&'a self, value: &'a IValue) -> Option<Edit<'a>> {
-        let (path, change) = match self {
-            Self::Replace(path) => (path, Change::Replace(value)),
-            Self::Add { path, final_len } => (
-                path,
-                Change::Insert {
-                    value,
-                    final_len: (*final_len)?.get(),
-                },
-            ),
-        };
-        Some(Edit {
-            path: &path.elements,
-            change,
-        })
-    }
 }
 
 /// A detached subtree, attached at the first missing field.
 #[cfg_attr(test, derive(Debug, PartialEq))]
 pub(crate) struct Addition<O> {
     pub path: PTracker,
-    final_len: usize,
+    pub final_len: usize,
     pub value: O,
     pub destination_indices: Vec<usize>,
 }
@@ -199,19 +180,6 @@ impl<O> Addition<O> {
     fn into_parts(self) -> (ConcretePath, String, O) {
         let (parent, key) = split_field(self.path);
         (parent, key, self.value)
-    }
-
-    pub(crate) fn edit(&self) -> Edit<'_>
-    where
-        O: Borrow<IValue>,
-    {
-        Edit {
-            path: &self.path.elements,
-            change: Change::Insert {
-                value: self.value.borrow(),
-                final_len: self.final_len,
-            },
-        }
     }
 }
 
@@ -256,19 +224,6 @@ pub(crate) fn prepare_set<M: Manager>(
 }
 
 impl<O> PreparedSet<O, SetTarget> {
-    pub(crate) fn validation_edits<'a>(
-        &'a self,
-        value: &'a IValue,
-    ) -> impl Iterator<Item = Edit<'a>>
-    where
-        O: Borrow<IValue>,
-    {
-        self.updates
-            .iter()
-            .filter_map(move |target| target.edit(value))
-            .chain(self.additions.iter().flatten().map(Addition::edit))
-    }
-
     pub(crate) fn into_concrete(self) -> PreparedSet<O> {
         PreparedSet {
             updates: self
@@ -345,32 +300,7 @@ pub(crate) struct CopyPlan<O> {
     pub trackers: Vec<PTracker>,
     /// Indices into trackers in SET mutation order; each index also orders its reply.
     pub replacement_indices: Vec<usize>,
-    pub creations: Vec<CopyCreation<O>>,
-}
-
-impl<O: Borrow<IValue>> CopyPlan<O> {
-    pub(crate) fn validation_edits<'a>(
-        &'a self,
-        value: &'a IValue,
-    ) -> impl Iterator<Item = Edit<'a>> {
-        self.replacement_indices
-            .iter()
-            .map(move |&index| Edit {
-                path: &self.trackers[index].elements,
-                change: Change::Replace(value),
-            })
-            .chain(
-                self.creations
-                    .iter()
-                    .map(|creation| creation.addition.edit()),
-            )
-    }
-}
-
-pub(crate) struct CopyCreation<O> {
-    pub addition: Addition<O>,
-    /// Indices into CopyPlan::trackers, including leaves combined into one attachment.
-    pub destination_indices: Vec<usize>,
+    pub creations: Vec<Addition<O>>,
 }
 
 pub(crate) fn prepare_copy<M: Manager>(
@@ -443,28 +373,23 @@ pub(crate) fn prepare_copy<M: Manager>(
     {
         check_depth::<M::V>(value.borrow(), max_depth)?;
     }
-    let creations: Vec<_> = additions
-        .into_iter()
-        .map(|mut addition| {
-            let mut destination_indices = std::mem::take(&mut addition.destination_indices);
-            // Canonicalize duplicates to the first match; retain only indices.
+    // Keep the first match for each destination, in reply order.
+    for addition in &mut additions {
+        let indices = &mut addition.destination_indices;
+        for index in indices.iter_mut() {
+            *index = *match_order
+                .get(&trackers[*index])
+                .ok_or_else(err_copy_target_not_found)?;
+        }
+        if indices.len() > 1 {
             let mut seen = HashSet::new();
-            for index in &mut destination_indices {
-                *index = *match_order
-                    .get(&trackers[*index])
-                    .ok_or_else(err_copy_target_not_found)?;
-            }
-            destination_indices.retain(|index| seen.insert(*index));
-            Ok(CopyCreation {
-                addition,
-                destination_indices,
-            })
-        })
-        .collect::<RedisResult<Vec<_>>>()?;
+            indices.retain(|index| seen.insert(*index));
+        }
+    }
     Ok(CopyPlan {
         trackers,
         replacement_indices,
-        creations,
+        creations: additions,
     })
 }
 
@@ -503,10 +428,9 @@ pub(crate) fn apply_copy<O: Clone + Borrow<V>, V: SelectValue>(
                 .map(|&index| {
                     let tracker = &plan.trackers[index];
                     let reply_path = KeyValue::<V>::format_path(tracker);
-                    let subtree = creation.addition.value.borrow();
+                    let subtree = creation.value.borrow();
                     let relative_path = KeyValue::<V>::format_path(&PTracker {
-                        elements: tracker.elements[creation.addition.path.elements.len()..]
-                            .to_vec(),
+                        elements: tracker.elements[creation.path.elements.len()..].to_vec(),
                     });
                     let value = KeyValue::new(subtree).to_string_single(
                         &relative_path,
@@ -531,7 +455,7 @@ pub(crate) fn apply_copy<O: Clone + Borrow<V>, V: SelectValue>(
         ));
     }
     for (creation, rows) in plan.creations.into_iter().zip(creation_replies) {
-        let (parent, key, value) = creation.addition.into_parts();
+        let (parent, key, value) = creation.into_parts();
         let written = destination.dict_add(parent, &key, value).unwrap_or(false);
         any_written |= written;
         replies.extend(
@@ -1551,13 +1475,13 @@ mod tests {
             ],
             replacement_indices: vec![4, 2, 0],
             creations: vec![
-                CopyCreation {
-                    addition: addition(&[], "new", r#"{"x":null,"y":null}"#),
+                Addition {
                     destination_indices: vec![3, 5],
+                    ..addition(&[], "new", r#"{"x":null,"y":null}"#)
                 },
-                CopyCreation {
-                    addition: addition(&[], "last", "null"),
+                Addition {
                     destination_indices: vec![1],
+                    ..addition(&[], "last", "null")
                 },
             ],
         };
@@ -1610,9 +1534,9 @@ mod tests {
             let plan = CopyPlan {
                 trackers: vec![key_target(&["new"]), key_target(&["a"])],
                 replacement_indices: vec![1],
-                creations: vec![CopyCreation {
-                    addition: addition(&[], "new", "5"),
+                creations: vec![Addition {
                     destination_indices: vec![0],
+                    ..addition(&[], "new", "5")
                 }],
             };
             let (replies, any_written) =
@@ -1644,9 +1568,9 @@ mod tests {
         let plan = CopyPlan {
             trackers: vec![key_target(&["a"]), key_target(&["new", "missing"])],
             replacement_indices: vec![0],
-            creations: vec![CopyCreation {
-                addition: addition(&[], "new", "{}"),
+            creations: vec![Addition {
                 destination_indices: vec![1],
+                ..addition(&[], "new", "{}")
             }],
         };
         assert!(apply_copy::<IValue, IValue>(&mut destination, plan, &doc("5")).is_err());
@@ -1887,8 +1811,11 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            plan.creations[0].addition,
-            addition(&["items", "1"], "x", "5")
+            plan.creations[0],
+            Addition {
+                destination_indices: vec![0],
+                ..addition(&["items", "1"], "x", "5")
+            }
         );
     }
 
@@ -1994,8 +1921,11 @@ mod tests {
         let plan = copy_plan(&root, "$..a.a.b", &doc("5"), SetOptions::None, None, true).unwrap();
         assert_eq!(plan.creations.len(), 1);
         assert_eq!(
-            plan.creations[0].addition,
-            addition(&["a"], "a", r#"{"b":5,"a":{"b":5}}"#)
+            plan.creations[0],
+            Addition {
+                destination_indices: vec![0, 1],
+                ..addition(&["a"], "a", r#"{"b":5,"a":{"b":5}}"#)
+            }
         );
         assert_eq!(
             indexed_paths(&plan.trackers, &plan.creations[0].destination_indices),
@@ -2042,11 +1972,11 @@ mod tests {
         assert_eq!(plan.creations.len(), 2);
         for (index, creation) in plan.creations.iter().enumerate() {
             assert_eq!(
-                creation.addition.path.clone().to_string_path(),
+                creation.path.clone().to_string_path(),
                 concrete(&["items", &index.to_string(), "a"])
             );
 
-            assert_eq!(creation.addition.value, doc(r#"{"b":5}"#));
+            assert_eq!(creation.value, doc(r#"{"b":5}"#));
             assert_eq!(
                 indexed_paths(&plan.trackers, &creation.destination_indices),
                 vec![concrete(&["items", &index.to_string(), "a", "b"])]

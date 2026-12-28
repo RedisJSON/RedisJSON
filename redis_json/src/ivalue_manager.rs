@@ -613,7 +613,7 @@ fn takes(v: &PathValue<'_, '_>, pred: impl Fn(&IValue) -> bool) -> bool {
 }
 
 /// STRAPPEND on one string.
-pub(crate) fn str_append_at(v: PathValue<'_, '_>, s: &str) -> RedisResult<usize> {
+fn str_append_at(v: PathValue<'_, '_>, s: &str) -> RedisResult<usize> {
     let PathValue::IValue(v) = v else {
         return Err(crate::manager::err_bad_object());
     };
@@ -648,10 +648,24 @@ fn arr_append_at(
 }
 
 /// Decode a STRAPPEND operand: it must be a JSON string.
-pub(crate) fn str_append_operand(val: &str) -> RedisResult<String> {
+fn str_append_operand(val: &str) -> RedisResult<String> {
     match serde_json::from_str(val)? {
         serde_json::Value::String(s) => Ok(s),
         _ => Err(err_json("string")),
+    }
+}
+
+/// Decode the suffix once, only if the path matches a string.
+pub(crate) fn str_append_operation(
+    json: &str,
+) -> impl FnMut(PathValue<'_, '_>) -> RedisResult<usize> + '_ {
+    let mut operand = None;
+    move |target| {
+        let suffix = match &operand {
+            Some(value) => value,
+            None => operand.insert(str_append_operand(json)?),
+        };
+        str_append_at(target, suffix)
     }
 }
 
@@ -1079,7 +1093,7 @@ impl<'a> WriteHolder<IValue, IValue> for IValueKeyHolderWrite<'a> {
         val: &str,
     ) -> RedisResult<Option<Vec<Option<usize>>>> {
         let root = self.get_value()?.ok_or(RedisError::nonexistent_key())?;
-        let mut operand = None;
+        let mut append = str_append_operation(val);
         for_each_match(root, steps, |v, _depth| {
             let PathValue::IValue(target) = &v else {
                 return Ok(None);
@@ -1087,11 +1101,7 @@ impl<'a> WriteHolder<IValue, IValue> for IValueKeyHolderWrite<'a> {
             if !target.is_string() {
                 return Ok(None);
             }
-            let s = match &operand {
-                Some(s) => s,
-                None => operand.insert(str_append_operand(val)?),
-            };
-            str_append_at(v, s).map(Some)
+            append(v).map(Some)
         })
         .map(Some)
     }
