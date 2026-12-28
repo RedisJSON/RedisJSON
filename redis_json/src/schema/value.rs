@@ -113,10 +113,6 @@ pub(super) fn view<V: SchemaValue>(v: &V) -> NodeRef<'_, V> {
 }
 
 impl<'a, V: SchemaValue> NodeRef<'a, V> {
-    pub(super) fn container_len(&self) -> Option<usize> {
-        SelectValue::len(&*self.0)
-    }
-
     pub(super) fn with_updates(mut self, updates: Updates<'a, V>) -> Self {
         self.1 = updates;
         self
