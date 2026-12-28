@@ -1,0 +1,25 @@
+version: 0.2
+name: "json_schema_set_field_1000_fields_always"
+description: "JSON.SET of one field in a 1000-field document bound to a schema with POLICY ALWAYS."
+
+# ALWAYS validates the whole document on every write, so the cost grows with the document size.
+# The document is {"f1":1,...,"f1000":1000}; the schema requires every value to be a non-negative integer.
+dbconfig:
+  - init_commands:
+    - - "EVAL"
+      - >-
+        local t = {} for i = 1, tonumber(ARGV[1]) do t[i] = '"f' .. i .. '":' .. i end
+        return redis.call('JSON.SET', KEYS[1], '$', '{' .. table.concat(t, ',') .. '}')
+      - 1
+      - "doc:1"
+      - 1000
+    - ["JSON.SCHEMA.CREATE", "doc", '{"type":"object","additionalProperties":{"type":"integer","minimum":0}}', "PREFIX", 1, "doc:", "POLICY", "ALWAYS"]
+clientconfig:
+  - tool: redis-benchmark
+  - min-tool-version: "6.2.0"
+  - parameters:
+    - clients: 16
+    - requests: 1000000
+    - threads: 2
+    - pipeline: 1
+    - command: 'JSON.SET doc:1 $.f1 7'

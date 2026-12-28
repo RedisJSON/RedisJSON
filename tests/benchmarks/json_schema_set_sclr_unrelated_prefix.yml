@@ -1,0 +1,20 @@
+version: 0.2
+name: "json_schema_set_sclr_unrelated_prefix"
+description: "JSON.SET pass-100 $.sclr 1 with a schema bound to an unrelated prefix || {datasets/pass-100.json size: 228 B}"
+
+# The same command as json_set_sclr_pass_100_json, on datasets/pass-100.json loaded inline.
+# Compared with that workload, it shows the cost of the schema prefix lookup on a write that
+# no schema applies to.
+dbconfig:
+  - init_commands:
+    - ["JSON.SET", "pass-100", "$", '{"sclr":0,"str":"b","sub_doc":{"sclr":10,"str":"c","arr":[1,2,3,{"sclr":20,"str":"d"}]},"array_of_docs":[-1,{"sclr":11,"str":"e","arr":[4,5,6,{"sclr":21,"str":"f"}]},{"sclr":12,"str":"g","arr":[7,8,9,{"sclr":22,"str":"h"}]},-2]}']
+    - ["JSON.SCHEMA.CREATE", "unrelated", '{"type":"object"}', "PREFIX", 1, "unrelated:"]
+clientconfig:
+  - tool: redis-benchmark
+  - min-tool-version: "6.2.0"
+  - parameters:
+    - clients: 16
+    - requests: 5000000
+    - threads: 2
+    - pipeline: 1
+    - command: 'JSON.SET pass-100 $.sclr 1'

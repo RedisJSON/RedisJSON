@@ -1,0 +1,20 @@
+version: 0.2
+name: "json_schema_set_sclr_1000_prefixes"
+description: "JSON.SET of one field in a key matched by 4 of 1000 overlapping schema prefixes."
+
+# One schema is bound to the prefixes k:1 ... k:1000, so the key k:1000:x matches k:1, k:10,
+# k:100 and k:1000. Measures the binding lookup and the validation of every matching binding.
+dbconfig:
+  - init_commands:
+    - ["JSON.SCHEMA.CREATE", "s", '{"properties":{"a":{"type":"integer"}}}']
+    - ["EVAL", "for i = 1, 1000 do redis.call('JSON.SCHEMA.BIND', 's', 'PREFIX', 1, 'k:' .. i) end", 0]
+    - ["JSON.SET", "k:1000:x", "$", '{"a":0}']
+clientconfig:
+  - tool: redis-benchmark
+  - min-tool-version: "6.2.0"
+  - parameters:
+    - clients: 16
+    - requests: 5000000
+    - threads: 2
+    - pipeline: 1
+    - command: 'JSON.SET k:1000:x $.a 1'
