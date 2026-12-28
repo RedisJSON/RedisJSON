@@ -1,17 +1,33 @@
+import threading
 import time
 import redis
-from redis.exceptions import ResponseError
+from redis.exceptions import ResponseError, WatchError
 from RLTest import Env
 from common import *
 
 ADULT = '{"properties":{"age":{"minimum":18}}}'
 MANAGEMENT_WRITES = ['json.schema.create', 'json.schema.bind', 'json.schema.unbind', 'json.schema.del']
 MANAGEMENT_READS = ['json.schema.get', 'json.schema.list', 'json.schema.binds']
+GUARDED = '{"properties":{"age":{"minimum":18},"ok":{"const":true},"list":{"minItems":1}},"required":["age"]}'
+REJECTED_WRITES = [('JSON.SET', 'user:{1}', '$.age', '1'), ('JSON.TOGGLE', 'user:{1}', '$.ok'),
+                   ('JSON.DEL', 'user:{1}', '$.age'), ('JSON.FORGET', 'user:{1}', '$.age'),
+                   ('JSON.CLEAR', 'user:{1}', '$.list'), ('JSON.COPY', 'src:{1}', '$', 'user:{1}', '$.age')]
 
 
 def _client(env, **kwargs):
     params = env.getConnection().connection_pool.connection_kwargs
     return redis.Redis(host=params['host'], port=params['port'], **kwargs)
+
+
+def _guarded_doc(env):
+    env.expect('JSON.SET', 'user:{1}', '$', '{"age":30,"ok":true,"list":[1]}').ok()
+    env.expect('JSON.SET', 'src:{1}', '$', '1').ok()
+    env.expect('JSON.SCHEMA.CREATE', 'adult', GUARDED, 'PREFIX', 1, 'user:').ok()
+
+
+def _reject_every_enforced_write(env):
+    for args in REJECTED_WRITES:
+        env.expect(*args).error().contains("Schema 'adult' failed")
 
 
 def test_schema_rejections_inside_multi_exec(env):
@@ -45,19 +61,13 @@ def test_schema_rejections_reach_scripts(env):
 
 
 def test_schema_rejected_writes_emit_no_keyspace_events(env):
-    schema = '{"properties":{"age":{"minimum":18},"ok":{"const":true},"list":{"minItems":1}},"required":["age"]}'
-    env.expect('JSON.SET', 'user:{1}', '$', '{"age":30,"ok":true,"list":[1]}').ok()
-    env.expect('JSON.SET', 'src:{1}', '$', '1').ok()
-    env.expect('JSON.SCHEMA.CREATE', 'adult', schema, 'PREFIX', 1, 'user:').ok()
+    _guarded_doc(env)
     env.expect('CONFIG', 'SET', 'notify-keyspace-events', 'KEA').ok()
     pubsub = env.getConnection().pubsub()
     pubsub.psubscribe('__keyevent@0__:*')
     pubsub.get_message(timeout=1)
 
-    for args in [('JSON.SET', 'user:{1}', '$.age', '1'), ('JSON.TOGGLE', 'user:{1}', '$.ok'),
-                 ('JSON.DEL', 'user:{1}', '$.age'), ('JSON.FORGET', 'user:{1}', '$.age'),
-                 ('JSON.CLEAR', 'user:{1}', '$.list'), ('JSON.COPY', 'src:{1}', '$', 'user:{1}', '$.age')]:
-        env.expect(*args).error().contains("Schema 'adult' failed")
+    _reject_every_enforced_write(env)
     env.expect('JSON.SET', 'user:{1}', '$.age', '31').ok()
 
     events, deadline = [], time.time() + 1
@@ -67,6 +77,107 @@ def test_schema_rejected_writes_emit_no_keyspace_events(env):
             events.append((message['channel'].split(':', 1)[1], message['data']))
     env.assertEqual(events, [('json.set', 'user:{1}')])
     pubsub.close()
+
+
+# A failed JSON write still marks its key as modified: RedisJSON opens the key for writing before it
+# checks anything, and closing a key opened that way signals a change. Released RedisJSON does the
+# same for any failed or no-op write (NUMINCRBY on a string, SET NX on an existing key), unlike
+# core commands. Rejected schema writes follow that behavior; these two tests lock it in.
+
+def test_schema_rejected_writes_abort_watching_transactions(env):
+    _guarded_doc(env)
+    pipe = _client(env, decode_responses=True).pipeline(transaction=True)
+    for args in REJECTED_WRITES:
+        pipe.watch('user:{1}')
+        env.expect(*args).error().contains("Schema 'adult' failed")
+        pipe.multi()
+        pipe.ping()
+        try:
+            pipe.execute()
+            env.assertTrue(False, message=f'rejected {args[0]} did not abort the watching transaction')
+        except WatchError:
+            pass
+    env.expect('JSON.GET', 'user:{1}').equal('{"age":30,"ok":true,"list":[1]}')
+
+
+def test_schema_rejected_writes_send_tracking_invalidation(env):
+    _guarded_doc(env)
+    sink = _client(env, decode_responses=True, client_name='schema-sink').pubsub()
+    sink.subscribe('__redis__:invalidate')
+    sink.get_message(timeout=1)
+    sink_id = next(c['id'] for c in env.getConnection().client_list() if c['name'] == 'schema-sink')
+    tracker = _client(env, decode_responses=True, single_connection_client=True)
+    tracker.execute_command('CLIENT', 'TRACKING', 'ON', 'REDIRECT', sink_id)
+
+    def next_invalidation():
+        deadline = time.time() + 1
+        while time.time() < deadline:
+            message = sink.get_message(timeout=0.1)
+            if message and message['type'] == 'message':
+                return message['data']
+        return []
+
+    for args in REJECTED_WRITES:
+        env.assertEqual(tracker.execute_command('JSON.GET', 'user:{1}'), '{"age":30,"ok":true,"list":[1]}')
+        env.expect(*args).error().contains("Schema 'adult' failed")
+        env.assertEqual(next_invalidation(), ['user:{1}'], message=args[0])
+    tracker.close()
+    sink.close()
+
+
+def test_schema_rejections_reach_functions(env):
+    env.expect('JSON.SCHEMA.CREATE', 'adult', ADULT, 'PREFIX', 1, 'user:').ok()
+    library = """#!lua name=schemalib
+redis.register_function('set_doc', function(keys, args) return redis.call('JSON.SET', keys[1], '$', args[1]) end)
+redis.register_function('try_set_doc', function(keys, args)
+    return redis.pcall('JSON.SET', keys[1], '$', args[1])['err']
+end)
+redis.register_function{function_name='validate_doc', flags={'no-writes'}, callback=function(keys)
+    return #redis.call('JSON.SCHEMA.VALIDATE', keys[1])
+end}"""
+    env.expect('FUNCTION', 'LOAD', library).equal('schemalib')
+    env.expect('FCALL', 'set_doc', 1, 'user:1', '{"age":1}').error().contains("Schema 'adult' failed at $['age']")
+    env.expect('FCALL', 'try_set_doc', 1, 'user:1', '{"age":1}').contains("Schema 'adult' failed at $['age']")
+    env.expect('EXISTS', 'user:1').equal(0)
+    env.expect('FCALL', 'set_doc', 1, 'user:1', '{"age":18}').ok()
+    env.expect('FCALL_RO', 'validate_doc', 1, 'user:1').equal(0)
+
+
+def test_schema_registries_stay_per_database_under_concurrent_writes(env):
+    # Every database binds the same prefix to its own schema; 16 clients write to all of them
+    # at once, and each write must be checked against its own database's schema only.
+    env.skipOnCluster()
+    dbs, rounds = range(16), 100
+    clients = [_client(env, db=db, decode_responses=True) for db in dbs]
+    for db, client in zip(dbs, clients):
+        client.execute_command('JSON.SCHEMA.CREATE', f'db{db}', f'{{"properties":{{"n":{{"const":{db}}}}}}}',
+                               'PREFIX', 1, 'doc:')
+    failures = []
+
+    def write(db, client):
+        other = (db + 1) % 16
+        for i in range(rounds):
+            try:
+                client.execute_command('JSON.SET', f'doc:{i}', '$', f'{{"n":{db}}}')
+            except ResponseError as e:
+                failures.append((db, 'valid write rejected', str(e)))
+            try:
+                client.execute_command('JSON.SET', f'doc:{i}', '$.n', other)
+                failures.append((db, 'invalid write accepted', other))
+            except ResponseError as e:
+                if f"Schema 'db{db}' failed" not in str(e):
+                    failures.append((db, 'wrong schema', str(e)))
+
+    threads = [threading.Thread(target=write, args=(db, client)) for db, client in zip(dbs, clients)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    env.assertEqual(failures, [])
+    for db, client in zip(dbs, clients):
+        env.assertEqual(client.execute_command('JSON.SCHEMA.LIST'), [f'db{db}'])
+        env.assertEqual(client.execute_command('JSON.GET', f'doc:{rounds - 1}', '$.n'), f'[{db}]')
+        client.close()
 
 
 def test_schema_command_replies_resp3():
