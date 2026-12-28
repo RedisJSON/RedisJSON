@@ -1,0 +1,83 @@
+from common import *
+
+
+def _both_policies(env, schema):
+    env.expect('JSON.SCHEMA.CREATE', 'rule', schema, 'PREFIX', 1, 'partial:').ok()
+    env.expect('JSON.SCHEMA.BIND', 'rule', 'PREFIX', 1, 'strict:', 'POLICY', 'ALWAYS').ok()
+    return ('partial:1', 'strict:1')
+
+
+def test_arrappend_root(env):
+    for key in _both_policies(env, '{"maxItems":4,"items":{"minimum":0}}'):
+        env.expect('JSON.SET', key, '$', '[]').ok()
+        env.expect('JSON.ARRAPPEND', key, '.', '1').equal(1)
+        env.expect('JSON.ARRAPPEND', key, '$', '2', '3').equal([3])
+        env.expect('JSON.ARRAPPEND', key, '$', '-1').error().contains('$[3]')
+        env.expect('JSON.ARRAPPEND', key, '.', '4', '5').error().contains("Schema 'rule'")
+        env.expect('JSON.GET', key).equal('[1,2,3]')
+
+
+def test_arrappend_duplicate_targets_and_reply_order(env):
+    for key in _both_policies(env, '{"items":{"maxItems":3}}'):
+        doc = '[[1],null,[2,3]]'
+        env.expect('JSON.SET', key, '$', doc).ok()
+        env.expect('JSON.ARRAPPEND', key, '$[2,0,2]', '4').error().contains('$[2]')
+        env.expect('JSON.GET', key).equal(doc)
+        env.expect('JSON.ARRAPPEND', key, '$[0,2,1,0]', '4').equal([2, 3, None, 3])
+        env.expect('JSON.GET', key).equal('[[1,4,4],null,[2,3,4]]')
+
+
+def test_arrappend_conditional_final_state(env):
+    schema = '{"if":{"properties":{"a":{"minItems":1}}},"then":{"properties":{"b":{"minItems":1}}}}'
+    for key in _both_policies(env, schema):
+        env.expect('JSON.SET', key, '$', '{"a":[],"b":[]}').ok()
+        env.expect('JSON.ARRAPPEND', key, '.a', '1').error().contains("Schema 'rule'")
+        env.expect('JSON.ARRAPPEND', key, '$.*', '1').equal([1, 1])
+        env.expect('JSON.GET', key).equal('{"a":[1],"b":[1]}')
+
+
+def test_arrappend_nested_targets(env):
+    schema = '{"properties":{"a":{"items":{"maxItems":2}}}}'
+    for key in _both_policies(env, schema):
+        doc = '{"a":[[1],[2,3]]}'
+        env.expect('JSON.SET', key, '$', doc).ok()
+        env.expect('EXPIRE', key, 600).true()
+        expiry = env.cmd('PEXPIRETIME', key)
+        env.expect('JSON.ARRAPPEND', key, '$..*', '4').error().contains("$['a'][1]")
+        env.expect('JSON.GET', key).equal(doc)
+        env.expect('PEXPIRETIME', key).equal(expiry)
+
+
+def test_arrappend_deep_creation_and_existing_targets():
+    env = Env(moduleArgs='json-auto-create-deep-paths yes', noDefaultModuleArgs=True)
+    schema = '{"additionalProperties":{"properties":{"stats":{"properties":{"a":{"maxItems":2}}}}}}'
+    for key in _both_policies(env, schema):
+        doc = '{"x":{"stats":{"a":[1]}},"y":{}}'
+        env.expect('JSON.SET', key, '$', doc).ok()
+        env.expect('JSON.ARRAPPEND', key, '$["y","x","y","y"].stats.a', '2').error().contains("$['y']")
+        env.expect('JSON.GET', key).equal(doc)
+        env.expect('JSON.ARRAPPEND', key, '$["y","x","y"].stats.a', '2').equal([1, 2, 2])
+        env.expect('JSON.GET', key).equal('{"x":{"stats":{"a":[1,2]}},"y":{"stats":{"a":[2,2]}}}')
+
+
+def test_arrappend_existing_violation_and_noops(env):
+    doc = '{"age":-1,"a":[]}'
+    for key in ('partial:1', 'strict:1'):
+        env.expect('JSON.SET', key, '$', doc).ok()
+    _both_policies(env, '{"properties":{"age":{"minimum":0}}}')
+    env.expect('JSON.ARRAPPEND', 'strict:1', '$.age', '1').equal([None])
+    env.expect('JSON.ARRAPPEND', 'strict:1', '$.missing', '1').equal([])
+    env.expect('JSON.ARRAPPEND', 'strict:1', '$.a', '1').error().contains("$['age']")
+    env.expect('JSON.GET', 'strict:1').equal(doc)
+    env.expect('JSON.ARRAPPEND', 'partial:1', '$.a', '1').equal([1])
+    env.expect('JSON.GET', 'partial:1', '.a').equal('[1]')
+
+
+def test_arrappend_packed_array(env):
+    for key in _both_policies(env, '{"items":{"type":"number","maximum":500}}'):
+        env.expect('JSON.SET', key, '$', '[1,2]').ok()
+        env.expect('JSON.ARRAPPEND', key, '$', '300').equal([3])
+        env.expect('JSON.ARRAPPEND', key, '$', '1.5', '501').error().contains('$[4]')
+        env.expect('JSON.GET', key).equal('[1,2,300]')
+        env.expect('JSON.ARRAPPEND', key, '$', '1.5').equal([4])
+        env.expect('JSON.GET', key).equal('[1,2,300,1.5]')

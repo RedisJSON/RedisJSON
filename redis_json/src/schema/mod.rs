@@ -192,15 +192,8 @@ impl<V> Clone for Edit<'_, V> {
 
 pub(crate) enum Change<'a, V = IValue> {
     Replace(&'a V),
-    Insert {
-        value: &'a V,
-        final_len: usize,
-    },
-    Remove {
-        final_len: usize,
-    },
-    // The array commands will supply this once their write plans are connected.
-    #[cfg_attr(not(test), expect(dead_code))]
+    Insert { value: &'a V, final_len: usize },
+    Remove { final_len: usize },
     Array(&'a ArrayDelta<'a, V>),
 }
 

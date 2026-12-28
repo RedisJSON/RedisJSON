@@ -627,7 +627,7 @@ fn str_append_at(v: PathValue<'_, '_>, s: &str) -> RedisResult<usize> {
 }
 
 /// ARRAPPEND on one array.
-fn arr_append_at(
+pub(crate) fn arr_append_at(
     v: PathValue<'_, '_>,
     depth: usize,
     args: impl IntoIterator<Item = IValue>,

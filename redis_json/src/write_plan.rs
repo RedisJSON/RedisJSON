@@ -19,7 +19,7 @@ use crate::auto_create::{
 use crate::commands::prepare_typed_paths_for_updating;
 use crate::ivalue_manager::PathValue;
 use crate::manager::{err_bad_object, Manager, WriteHolder};
-use crate::schema::{Change, Edit, Rules};
+use crate::schema::{ArrayDelta, Change, Edit, Rules};
 use ijson::IValue;
 use json_path::calc_once_with_paths;
 use json_path::json_path::{PTracker, PTrackerElement, Query};
@@ -231,17 +231,21 @@ fn lookup<'a>(doc: &'a IValue, path: &[PTrackerElement]) -> RedisResult<ValueRef
     .ok_or_else(err_bad_object)
 }
 
-/// Run the ordinary scalar operation on detached leaves. Keep one reply per
-/// occurrence, but validate and store only the final value of each path.
-pub(crate) fn transform<T>(
+/// Keep the original reply slots even when several matches share a target.
+struct PreparedTargets<V, T> {
+    targets: SmallVec<[(PTracker, usize, V); 4]>,
+    additions: Vec<Addition<IValue>>,
+    replies: Vec<Option<T>>,
+}
+
+fn prepare_targets<'a, V, T>(
     manager: &impl Manager<V = IValue, O = IValue>,
-    rules: &Rules,
-    doc: &IValue,
+    doc: &'a IValue,
     query: Query,
     seed: Option<IValue>,
-    accepts: impl Fn(&IValue) -> bool,
-    mut apply: impl FnMut(PathValue<'_, '_>) -> RedisResult<T>,
-) -> RedisResult<ScalarPlan<T>> {
+    select: impl Fn(ValueRef<'a, IValue>) -> Option<V>,
+    mut create: impl FnMut(PathValue<'_, '_>, usize) -> RedisResult<T>,
+) -> RedisResult<PreparedTargets<V, T>> {
     let mut replies = Vec::new();
     let mut targets: SmallVec<[_; 4]> = SmallVec::new();
     let additions = if let Some(seed) = seed.filter(|_| auto_create_enabled()) {
@@ -255,13 +259,15 @@ pub(crate) fn transform<T>(
             for &index in &addition.destination_indices {
                 let relative = &matches[index].path.elements[addition.path.elements.len()..];
                 let leaf = node_mut(&mut addition.value, relative)?;
-                replies[index] = Some(apply(PathValue::IValue(leaf))?);
+                replies[index] = Some(create(
+                    PathValue::IValue(leaf),
+                    matches[index].path.elements.len(),
+                )?);
             }
         }
         for (index, m) in matches.into_iter().enumerate() {
             if m.value_type.is_some() {
-                let value = lookup(doc, &m.path.elements)?;
-                if accepts(&value) {
+                if let Some(value) = select(lookup(doc, &m.path.elements)?) {
                     targets.push((m.path, index, value));
                 }
             }
@@ -269,8 +275,8 @@ pub(crate) fn transform<T>(
         additions
     } else {
         let _ = json_path::visit_once_with_paths(query, doc, |m| {
-            if accepts(m.res.as_ref()) {
-                targets.push((m.path_tracker.unwrap(), replies.len(), m.res));
+            if let Some(value) = select(m.res) {
+                targets.push((m.path_tracker.unwrap(), replies.len(), value));
             }
             replies.push(None);
             std::ops::ControlFlow::<()>::Continue(())
@@ -278,6 +284,36 @@ pub(crate) fn transform<T>(
         Vec::new()
     };
     targets.sort_unstable_by(|a, b| a.0.elements.cmp(&b.0.elements).then(a.1.cmp(&b.1)));
+    Ok(PreparedTargets {
+        targets,
+        additions,
+        replies,
+    })
+}
+
+/// Run the ordinary scalar operation on detached leaves. Keep one reply per
+/// occurrence, but validate and store only the final value of each path.
+pub(crate) fn transform<T>(
+    manager: &impl Manager<V = IValue, O = IValue>,
+    rules: &Rules,
+    doc: &IValue,
+    query: Query,
+    seed: Option<IValue>,
+    accepts: impl Fn(&IValue) -> bool,
+    mut apply: impl FnMut(PathValue<'_, '_>) -> RedisResult<T>,
+) -> RedisResult<ScalarPlan<T>> {
+    let PreparedTargets {
+        mut targets,
+        additions,
+        mut replies,
+    } = prepare_targets(
+        manager,
+        doc,
+        query,
+        seed,
+        |value| accepts(&value).then_some(value),
+        |leaf, _| apply(leaf),
+    )?;
     let mut replacements: SmallVec<[_; 4]> = SmallVec::new();
     let mut promotions = Vec::new();
     // Scalar duplicates share one result. Packed siblings also share the
@@ -320,4 +356,80 @@ pub(crate) fn transform<T>(
         additions,
         replies,
     })
+}
+
+/// Validate one final array per path, preserving all occurrences for the writer.
+fn validate_arrays<'a, T>(
+    rules: &Rules,
+    doc: &IValue,
+    plan: &PreparedTargets<usize, T>,
+    delta: impl Fn(usize, usize, usize) -> RedisResult<ArrayDelta<'a>>,
+) -> RedisResult<()> {
+    let mut changes = SmallVec::<[_; 4]>::new();
+    for group in plan.targets.chunk_by(|a, b| a.0 == b.0) {
+        let (path, _, len) = &group[0];
+        changes.push((
+            path.elements.as_slice(),
+            delta(*len, group.len(), path.elements.len())?,
+        ));
+    }
+    let edits = changes.iter().map(|(path, delta)| Edit {
+        path,
+        change: Change::Array(delta),
+    });
+    if plan.additions.is_empty() {
+        // Grouping preserved path order. Only new branches can interleave with it.
+        let sorted: SmallVec<[_; 4]> = edits.collect();
+        rules.validate_sorted(doc, &sorted)
+    } else {
+        rules.validate(doc, edits.chain(plan.additions.iter().map(Addition::edit)))
+    }
+}
+
+pub(crate) fn append<M: Manager<V = IValue, O = IValue>>(
+    manager: &M,
+    rules: &Rules,
+    key: &mut M::WriteHolder,
+    ctx: &Context,
+    query: Query,
+    values: &[IValue],
+    operand_depth: usize,
+) -> RedisResult<Vec<Option<usize>>> {
+    let doc = key.get_value()?.ok_or_else(RedisError::nonexistent_key)?;
+    let append = |leaf: PathValue<'_, '_>, depth| {
+        crate::ivalue_manager::arr_append_at(leaf, depth, values.iter().cloned(), operand_depth)
+    };
+    let mut plan = prepare_targets(
+        manager,
+        doc,
+        query,
+        Some(ijson::IArray::new().into()),
+        |v| v.as_array().map(|a| a.len() as usize),
+        append,
+    )?;
+    validate_arrays(rules, doc, &plan, |len, repeats, depth| {
+        crate::auto_create::validate_array_depth(depth, operand_depth)?;
+        Ok(ArrayDelta {
+            before: 0..len,
+            values,
+            repeats,
+            after: 0..0,
+        })
+    })?;
+    let doc = if plan.additions.is_empty() {
+        doc
+    } else {
+        attach_creations::<M>(key, Ok(plan.additions)).apply_partial_changes_on_error(
+            manager,
+            key,
+            ctx,
+            "json.arrappend",
+        )?;
+        key.get_value()?.ok_or_else(RedisError::nonexistent_key)?
+    };
+    for (path, index, _) in plan.targets {
+        let leaf = node_mut(doc, &path.elements)?;
+        plan.replies[index] = Some(append(PathValue::IValue(leaf), path.elements.len())?);
+    }
+    Ok(plan.replies)
 }
