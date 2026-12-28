@@ -75,7 +75,7 @@ pub enum PathValue<'a, 'b: 'a> {
 }
 
 impl<'a, 'b: 'a> PathValue<'a, 'b> {
-    fn get_from_array(array: &'b mut IArray, index: usize) -> Option<Self> {
+    pub(crate) fn get_from_array(array: &'b mut IArray, index: usize) -> Option<Self> {
         if index >= array.len() as usize {
             return None;
         }
@@ -663,19 +663,48 @@ enum NumOpResult {
 }
 
 /// A decoded NUMINCRBY / NUMMULTBY / NUMPOWBY operand.
-struct NumOperand {
+pub(crate) struct NumOperand {
     value: serde_json::Value,
     as_f64: f64,
 }
 
 impl NumOperand {
-    fn parse(num: &str) -> RedisResult<Self> {
+    pub(crate) fn parse(num: &str) -> RedisResult<Self> {
         let value = serde_json::from_str(num)?;
         let serde_json::Value::Number(n) = &value else {
             return Err(RedisError::Str("bad input number"));
         };
         let as_f64 = n.as_f64().ok_or(crate::manager::err_not_a_number())?;
         Ok(Self { value, as_f64 })
+    }
+
+    pub(crate) fn apply(&self, target: PathValue<'_, '_>, op: NumOp) -> RedisResult<Number> {
+        match op {
+            NumOp::Incr => num_op_at(target, self, i128::checked_add, |a, b| a + b),
+            NumOp::Mult => num_op_at(target, self, i128::checked_mul, |a, b| a * b),
+            NumOp::Pow => num_op_at(
+                target,
+                self,
+                |a, b| a.checked_pow(u32::try_from(b).ok()?),
+                f64::powf,
+            ),
+        }?
+        .into_number()
+    }
+
+    pub(crate) fn operation(
+        num: &str,
+        op: NumOp,
+    ) -> impl FnMut(PathValue<'_, '_>) -> RedisResult<Number> + '_ {
+        // Preserve the existing no-match behavior for invalid operands.
+        let mut operand = None;
+        move |target| {
+            let parsed = match &operand {
+                Some(o) => o,
+                None => operand.insert(Self::parse(num)?),
+            };
+            parsed.apply(target, op)
+        }
     }
 }
 
@@ -844,20 +873,9 @@ impl<'a> IValueKeyHolderWrite<'a> {
         update(paths, root, op_fun)
     }
 
-    fn do_num_op<F1, F2>(
-        &mut self,
-        path: Vec<String>,
-        num: &str,
-        op_int: F1,
-        op_float: F2,
-    ) -> RedisResult<Number>
-    where
-        F1: Fn(i128, i128) -> Option<i128>,
-        F2: Fn(f64, f64) -> f64,
-    {
+    fn do_num_op(&mut self, path: Vec<String>, num: &str, op: NumOp) -> RedisResult<Number> {
         let operand = NumOperand::parse(num)?;
-        let n = self.do_op(path, |v, _depth| num_op_at(v, &operand, op_int, op_float))?;
-        n.into_number()
+        self.do_op(path, |target, _| operand.apply(target, op))
     }
 
     fn get_json_holder(&mut self) -> RedisResult<()> {
@@ -991,20 +1009,15 @@ impl<'a> WriteHolder<IValue, IValue> for IValueKeyHolderWrite<'a> {
     }
 
     fn incr_by(&mut self, path: Vec<String>, num: &str) -> RedisResult<Number> {
-        self.do_num_op(path, num, i128::checked_add, |f1, f2| f1 + f2)
+        self.do_num_op(path, num, NumOp::Incr)
     }
 
     fn mult_by(&mut self, path: Vec<String>, num: &str) -> RedisResult<Number> {
-        self.do_num_op(path, num, i128::checked_mul, |f1, f2| f1 * f2)
+        self.do_num_op(path, num, NumOp::Mult)
     }
 
     fn pow_by(&mut self, path: Vec<String>, num: &str) -> RedisResult<Number> {
-        self.do_num_op(
-            path,
-            num,
-            |i1, i2| i1.checked_pow(u32::try_from(i2).ok()?),
-            f64::powf,
-        )
+        self.do_num_op(path, num, NumOp::Pow)
     }
 
     fn bool_toggle(&mut self, path: Vec<String>) -> RedisResult<bool> {
@@ -1108,45 +1121,14 @@ impl<'a> WriteHolder<IValue, IValue> for IValueKeyHolderWrite<'a> {
         num: &str,
         op: NumOp,
     ) -> RedisResult<Option<Vec<Option<Number>>>> {
-        fn run<F1, F2>(
-            root: &mut IValue,
-            steps: &[WriteStep<'_>],
-            num: &str,
-            op_int: F1,
-            op_float: F2,
-        ) -> RedisResult<Vec<Option<Number>>>
-        where
-            F1: Fn(i128, i128) -> Option<i128>,
-            F2: Fn(f64, f64) -> f64,
-        {
-            let mut operand = None;
-            for_each_match(root, steps, |v, _depth| {
-                if let PathValue::IValue(target) = &v {
-                    if !target.is_number() {
-                        return Ok(None);
-                    }
-                }
-                let operand = match &operand {
-                    Some(operand) => operand,
-                    None => operand.insert(NumOperand::parse(num)?),
-                };
-                num_op_at(v, operand, &op_int, &op_float)?
-                    .into_number()
-                    .map(Some)
-            })
-        }
         let root = self.get_value()?.ok_or(RedisError::nonexistent_key())?;
-        match op {
-            NumOp::Incr => run(root, steps, num, i128::checked_add, |f1, f2| f1 + f2),
-            NumOp::Mult => run(root, steps, num, i128::checked_mul, |f1, f2| f1 * f2),
-            NumOp::Pow => run(
-                root,
-                steps,
-                num,
-                |i1, i2| i1.checked_pow(u32::try_from(i2).ok()?),
-                f64::powf,
-            ),
-        }
+        let mut apply = NumOperand::operation(num, op);
+        for_each_match(root, steps, |v, _| {
+            if matches!(&v,PathValue::IValue(target) if !target.is_number()) {
+                return Ok(None);
+            }
+            apply(v).map(Some)
+        })
         .map(Some)
     }
 
