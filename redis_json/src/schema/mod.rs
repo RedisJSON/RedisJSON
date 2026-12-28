@@ -164,8 +164,25 @@ impl<V> Clone for Edit<'_, V> {
 
 pub(crate) enum Change<'a, V = IValue> {
     Replace(&'a V),
-    Insert { value: &'a V, final_len: usize },
-    Remove { final_len: usize },
+    Insert {
+        value: &'a V,
+        final_len: usize,
+    },
+    Remove {
+        final_len: usize,
+    },
+    // The array commands will supply this once their write plans are connected.
+    #[cfg_attr(not(test), expect(dead_code))]
+    Array(&'a ArrayDelta<'a, V>),
+}
+
+/// Two retained ranges of the original array with borrowed operands between
+/// them. Repeated matches can append the same operands more than once.
+pub(crate) struct ArrayDelta<'a, V = IValue> {
+    pub before: std::ops::Range<usize>,
+    pub values: &'a [V],
+    pub repeats: usize,
+    pub after: std::ops::Range<usize>,
 }
 
 // Changes only borrow operands, even when V itself isn't Copy.
@@ -392,6 +409,10 @@ impl<V: SchemaValue> Schema<V> {
             let target = match change {
                 Change::Remove { .. } => return Ok(()),
                 Change::Replace(v) | Change::Insert { value: v, .. } => view(v),
+                Change::Array(_) => path
+                    .iter()
+                    .try_fold(root()?, |node, step| node.child(step))
+                    .ok_or(CheckError::MissingValue)?,
             };
             target.validate(&node.validator, path)
         };
@@ -524,9 +545,17 @@ impl Rules {
                     check_result(name, document, &[], result)?;
                 }
                 ValidationPolicy::ModifiedOnly => {
-                    for (i, edit) in edits.iter().enumerate() {
+                    let mut i = 0;
+                    while let Some(edit) = edits.get(i) {
                         let result = schema.compiled.validate_edit(Some(document), edits, i);
                         check_result(name, document, edit.path, result)?;
+                        i += 1;
+                        // The projected array includes its retained descendants.
+                        // Their original indices may now be shifted or gone.
+                        if matches!(edit.change, Change::Array(_)) {
+                            i += edits[i..]
+                                .partition_point(|child| child.path.starts_with(edit.path));
+                        }
                     }
                 }
             }
