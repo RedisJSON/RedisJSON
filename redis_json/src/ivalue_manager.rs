@@ -36,8 +36,6 @@ use std::ptr::null;
 
 use crate::redisjson::RedisJSON;
 
-use crate::array_index::ArrayIndex;
-
 pub struct IValueKeyHolderWrite<'a> {
     key: RedisKeyWritable,
     key_name: RedisString,
@@ -522,24 +520,13 @@ pub(crate) fn arr_pop_at(v: PathValue<'_, '_>, index: i64) -> RedisResult<Option
 }
 
 /// ARRTRIM on one array: its new length.
-fn arr_trim_at(v: PathValue<'_, '_>, start: i64, stop: i64) -> RedisResult<usize> {
+pub(crate) fn arr_trim_at(v: PathValue<'_, '_>, start: i64, stop: i64) -> RedisResult<usize> {
     let PathValue::IValue(v) = v else {
         return Err(crate::manager::err_bad_object());
     };
     v.as_array_mut()
         .map(|array| {
-            let len = array.len() as i64;
-            let stop = stop.normalize(len);
-            let start = if start < 0 || start < len {
-                start.normalize(len)
-            } else {
-                stop + 1 //  start >=0 && start >= len
-            };
-            let range = if start > stop || len == 0 {
-                0..0 // Return an empty array
-            } else {
-                start..(stop + 1)
-            };
+            let range = crate::array_index::trim_range(start, stop, array.len() as usize);
 
             use ijson::array::ArraySliceMut::*;
             match array.as_mut_slice() {
