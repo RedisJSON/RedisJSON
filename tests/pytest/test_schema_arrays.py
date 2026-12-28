@@ -81,3 +81,43 @@ def test_arrappend_packed_array(env):
         env.expect('JSON.GET', key).equal('[1,2,300]')
         env.expect('JSON.ARRAPPEND', key, '$', '1.5').equal([4])
         env.expect('JSON.GET', key).equal('[1,2,300,1.5]')
+
+
+def test_arrinsert_index_and_item_validation(env):
+    for key in _both_policies(env, '{"items":{"minimum":0},"maxItems":5}'):
+        env.expect('JSON.SET', key, '$', '[1,4]').ok()
+        env.expect('JSON.ARRINSERT', key, '.', -1, '2', '3').equal(4)
+        env.expect('JSON.ARRINSERT', key, '$', 1, '-1').error().contains('$[1]')
+        env.expect('JSON.ARRINSERT', key, '$', 4, '5', '6').error().contains("Schema 'rule'")
+        env.expect('JSON.ARRINSERT', key, '$', -5, '0').error().contains('index out of bounds')
+        env.expect('JSON.GET', key).equal('[1,2,3,4]')
+
+
+def test_arrinsert_repeated_negative_index(env):
+    schema = '{"items":{"enum":[[1,4],[1,2,3,2,3,4]]}}'
+    for key in _both_policies(env, schema):
+        env.expect('JSON.SET', key, '$', '[[1,4]]').ok()
+        env.expect('JSON.ARRINSERT', key, '$[0]', -1, '2', '3').error().contains('$[0]')
+        env.expect('JSON.ARRINSERT', key, '$[0,0]', -1, '2', '3').equal([4, 6])
+        env.expect('JSON.GET', key).equal('[[1,2,3,2,3,4]]')
+
+
+def test_arrinsert_deep_creation_and_existing_targets():
+    env = Env(moduleArgs='json-auto-create-deep-paths yes', noDefaultModuleArgs=True)
+    schema = '{"additionalProperties":{"properties":{"data":{"properties":{"a":{"maxItems":2}}}}}}'
+    doc = '{"x":{"data":{"a":[1]}},"y":{}}'
+    for key in _both_policies(env, schema):
+        env.expect('JSON.SET', key, '$', doc).ok()
+        env.expect('JSON.ARRINSERT', key, '$.y.data.a', 1, '0').equal([])
+        env.expect('JSON.ARRINSERT', key, '$["x","y","x"].data.a', 0, '2').error().contains("$['x']")
+        env.expect('JSON.GET', key).equal(doc)
+        env.expect('JSON.ARRINSERT', key, '$["y","x","y"].data.a', 0, '2').equal([1, 2, 2])
+        env.expect('JSON.GET', key).equal('{"x":{"data":{"a":[2,1]}},"y":{"data":{"a":[2,2]}}}')
+
+
+def test_arrinsert_legacy_creation_preserves_numeric_key_ties():
+    env = Env(moduleArgs='json-auto-create-deep-paths yes', noDefaultModuleArgs=True)
+    for key in _both_policies(env, '{"type":"object"}'):
+        env.expect('JSON.SET', key, '$', '{"1":{},"01":{"d":{"v":[1]}}}').ok()
+        env.expect('JSON.ARRINSERT', key, '.*.d.v', 0, '7').equal(2)
+        env.expect('JSON.GET', key).equal('{"1":{"d":{"v":[7]}},"01":{"d":{"v":[7,1]}}}')
