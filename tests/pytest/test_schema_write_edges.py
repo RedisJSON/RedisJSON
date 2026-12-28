@@ -103,3 +103,32 @@ def test_schema_copy_reads_from_a_bound_source(env):
     env.expect('JSON.GET', 'free:{1}').equal('{"x":"bad"}')
     env.expect('JSON.COPY', 'src:{1}', '$.x', 'src:{1}', '$.y').error().contains("Schema 'src' failed at $['x']")
     env.expect('JSON.GET', 'src:{1}').equal('{"x":"bad"}')
+
+
+def test_schema_auto_created_ancestors_meet_every_rule():
+    # Objects a deep JSON.SET creates are checked like any other value. The existing tests cover
+    # `required` on the first new object; these are the other rules a new object can break:
+    # additionalProperties (false and schema-valued), type, and rules on a middle level of the chain.
+    env = Env(moduleArgs='json-auto-create-deep-paths yes', noDefaultModuleArgs=True)
+    schema = _dumps({'additionalProperties': False, 'properties': {
+        'open': {},
+        'nums': {'additionalProperties': {'type': 'number'}},
+        'list': {'type': 'array'},
+        'a': {'properties': {'b': {'additionalProperties': False, 'properties': {'c': {'type': 'string'}}}}}}})
+    env.expect('JSON.SCHEMA.CREATE', 'rule', schema, 'PREFIX', 1, 'partial:').ok()
+    env.expect('JSON.SCHEMA.BIND', 'rule', 'PREFIX', 1, 'strict:', 'POLICY', 'ALWAYS').ok()
+    original = '{"open":{},"nums":{},"a":{}}'
+    # MODIFIED_ONLY checks a new root member against its own subschema (`false`); ALWAYS checks the root.
+    extra_path = {'partial:1': "$['extra']", 'strict:1': '$'}
+    for key in ('partial:1', 'strict:1'):
+        env.expect('JSON.SET', key, '$.list.k', '1').error().contains("Schema 'rule' failed at $['list']:")
+        env.expect('EXISTS', key).equal(0)
+        env.expect('JSON.SET', key, '$', original).ok()
+        for path, error_path in [('$.extra.k', extra_path[key]), ('$.nums.n.k', "$['nums']['n']"), ('$.list.k', "$['list']"),
+                                 ('$.a.b.c.d', "$['a']['b']['c']"), ('$.a.b.x.y', "$['a']['b']")]:
+            env.expect('JSON.SET', key, path, '1').error().contains(f"Schema 'rule' failed at {error_path}:")
+            env.expect('JSON.GET', key).equal(original)
+        env.expect('JSON.SET', key, '$.open.p.q', '1').ok()
+        env.expect('JSON.SET', key, '$.nums.n', '1').ok()
+        env.expect('JSON.SET', key, '$.a.b.c', '"s"').ok()
+        env.expect('JSON.GET', key).equal('{"open":{"p":{"q":1}},"nums":{"n":1},"a":{"b":{"c":"s"}}}')
