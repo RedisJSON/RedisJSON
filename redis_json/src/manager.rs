@@ -11,10 +11,7 @@ pub use crate::schema::{HasSchemaRegistry, SchemaRegistry};
 pub use ijson::FloatType;
 use json_path::json_path::WriteStep;
 use json_path::select_value::SelectValue;
-use json_path::{
-    compile,
-    json_path::{PTracker, Query, UserPathTracker},
-};
+use json_path::{compile, json_path::Query};
 use redis_module::key::KeyFlags;
 use serde_json::Number;
 use std::borrow::Borrow;
@@ -37,20 +34,6 @@ pub struct AddUpdateInfo<P = Vec<String>> {
 pub enum UpdateInfo<P = Vec<String>> {
     SUI(SetUpdateInfo<P>),
     AUI(AddUpdateInfo<P>),
-}
-
-impl UpdateInfo<PTracker> {
-    pub(crate) fn into_concrete(self) -> UpdateInfo {
-        match self {
-            Self::SUI(update) => UpdateInfo::SUI(SetUpdateInfo {
-                path: update.path.to_string_path(),
-            }),
-            Self::AUI(update) => UpdateInfo::AUI(AddUpdateInfo {
-                path: update.path.to_string_path(),
-                key: update.key,
-            }),
-        }
-    }
 }
 
 /// The arithmetic of JSON.NUMINCRBY, JSON.NUMMULTBY and JSON.NUMPOWBY.

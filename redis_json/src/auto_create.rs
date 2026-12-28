@@ -28,12 +28,9 @@
 //!    MERGE will replace, check depth, then combine overlapping chains. Every
 //!    branch is built in detached storage before attachment starts. Seeded
 //!    commands also check operand types, numeric results, and final array depth.
-//! 3. Attach: each `Addition` owns a concrete `parent` path, its first missing
-//!    `key`, and the complete subtree to insert as its `value`. `dict_add`
-//!    attaches that value to the existing parent; this is where creation
-//!    mutates the document. No borrowed node survives into this phase.
-//!    The outermost key stays separate from its payload, matching `dict_add`'s
-//!    arguments. All additions are ready before the first write; this is not
+//! 3. Attach: each Addition owns the typed path to its first missing field
+//!    and the complete subtree to insert there. Split off the field name at
+//!    the writer boundary. All additions are ready before the first write; this is not
 //!    a copy of the whole document or a general rollback mechanism. A later
 //!    attachment failure can leave partial changes, which must be replicated.
 //! 4. Apply: SET/MERGE supply their value as the new leaf. Commands that operate
@@ -62,8 +59,11 @@
 //! For an absent key, SET/MSET/MERGE instead use `root_key_chain` and
 //! `nest_in_objects` to build the whole document before storing it.
 
+use crate::schema::{Change, Edit};
+use ijson::IValue;
 use std::borrow::Borrow;
 use std::collections::{HashMap, HashSet};
+use std::num::NonZeroUsize;
 use std::ops::ControlFlow;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -113,20 +113,21 @@ struct WriteTarget {
 struct SuffixTarget<'a> {
     parent: PTracker,
     missing: &'a PathSlice,
+    parent_len: usize,
     value_type: Option<SelectValueType>,
 }
 
 struct PendingCreation {
     target_index: usize,
     prefix_depth: usize,
-    parent: ConcretePath,
+    parent_len: usize,
     missing_len: usize,
 }
 
 /// Paths sharing one attachment, relative to its first missing key.
 struct CreationGroup<'a> {
-    parent: ConcretePath,
-    key: &'a str,
+    path: Vec<PTrackerElement>,
+    parent_len: usize,
     paths: Vec<&'a PathSlice>,
     destination_indices: Vec<usize>,
 }
@@ -137,31 +138,89 @@ struct ResolvedPaths {
     pending: Vec<PendingCreation>,
 }
 
-/// One place where a write needs structure created before it can be applied.
-///
-/// `parent` is the concrete path of the deepest node that already exists, in
-/// the `Vec<String>` form every [`WriteHolder`] method takes. `key` is its first
-/// missing object field; `value` owns the complete chain below that field.
-/// For `JSON.SET k $.a.b.c 5` on `{"a":{}}`: `parent = ["a"]`,
-/// `key = "b"`, `value = {"c":5}`.
-///
-/// Paths remain valid across sibling insertions; retaining raw pointers into
-/// the stored document would not provide that guarantee.
+/// A resolved SET target keeps its full path until the writer needs strings.
+pub(crate) enum SetTarget {
+    Replace(PTracker),
+    // A legacy NX no-op or invalid parent still goes through dict_add.
+    Add {
+        path: PTracker,
+        final_len: Option<NonZeroUsize>,
+    },
+}
+
+fn split_field(mut path: PTracker) -> (ConcretePath, String) {
+    let Some(PTrackerElement::Key(key)) = path.elements.pop() else {
+        unreachable!("an object addition ends in a field name")
+    };
+    (path.to_string_path(), key)
+}
+
+impl SetTarget {
+    pub(crate) fn into_concrete(self) -> UpdateInfo {
+        match self {
+            Self::Replace(path) => UpdateInfo::SUI(SetUpdateInfo {
+                path: path.to_string_path(),
+            }),
+            Self::Add { path, .. } => {
+                let (path, key) = split_field(path);
+                UpdateInfo::AUI(crate::manager::AddUpdateInfo { path, key })
+            }
+        }
+    }
+
+    fn edit<'a>(&'a self, value: &'a IValue) -> Option<Edit<'a>> {
+        let (path, change) = match self {
+            Self::Replace(path) => (path, Change::Replace(value)),
+            Self::Add { path, final_len } => (
+                path,
+                Change::Insert {
+                    value,
+                    final_len: (*final_len)?.get(),
+                },
+            ),
+        };
+        Some(Edit {
+            path: &path.elements,
+            change,
+        })
+    }
+}
+
+/// A detached subtree, attached at the first missing field.
 #[cfg_attr(test, derive(Debug, PartialEq))]
 pub(crate) struct Addition<O> {
-    parent: ConcretePath,
-    key: String,
+    path: PTracker,
+    final_len: usize,
     value: O,
-    /// Positions in the resolved targets; collected only for COPY replies.
     destination_indices: Vec<usize>,
+}
+
+impl<O> Addition<O> {
+    fn into_parts(self) -> (ConcretePath, String, O) {
+        let (parent, key) = split_field(self.path);
+        (parent, key, self.value)
+    }
+
+    pub(crate) fn edit(&self) -> Edit<'_>
+    where
+        O: Borrow<IValue>,
+    {
+        Edit {
+            path: &self.path.elements,
+            change: Change::Insert {
+                value: self.value.borrow(),
+                final_len: self.final_len,
+            },
+        }
+    }
 }
 
 // Historical policy; MSET now skips the entire triplet on preparation failure:
 // MSET preserves existing-target updates even if preparing new branches fails.
 pub(crate) type PreparedAdditions<O> = RedisResult<Vec<Addition<O>>>;
 
-pub(crate) struct PreparedSet<O, P = ConcretePath> {
-    pub updates: Vec<UpdateInfo<P>>,
+pub(crate) struct PreparedSet<O, U = UpdateInfo> {
+    pub updates: Vec<U>,
     pub additions: PreparedAdditions<O>,
     /// Recorded by auto-creation traversal, including matches omitted by NX.
     pub has_existing_targets: bool,
@@ -193,19 +252,35 @@ pub(crate) fn prepare_set<M: Manager>(
         auto_create_enabled(),
         None,
     )?;
-    Ok(PreparedSet {
-        updates: prepared
-            .updates
-            .into_iter()
-            .map(UpdateInfo::into_concrete)
-            .collect(),
-        additions: prepared.additions,
-        has_existing_targets: prepared.has_existing_targets,
-    })
+    Ok(prepared.into_concrete())
+}
+
+impl<O> PreparedSet<O, SetTarget> {
+    pub(crate) fn edits<'a>(&'a self, value: &'a IValue) -> impl Iterator<Item = Edit<'a>>
+    where
+        O: Borrow<IValue>,
+    {
+        self.updates
+            .iter()
+            .filter_map(move |target| target.edit(value))
+            .chain(self.additions.iter().flatten().map(Addition::edit))
+    }
+
+    pub(crate) fn into_concrete(self) -> PreparedSet<O> {
+        PreparedSet {
+            updates: self
+                .updates
+                .into_iter()
+                .map(SetTarget::into_concrete)
+                .collect(),
+            additions: self.additions,
+            has_existing_targets: self.has_existing_targets,
+        }
+    }
 }
 
 /// Prepare typed SET writes, optionally recording destinations in match order for COPY replies.
-fn prepare_set_with<M: Manager>(
+pub(crate) fn prepare_set_with<M: Manager>(
     manager: &M,
     doc: &M::V,
     query: Query,
@@ -213,7 +288,7 @@ fn prepare_set_with<M: Manager>(
     option: SetOptions,
     auto_create: bool,
     mut destinations: Option<&mut Vec<PTracker>>,
-) -> RedisResult<PreparedSet<M::O, PTracker>> {
+) -> RedisResult<PreparedSet<M::O, SetTarget>> {
     if !auto_create || option == SetOptions::AlreadyExists {
         // Disabled mode skips missing intermediate objects, including over-deep chains.
         let updates = KeyValue::new(doc).find_typed_paths(query, option, destinations)?;
@@ -241,6 +316,10 @@ fn prepare_set_with<M: Manager>(
             has_existing_targets |= target.value_type.is_some();
             // Keep resolved-target positions stable, including existing NX targets.
             if let Some(destinations) = &mut destinations {
+                if target.value_type.is_none() || option == SetOptions::NotExists {
+                    destinations.push(target.path);
+                    return;
+                }
                 destinations.push(target.path.clone());
             }
             if target.value_type.is_some() && option != SetOptions::NotExists {
@@ -252,10 +331,7 @@ fn prepare_set_with<M: Manager>(
         prepare_typed_paths_for_updating(&mut updates);
     }
     Ok(PreparedSet {
-        updates: updates
-            .into_iter()
-            .map(|path| UpdateInfo::SUI(SetUpdateInfo { path }))
-            .collect(),
+        updates: updates.into_iter().map(SetTarget::Replace).collect(),
         additions,
         has_existing_targets,
     })
@@ -310,45 +386,31 @@ pub(crate) fn prepare_copy<M: Manager>(
     let mut seen = HashSet::new();
     for update in prepared.updates {
         match update {
-            UpdateInfo::SUI(update) => {
+            SetTarget::Replace(path) => {
                 // SET already pruned overlaps; skipping a parent must not restore its children.
                 let index = *match_order
-                    .get(&update.path)
+                    .get(&path)
                     .ok_or_else(err_copy_target_not_found)?;
                 let is_source =
-                    source_location.is_some_and(|source| update.path.to_string_path() == source);
+                    source_location.is_some_and(|source| path.to_string_path() == source);
                 if !is_source && seen.insert(index) {
                     replacement_indices.push(index);
                 }
             }
-            UpdateInfo::AUI(update) => {
-                let mut destination = update.path;
-                destination
-                    .elements
-                    .push(PTrackerElement::Key(update.key.clone()));
+            SetTarget::Add { path, final_len } => {
+                let Some(final_len) = final_len else { continue };
                 let index = *match_order
-                    .get(&destination)
+                    .get(&path)
                     .ok_or_else(err_copy_target_not_found)?;
-                // Restore the parent after looking up the full destination, then consume it.
-                destination.elements.pop();
-                let parent_path = destination.to_string_path();
-                let parent =
-                    node_at(doc, &parent_path).ok_or_else(crate::manager::err_bad_object)?;
-                if parent.get_type() != SelectValueType::Object
-                    || parent.get_key(&update.key).is_some()
-                {
-                    continue;
+                if seen.insert(index) {
+                    check_depth::<M::V>(value.borrow(), path.elements.len())?;
+                    additions.push(Addition {
+                        path,
+                        final_len: final_len.get(),
+                        value: value.clone(),
+                        destination_indices: vec![index],
+                    });
                 }
-                if !seen.insert(index) {
-                    continue;
-                }
-                check_depth::<M::V>(value.borrow(), parent_path.len() + 1)?;
-                additions.push(Addition {
-                    destination_indices: vec![index],
-                    parent: parent_path,
-                    key: update.key,
-                    value: value.clone(),
-                });
             }
         }
     }
@@ -421,7 +483,8 @@ pub(crate) fn apply_copy<O: Clone + Borrow<V>, V: SelectValue>(
                     let reply_path = KeyValue::<V>::format_path(tracker);
                     let subtree = creation.addition.value.borrow();
                     let relative_path = KeyValue::<V>::format_path(&PTracker {
-                        elements: tracker.elements[creation.addition.parent.len() + 1..].to_vec(),
+                        elements: tracker.elements[creation.addition.path.elements.len()..]
+                            .to_vec(),
                     });
                     let value = KeyValue::new(subtree).to_string_single(
                         &relative_path,
@@ -446,10 +509,8 @@ pub(crate) fn apply_copy<O: Clone + Borrow<V>, V: SelectValue>(
         ));
     }
     for (creation, rows) in plan.creations.into_iter().zip(creation_replies) {
-        let addition = creation.addition;
-        let written = destination
-            .dict_add(addition.parent, &addition.key, addition.value)
-            .unwrap_or(false);
+        let (parent, key, value) = creation.addition.into_parts();
+        let written = destination.dict_add(parent, &key, value).unwrap_or(false);
         any_written |= written;
         replies.extend(
             rows.into_iter()
@@ -527,6 +588,7 @@ fn walk_suffix<'a, V: SelectValue>(
         return Some(SuffixTarget {
             parent: path,
             missing: &[],
+            parent_len: 0,
             value_type: Some(node.get_type()),
         });
     };
@@ -544,6 +606,7 @@ fn walk_suffix<'a, V: SelectValue>(
         None => Some(SuffixTarget {
             parent: path,
             missing: keys,
+            parent_len: node.len().expect("object"),
             value_type: None,
         }),
     }
@@ -639,6 +702,7 @@ impl ResolvedPaths {
         let SuffixTarget {
             parent,
             missing,
+            parent_len,
             value_type,
         } = target;
         // Resolve the prefix before checking depth so blocked or unmatched paths
@@ -654,7 +718,7 @@ impl ResolvedPaths {
             self.pending.push(PendingCreation {
                 target_index: self.targets.len(),
                 prefix_depth,
-                parent: parent.clone().to_string_path(),
+                parent_len,
                 missing_len: missing.len(),
             });
         }
@@ -679,25 +743,27 @@ fn group_creations<'a, V: SelectValue>(
     // in prefix-depth order after all replacement targets are known; otherwise
     // a discarded descendant could cause a false error.
     pending.sort_by_key(|creation| creation.prefix_depth);
-    let replacements: HashSet<ConcretePath> = if replace && !pending.is_empty() {
+    let replacements: HashSet<&[PTrackerElement]> = if replace && !pending.is_empty() {
         targets
             .iter()
             .filter(|target| target.value_type.is_some())
-            .map(|target| target.path.clone().to_string_path())
+            .map(|target| target.path.elements.as_slice())
             .collect()
     } else {
         HashSet::new()
     };
-    let mut groups = Vec::new();
-    let mut indices = HashMap::new();
+    let mut groups: Vec<CreationGroup> = Vec::new();
+    let mut indices: HashMap<_, smallvec::SmallVec<[usize; 1]>> = HashMap::new();
     let mut leaf_depth = None;
     for PendingCreation {
         target_index,
-        parent,
+        parent_len,
         missing_len,
         ..
     } in pending
     {
+        let full_path = &targets[target_index].path.elements;
+        let parent = &full_path[..full_path.len() - missing_len];
         // Replacing an existing ancestor discards every creation below it.
         if (0..=parent.len()).any(|len| replacements.contains(&parent[..len])) {
             continue;
@@ -715,19 +781,31 @@ fn group_creations<'a, V: SelectValue>(
             return Err(err_recursion_limit_exceeded());
         }
         // `missing[0]` is added to `parent`; the rest nest inside it.
-        let key = missing[0].as_str();
-        let index = *indices.entry((parent.clone(), key)).or_insert_with(|| {
+        let siblings = indices.entry(parent).or_default();
+        let index = if let Some(&index) = siblings
+            .iter()
+            .find(|&&i| groups[i].path.last() == Some(&full_path[parent.len()]))
+        {
+            index
+        } else {
+            siblings.push(groups.len());
             groups.push(CreationGroup {
-                parent,
-                key,
+                path: full_path[..=parent.len()].to_vec(),
+                parent_len,
                 paths: Vec::new(),
                 destination_indices: Vec::new(),
             });
             groups.len() - 1
-        });
+        };
         groups[index].paths.push(&missing[1..]);
         if capture_destinations {
             groups[index].destination_indices.push(target_index);
+        }
+    }
+    // Only distinct, surviving sibling fields increase the parent size.
+    for siblings in indices.values() {
+        for &index in siblings {
+            groups[index].parent_len += siblings.len();
         }
     }
     Ok(groups)
@@ -751,8 +829,10 @@ fn build_additions<M: Manager>(
                 build_creation_subtree(manager, &group.paths, None, leaf)?
             };
             Ok(Addition {
-                parent: group.parent,
-                key: group.key.to_owned(),
+                path: PTracker {
+                    elements: group.path,
+                },
+                final_len: group.parent_len,
                 value,
                 destination_indices: group.destination_indices,
             })
@@ -923,7 +1003,8 @@ pub(crate) fn attach_creations<M: Manager>(
     additions: PreparedAdditions<M::O>,
 ) -> CreationResult {
     attach_with(additions, |addition| {
-        key.dict_add(addition.parent, &addition.key, addition.value)
+        let (parent, field, value) = addition.into_parts();
+        key.dict_add(parent, &field, value)
     })
 }
 
@@ -1850,8 +1931,8 @@ mod tests {
         .unwrap();
         for (copy, set) in additions.into_iter().zip(set.additions.unwrap()) {
             assert_eq!(
-                (copy.parent, copy.key, copy.value),
-                (set.parent, set.key, set.value)
+                (copy.path, copy.final_len, copy.value),
+                (set.path, set.final_len, set.value)
             );
             assert!(set.destination_indices.is_empty());
         }
@@ -1939,10 +2020,10 @@ mod tests {
         assert_eq!(plan.creations.len(), 2);
         for (index, creation) in plan.creations.iter().enumerate() {
             assert_eq!(
-                creation.addition.parent,
-                concrete(&["items", &index.to_string()])
+                creation.addition.path.clone().to_string_path(),
+                concrete(&["items", &index.to_string(), "a"])
             );
-            assert_eq!(creation.addition.key, "a");
+
             assert_eq!(creation.addition.value, doc(r#"{"b":5}"#));
             assert_eq!(
                 indexed_paths(&plan.trackers, &creation.destination_indices),
@@ -2148,8 +2229,18 @@ mod tests {
 
     fn addition(parent: &[&str], key: &str, json: &str) -> Addition<IValue> {
         Addition {
-            parent: parent.iter().map(|s| (*s).to_string()).collect(),
-            key: key.to_owned(),
+            path: PTracker {
+                elements: parent
+                    .iter()
+                    .map(|s| {
+                        s.parse()
+                            .map(PTrackerElement::Index)
+                            .unwrap_or_else(|_| PTrackerElement::Key((*s).to_owned()))
+                    })
+                    .chain(std::iter::once(PTrackerElement::Key(key.to_owned())))
+                    .collect(),
+            },
+            final_len: 1,
             value: doc(json),
             destination_indices: Vec::new(),
         }
@@ -2329,7 +2420,7 @@ mod tests {
                         Ok(false)
                     };
                 }
-                attached.push((addition.parent, addition.key, addition.value));
+                attached.push(addition.into_parts());
                 Ok(true)
             });
             assert_eq!(
@@ -2366,7 +2457,10 @@ mod tests {
         assert_eq!(
             prepared,
             vec![
-                addition(&["a"], "x", r#"{"y":5}"#),
+                Addition {
+                    final_len: 2,
+                    ..addition(&["a"], "x", r#"{"y":5}"#)
+                },
                 addition(&["b"], "x", r#"{"y":5}"#),
             ]
         );
@@ -2618,7 +2712,10 @@ mod tests {
         assert_eq!(
             sites,
             vec![
-                addition(&["a"], "n", "5"),
+                Addition {
+                    final_len: 2,
+                    ..addition(&["a"], "n", "5")
+                },
                 addition(&["a", "b"], "n", "5"),
                 addition(&["x", "0"], "n", "5"),
             ]
@@ -2632,7 +2729,13 @@ mod tests {
         let sites = prepare_missing("$..k", r#"{"a":{}}"#);
         assert_eq!(
             sites,
-            vec![addition(&[], "k", "5"), addition(&["a"], "k", "5")]
+            vec![
+                Addition {
+                    final_len: 2,
+                    ..addition(&[], "k", "5")
+                },
+                addition(&["a"], "k", "5")
+            ]
         );
     }
 
@@ -2782,8 +2885,7 @@ mod tests {
         let root = doc(r#"{"a":{}}"#);
         let additions = prepare("$..a.a.b", &root, &doc("5")).unwrap();
         assert_eq!(additions.len(), 1);
-        assert_eq!(additions[0].parent, ["a"]);
-        assert_eq!(additions[0].key, "a");
+        assert_eq!(additions[0].path.clone().to_string_path(), ["a", "a"]);
         assert_eq!(additions[0].value, doc(r#"{"b":5,"a":{"b":5}}"#));
         for leaf in [r#"{"a":1,"keep":2}"#, r#"{"a":{"old":1},"keep":2}"#] {
             let additions = prepare("$..a.a", &root, &doc(leaf)).unwrap();
