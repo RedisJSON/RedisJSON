@@ -96,7 +96,10 @@ impl<'a, 'b: 'a> PathValue<'a, 'b> {
     }
 }
 
-fn follow_path(path: Vec<String>, root: &mut IValue) -> Option<(PathValue<'_, '_>, usize)> {
+pub(crate) fn follow_path(
+    path: Vec<String>,
+    root: &mut IValue,
+) -> Option<(PathValue<'_, '_>, usize)> {
     path.into_iter().try_fold(
         (PathValue::IValue(root), 0_usize),
         |(target, depth), token| {
@@ -1188,7 +1191,7 @@ impl ReadHolder<IValue> for IValueKeyHolderRead {
     }
 }
 
-fn can_merge(doc: &IValue, patch: &IValue, current_depth: usize) -> bool {
+pub(crate) fn can_merge(doc: &IValue, patch: &IValue, current_depth: usize) -> bool {
     if current_depth >= MAX_DEPTH {
         return false;
     }
@@ -1215,7 +1218,7 @@ fn can_merge(doc: &IValue, patch: &IValue, current_depth: usize) -> bool {
     })
 }
 
-fn merge(doc: &mut IValue, mut patch: IValue) {
+pub(crate) fn merge(doc: &mut IValue, mut patch: IValue) {
     if !patch.is_object() {
         *doc = patch;
         return;
