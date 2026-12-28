@@ -18,11 +18,14 @@ mod value;
 
 use std::{borrow::Borrow, collections::HashMap, sync::Arc};
 
-use crate::auto_create::PreparedChanges;
+use crate::auto_create::{prepare_num_op, PreparedChanges};
+use crate::ivalue_manager::NumOperand;
+use crate::manager::{compile_readonly, NumOp};
 use crate::write_plan::{Change, ToggleTargets, TypedUpdate};
 use ijson::IValue;
 use itertools::Itertools;
 use json_path::json_path::PTrackerElement;
+use json_path::select_value::ValueRef;
 use jsonschema::{paths::Location, Draft, Retrieve, ValidationError, ValidationOptions, Validator};
 use redis_module::{Context, ContextFlags, RedisError, RedisResult};
 use refs::{Lookup, NodeIndex};
@@ -507,6 +510,62 @@ pub(crate) fn validate_toggle(
     Ok(prepared)
 }
 
+type NumericTargets<'a> = Vec<Option<(TypedUpdate, ValueRef<'a, IValue>)>>;
+
+// Keep the original matches for writes and replies. Only the final result per path
+// belongs in the validation view.
+fn numeric_results<'a>(
+    paths: &'a NumericTargets<'_>,
+    number: &str,
+    op: NumOp,
+) -> RedisResult<SmallVec<[(&'a TypedUpdate, IValue); 4]>> {
+    let mut targets: SmallVec<[_; 4]> = paths.iter().flatten().collect();
+    let mut values = SmallVec::new();
+    if targets.is_empty() {
+        return Ok(values);
+    }
+    let operand = NumOperand::parse(number)?;
+    targets.sort_unstable_by_key(|(update, _)| update.path());
+    for (count, (update, original)) in targets
+        .into_iter()
+        .dedup_by_with_count(|a, b| a.0.path() == b.0.path())
+    {
+        let mut value = IValue::from(op.result(original.as_ref(), &operand.value)?);
+        for _ in 1..count {
+            value = IValue::from(op.result(&value, &operand.value)?);
+        }
+        values.push((update, value));
+    }
+    Ok(values)
+}
+
+pub(crate) fn validate_num_op<'a>(
+    ctx: &Context,
+    key: &[u8],
+    document: &'a IValue,
+    path: &str,
+    number: &str,
+    op: NumOp,
+) -> RedisResult<Option<NumericTargets<'a>>> {
+    let mut prepared = None;
+    let mut values = SmallVec::new();
+    validate_changes(ctx, key, document, || {
+        let paths = prepared.insert(prepare_num_op(compile_readonly(path)?, document));
+        values = numeric_results(paths, number, op)?;
+        Ok(values
+            .iter()
+            .filter(|(u, _)| !u.path().is_empty())
+            .map(|(u, v)| (*u, Some(v))))
+    })?;
+    if let [(update, value)] = values.as_slice() {
+        if update.path().is_empty() {
+            validate_document(ctx, key, value)?;
+        }
+    }
+    drop(values);
+    Ok(prepared)
+}
+
 pub(crate) fn validate_strappend<'a, M: crate::manager::Manager<V = IValue, O = IValue>>(
     manager: &M,
     ctx: &Context,
@@ -517,7 +576,6 @@ pub(crate) fn validate_strappend<'a, M: crate::manager::Manager<V = IValue, O = 
 ) -> RedisResult<Option<Vec<Option<(TypedUpdate, &'a str)>>>> {
     use crate::auto_create::{auto_create_enabled, prepare_strappend, prepare_strappend_inserts};
     use crate::ivalue_manager::{str_append_operand, str_append_result};
-    use crate::manager::compile_readonly;
 
     let mut prepared = None;
     let mut values = SmallVec::<[_; 4]>::new();

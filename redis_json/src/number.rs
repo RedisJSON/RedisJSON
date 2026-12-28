@@ -7,9 +7,30 @@
  * GNU Affero General Public License v3 (AGPLv3).
  */
 
+use crate::manager::NumOp;
 use ijson::INumber;
 use json_path::select_value::{SelectValue, SelectValueType};
 use redis_module::RedisResult;
+
+impl NumOp {
+    /// Compute the proposed scalar value without modifying the document.
+    pub(crate) fn result(
+        self,
+        value: &impl SelectValue,
+        operand: &serde_json::Value,
+    ) -> RedisResult<INumber> {
+        match self {
+            Self::Incr => number_op_result(value, operand, i128::checked_add, |a, b| a + b),
+            Self::Mult => number_op_result(value, operand, i128::checked_mul, |a, b| a * b),
+            Self::Pow => number_op_result(
+                value,
+                operand,
+                |a, b| a.checked_pow(u32::try_from(b).ok()?),
+                f64::powf,
+            ),
+        }
+    }
+}
 
 /// Arithmetic shared by OSS writes and creation preflight on every backend.
 /// Integer operations must fit i64; floating-point results must be finite.
@@ -47,6 +68,22 @@ mod tests {
     use crate::manager::{err_not_a_number, err_numeric_overflow};
     use ijson::IValue;
     use serde_json::json;
+
+    #[test]
+    fn scalar_operations_use_integer_and_float_arithmetic() {
+        for (op, integer, float) in [
+            (NumOp::Incr, 7, 4.5),
+            (NumOp::Mult, 10, 5.0),
+            (NumOp::Pow, 25, 6.25),
+        ] {
+            let result = op.result(&IValue::from(5), &json!(2)).unwrap();
+            assert_eq!(result.to_i64(), Some(integer));
+            let result = op.result(&IValue::from(2.5), &json!(2)).unwrap();
+            assert_eq!(result.to_f64_lossy(), float);
+        }
+        let error = NumOp::Pow.result(&IValue::from(2), &json!(-1)).unwrap_err();
+        assert_eq!(error.to_string(), err_numeric_overflow().to_string());
+    }
 
     #[test]
     fn integer_addition_accepts_boundaries_and_rejects_overflow_and_underflow() {

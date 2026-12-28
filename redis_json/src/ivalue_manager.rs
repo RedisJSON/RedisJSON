@@ -667,13 +667,13 @@ enum NumOpResult {
 }
 
 /// A decoded NUMINCRBY / NUMMULTBY / NUMPOWBY operand.
-struct NumOperand {
-    value: serde_json::Value,
+pub(crate) struct NumOperand {
+    pub(crate) value: serde_json::Value,
     as_f64: f64,
 }
 
 impl NumOperand {
-    fn parse(num: &str) -> RedisResult<Self> {
+    pub(crate) fn parse(num: &str) -> RedisResult<Self> {
         let value = serde_json::from_str(num)?;
         let serde_json::Value::Number(n) = &value else {
             return Err(RedisError::Str("bad input number"));

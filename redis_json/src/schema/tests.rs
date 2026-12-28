@@ -1099,6 +1099,38 @@ fn matching_rules_check_the_same_proposed_object_in_order() {
 }
 
 #[test]
+fn numeric_validation_uses_the_final_result_per_path() {
+    let doc = iv(json!([2, "skip", 3]));
+    let paths = prepare_num_op(compile_readonly("$[2,1,0,2]").unwrap(), &doc);
+    for (op, expected) in [(NumOp::Incr, 7), (NumOp::Mult, 12), (NumOp::Pow, 81)] {
+        let values = numeric_results(&paths, "2", op).unwrap();
+        assert_eq!(values.len(), 2);
+        assert_eq!(values[1].0.path(), &[Index(2)]);
+        assert_eq!(values[1].1, IValue::from(expected));
+        let schema = compile(json!({"items":{"maximum":expected - 1}}));
+        let updates = values.iter().map(|(u, v)| (*u, Some(v))).collect_vec();
+        for policy in [
+            registry::ValidationPolicy::Always,
+            registry::ValidationPolicy::ModifiedOnly,
+        ] {
+            assert!(validate_binding(("limit", &schema, policy), &doc, &updates).is_err());
+        }
+    }
+    assert_eq!(doc, iv(json!([2, "skip", 3])));
+}
+
+#[test]
+fn numeric_validation_skips_unused_operands_and_checks_intermediate_overflow() {
+    let doc = iv(json!([i64::MAX - 1, "skip"]));
+    let paths = prepare_num_op(compile_readonly("$[1]").unwrap(), &doc);
+    assert!(numeric_results(&paths, "invalid", NumOp::Incr)
+        .unwrap()
+        .is_empty());
+    let paths = prepare_num_op(compile_readonly("$[0,0]").unwrap(), &doc);
+    assert!(numeric_results(&paths, "1", NumOp::Incr).is_err());
+}
+
+#[test]
 fn object_changes_report_structural_violations_at_the_parent() {
     use registry::ValidationPolicy::{Always, ModifiedOnly};
     let schema = compile(json!({"properties":{"address":{"required":["city"],"maxProperties":1}}}));

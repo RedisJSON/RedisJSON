@@ -308,6 +308,19 @@ pub(crate) fn prepare_toggle<T: SelectValue>(query: Query, doc: &T) -> ToggleTar
     })
 }
 
+pub(crate) fn prepare_num_op<'a, T: SelectValue>(
+    query: Query,
+    doc: &'a T,
+) -> Vec<Option<(TypedUpdate, ValueRef<'a, T>)>> {
+    find_all_paths_compiled(query, doc, |value, path| {
+        matches!(
+            value.get_type(),
+            SelectValueType::Long | SelectValueType::Double
+        )
+        .then(|| (TypedUpdate::Set(SetUpdateInfo { path }), value))
+    })
+}
+
 pub(crate) fn prepare_strappend<'a, T: SelectValue>(
     query: Query,
     doc: &'a T,
@@ -315,7 +328,7 @@ pub(crate) fn prepare_strappend<'a, T: SelectValue>(
     find_all_paths_compiled(query, doc, |value, path| {
         // RedisJSON borrows strings from the document. Owned matches are temporary
         // numbers from packed arrays, so STRAPPEND can skip them.
-        let ValueRef::Borrowed(value) = *value else {
+        let ValueRef::Borrowed(value) = value else {
             return None;
         };
         Some((TypedUpdate::Set(SetUpdateInfo { path }), value.as_str()?))
@@ -1505,6 +1518,30 @@ mod tests {
 
     fn doc(json: &str) -> IValue {
         serde_json::from_str(json).unwrap()
+    }
+
+    #[test]
+    fn numeric_targets_keep_match_order_and_duplicates() {
+        let root = doc(r#"[1,"2",3.5]"#);
+        let targets = prepare_num_op(compile("$[2,1,0,2]").unwrap(), &root);
+        let values: Vec<_> = targets
+            .iter()
+            .map(|target| {
+                target
+                    .as_ref()
+                    .map(|(update, value)| (update.path(), value.as_ref()))
+            })
+            .collect();
+        use PTrackerElement::Index;
+        assert_eq!(
+            values,
+            vec![
+                Some((&[Index(2)][..], &doc("3.5"))),
+                None,
+                Some((&[Index(0)][..], &doc("1"))),
+                Some((&[Index(2)][..], &doc("3.5"))),
+            ]
+        );
     }
 
     fn manager() -> RedisIValueJsonKeyManager<'static> {
