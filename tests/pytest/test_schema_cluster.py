@@ -42,6 +42,14 @@ def _call(conn, *args):
         return str(e)
 
 
+def _registry(conn):
+    """One shard's schemas as {name: (definition, bindings)}. No command compares shards, so
+    finding a divergence means reading every master and comparing."""
+    return {name: (conn.execute_command('JSON.SCHEMA.GET', name),
+                   conn.execute_command('JSON.SCHEMA.BINDS', name))
+            for name in conn.execute_command('JSON.SCHEMA.LIST')}
+
+
 def _move_slot(env, slot, src, dst, keys):
     src_id = src.execute_command('CLUSTER', 'MYID')
     dst_id = dst.execute_command('CLUSTER', 'MYID')
@@ -112,6 +120,50 @@ def test_schema_cluster_bind_unbind_del_broadcast(env):
     env.broadcast('JSON.SCHEMA.DEL', 'adult')
     for conn in masters:
         env.assertEqual(conn.execute_command('JSON.SCHEMA.LIST'), [])
+
+
+def test_schema_cluster_same_name_can_differ_between_shards(env):
+    # Nothing checks that shards agree: one name can hold a different definition and policy
+    # on each shard, and the same write then passes on one shard and fails on another.
+    _require_shards(env)
+    masters = env.getOSSMasterNodesConnectionList()
+    keys = _keys_per_shard(env)
+    min18, min21 = '{"properties":{"age":{"minimum":18}}}', '{"properties":{"age":{"minimum":21}}}'
+    masters[0].execute_command('JSON.SCHEMA.CREATE', 'adult', min18, 'PREFIX', 1, 'user:')
+    masters[1].execute_command('JSON.SCHEMA.CREATE', 'adult', min21, 'PREFIX', 1, 'user:', 'POLICY', 'ALWAYS')
+
+    env.assertEqual(_call(masters[0], 'JSON.SET', keys[0], '$', '{"age":20}'), 'OK')
+    env.assertContains('20 is less than the minimum of 21', _call(masters[1], 'JSON.SET', keys[1], '$', '{"age":20}'))
+    env.assertEqual(_registry(masters[0]), {'adult': (min18, [['user:', 'MODIFIED_ONLY']])})
+    env.assertEqual(_registry(masters[1]), {'adult': (min21, [['user:', 'ALWAYS']])})
+    for conn in masters[2:]:
+        env.assertEqual(_registry(conn), {})
+
+
+def test_schema_cluster_partial_fan_out_leaves_shards_diverged(env):
+    # A BIND that reached one shard and a DEL that reached another leave three registry states.
+    _require_shards(env)
+    masters = env.getOSSMasterNodesConnectionList()
+    keys = _keys_per_shard(env)
+    env.broadcast('JSON.SCHEMA.CREATE', 'adult', ADULT)
+    masters[0].execute_command('JSON.SCHEMA.BIND', 'adult', 'PREFIX', 1, 'user:')
+    masters[1].execute_command('JSON.SCHEMA.DEL', 'adult')
+
+    env.assertEqual(_registry(masters[0]), {'adult': (ADULT, [['user:', 'MODIFIED_ONLY']])})
+    env.assertEqual(_registry(masters[1]), {})
+    for conn in masters[2:]:
+        env.assertEqual(_registry(conn), {'adult': (ADULT, [])})
+    env.assertContains("Schema 'adult' failed", _call(masters[0], 'JSON.SET', keys[0], '$', '{"age":1}'))
+    for conn, key in zip(masters[1:], keys[1:]):
+        env.assertEqual(_call(conn, 'JSON.SET', key, '$', '{"age":1}'), 'OK')
+
+    # Unlike CREATE, a retried BIND succeeds where it already applied; it fails only where
+    # the schema is gone, so that shard needs CREATE again.
+    replies = [_call(conn, 'JSON.SCHEMA.BIND', 'adult', 'PREFIX', 1, 'user:') for conn in masters]
+    env.assertContains('Schema not found', replies[1])
+    env.assertEqual(replies[:1] + replies[2:], ['OK'] * (len(masters) - 1))
+    env.assertEqual(masters[1].execute_command('JSON.SCHEMA.CREATE', 'adult', ADULT, 'PREFIX', 1, 'user:'), 'OK')
+    env.assertEqual([_registry(conn) for conn in masters], [_registry(masters[0])] * len(masters))
 
 
 def test_schema_cluster_copy_destination_in_one_slot(env):
