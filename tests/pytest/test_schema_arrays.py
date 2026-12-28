@@ -251,3 +251,67 @@ def test_array_incremental_type_declarations(env):
         else:
             env.expect('JSON.ARRAPPEND', key, '$', '3').error()
             env.expect('JSON.GET', key).equal('[-1,2]')
+
+
+def test_array_repeated_insert_checks_final_length_and_new_items(env):
+    schema = '{"items":{"items":{"minimum":0},"maxItems":5}}'
+    for key in _both_policies(env, schema):
+        env.expect('JSON.SET', key, '$', '[[1],[2,3]]').ok()
+        env.expect('JSON.ARRINSERT', key, '$[0,1,1]', 0, '4', '5').error().contains('$[1]')
+        env.expect('JSON.ARRINSERT', key, '$[0,0]', 0, '4', '-1').error().contains('$[0][1]')
+        env.expect('JSON.GET', key).equal('[[1],[2,3]]')
+        env.expect('JSON.ARRINSERT', key, '$[0,0]', 0, '4', '5').equal([3, 5])
+        env.expect('JSON.GET', key).equal('[[4,5,4,5,1],[2,3]]')
+
+
+def test_array_pop_repeated_target_cannot_cross_minimum(env):
+    for key in _both_policies(env, '{"items":{"minItems":1}}'):
+        env.expect('JSON.SET', key, '$', '[[1,2,3],[4,5]]').ok()
+        env.expect('JSON.ARRPOP', key, '$[0,1,1]', -1).error().contains('$[1]')
+        env.expect('JSON.GET', key).equal('[[1,2,3],[4,5]]')
+        env.expect('JSON.ARRPOP', key, '$[0,0]', -1).equal(['3', '2'])
+        env.expect('JSON.GET', key).equal('[[1],[4,5]]')
+
+
+def test_array_incremental_repairs_preexisting_length_violation(env):
+    for key in ('partial:1', 'strict:1'):
+        env.expect('JSON.SET', key, '$', '{"short":[1],"long":[1,2,3,4,5]}').ok()
+    _both_policies(env, '{"additionalProperties":{"minItems":3,"maxItems":3}}')
+    env.expect('JSON.ARRAPPEND', 'partial:1', '$.short', '2').equal([2])
+    env.expect('JSON.ARRPOP', 'partial:1', '$.long').equal(['5'])
+    env.assertEqual(len(env.cmd('JSON.SCHEMA.VALIDATE', 'partial:1')), 2)
+    env.expect('JSON.ARRINSERT', 'partial:1', '$.short', 0, '0').equal([3])
+    env.expect('JSON.ARRTRIM', 'partial:1', '$.long', 1, -1).equal([3])
+    env.expect('JSON.SCHEMA.VALIDATE', 'partial:1').equal([])
+    env.expect('JSON.ARRAPPEND', 'strict:1', '$.short', '2').error().contains("Schema 'rule'")
+    env.expect('JSON.ARRPOP', 'strict:1', '$.long').error().contains("Schema 'rule'")
+    env.expect('JSON.GET', 'strict:1').equal('{"short":[1],"long":[1,2,3,4,5]}')
+
+
+def test_array_items_false_and_empty_array(env):
+    for key in _both_policies(env, '{"items":false}'):
+        env.expect('JSON.SET', key, '$', '[]').ok()
+        env.expect('JSON.ARRAPPEND', key, '$', 'null').error().contains('$[0]')
+        env.expect('JSON.ARRINSERT', key, '$', 0, '{}').error().contains('$[0]')
+        env.expect('JSON.GET', key).equal('[]')
+
+
+def test_array_ref_and_sibling_constraints_on_new_items(env):
+    schema = ('{"$defs":{"positive":{"minimum":1}},'
+              '"items":{"$ref":"#/$defs/positive","maximum":3}}')
+    for key in _both_policies(env, schema):
+        env.expect('JSON.SET', key, '$', '[2]').ok()
+        env.expect('JSON.ARRAPPEND', key, '$', '3', '0').error().contains('$[2]')
+        env.expect('JSON.ARRINSERT', key, '$', 0, '4').error().contains('$[0]')
+        env.expect('JSON.ARRAPPEND', key, '$', '1', '3').equal([3])
+        env.expect('JSON.GET', key).equal('[2,1,3]')
+
+
+def test_array_enum_requires_the_complete_result(env):
+    for key in _both_policies(env, '{"enum":[[1],[1,2]]}'):
+        env.expect('JSON.SET', key, '$', '[1]').ok()
+        env.expect('JSON.ARRINSERT', key, '$', 0, '2').error().contains("Schema 'rule'")
+        env.expect('JSON.ARRAPPEND', key, '$', '2').equal([2])
+        env.expect('JSON.ARRTRIM', key, '$', 1, -1).error().contains("Schema 'rule'")
+        env.expect('JSON.ARRPOP', key, '$', 0).error().contains("Schema 'rule'")
+        env.expect('JSON.GET', key).equal('[1,2]')
