@@ -1,0 +1,27 @@
+version: 0.2
+name: "json_schema_copy_large_destination"
+description: "JSON.COPY of a 10000-field object over a 10000-field object in a document bound with POLICY MODIFIED_ONLY."
+
+# Covers the destination cloning that JSON.COPY does before validating the new value.
+dbconfig:
+  - init_commands:
+    - - "EVAL"
+      - >-
+        local t = {} for i = 1, tonumber(ARGV[1]) do t[i] = '"f' .. i .. '":' .. i end
+        local o = '{' .. table.concat(t, ',') .. '}'
+        redis.call('JSON.SET', KEYS[2], '$', o)
+        return redis.call('JSON.SET', KEYS[1], '$', '{"big":' .. o .. '}')
+      - 2
+      - "doc:1"
+      - "src"
+      - 10000
+    - ["JSON.SCHEMA.CREATE", "doc", '{"properties":{"big":{"additionalProperties":{"type":"integer","minimum":0}}}}', "PREFIX", 1, "doc:"]
+clientconfig:
+  - tool: redis-benchmark
+  - min-tool-version: "6.2.0"
+  - parameters:
+    - clients: 16
+    - requests: 5000
+    - threads: 2
+    - pipeline: 1
+    - command: 'JSON.COPY src $ doc:1 $.big'
