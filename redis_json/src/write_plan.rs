@@ -16,7 +16,7 @@ use crate::auto_create::{
     attach_creations, auto_create_enabled, prepare_paths, Addition, CopyPlan, PreparedSet,
     SetTarget,
 };
-use crate::commands::prepare_typed_paths_for_updating;
+use crate::commands::{compare_steps, prepare_typed_paths_for_updating, typed_index};
 use crate::ivalue_manager::PathValue;
 use crate::manager::{err_bad_object, Manager, WriteHolder};
 use crate::schema::{ArrayDelta, Change, Edit, Rules};
@@ -243,6 +243,7 @@ fn prepare_targets<'a, V, T>(
     doc: &'a IValue,
     query: Query,
     seed: Option<IValue>,
+    legacy_reply: Option<&mut usize>,
     select: impl Fn(ValueRef<'a, IValue>) -> Option<V>,
     mut create: impl FnMut(PathValue<'_, '_>, usize) -> RedisResult<T>,
 ) -> RedisResult<PreparedTargets<V, T>> {
@@ -265,6 +266,19 @@ fn prepare_targets<'a, V, T>(
                 )?);
             }
         }
+        // Legacy array writes reply with the last target in mutation order.
+        // Compare full paths here, before a new branch loses its suffix.
+        if let Some(slot) = legacy_reply {
+            let target_type = seed.get_type();
+            *slot = matches
+                .iter()
+                .enumerate()
+                .filter(|(i, m)| replies[*i].is_some() || m.value_type == Some(target_type))
+                .max_by(|(_, a), (_, b)| {
+                    compare_steps(&a.path.elements, &b.path.elements, typed_index)
+                })
+                .map_or(0, |(i, _)| i);
+        }
         for (index, m) in matches.into_iter().enumerate() {
             if m.value_type.is_some() {
                 if let Some(value) = select(lookup(doc, &m.path.elements)?) {
@@ -281,6 +295,12 @@ fn prepare_targets<'a, V, T>(
             replies.push(None);
             std::ops::ControlFlow::<()>::Continue(())
         });
+        if let Some(slot) = legacy_reply {
+            *slot = targets
+                .iter()
+                .max_by(|a, b| compare_steps(&a.0.elements, &b.0.elements, typed_index))
+                .map_or(0, |(_, i, _)| *i);
+        }
         Vec::new()
     };
     targets.sort_unstable_by(|a, b| a.0.elements.cmp(&b.0.elements).then(a.1.cmp(&b.1)));
@@ -311,6 +331,7 @@ pub(crate) fn transform<T>(
         doc,
         query,
         seed,
+        None,
         |value| accepts(&value).then_some(value),
         |leaf, _| apply(leaf),
     )?;
@@ -363,15 +384,14 @@ fn validate_arrays<'a, T>(
     rules: &Rules,
     doc: &IValue,
     plan: &PreparedTargets<usize, T>,
-    delta: impl Fn(usize, usize, usize) -> RedisResult<ArrayDelta<'a>>,
+    delta: impl Fn(usize, usize, usize) -> RedisResult<Option<ArrayDelta<'a>>>,
 ) -> RedisResult<()> {
     let mut changes = SmallVec::<[_; 4]>::new();
     for group in plan.targets.chunk_by(|a, b| a.0 == b.0) {
         let (path, _, len) = &group[0];
-        changes.push((
-            path.elements.as_slice(),
-            delta(*len, group.len(), path.elements.len())?,
-        ));
+        if let Some(change) = delta(*len, group.len(), path.elements.len())? {
+            changes.push((path.elements.as_slice(), change));
+        }
     }
     let edits = changes.iter().map(|(path, delta)| Edit {
         path,
@@ -384,6 +404,35 @@ fn validate_arrays<'a, T>(
     } else {
         rules.validate(doc, edits.chain(plan.additions.iter().map(Addition::edit)))
     }
+}
+
+/// Apply descendants before their parents can shift or remove them. Within a
+/// group, preserve match order so repeated operations return successive results.
+fn apply_arrays<T, M: Manager<V = IValue, O = IValue>>(
+    mut plan: PreparedTargets<usize, T>,
+    manager: &M,
+    key: &mut M::WriteHolder,
+    creation: Option<(&Context, &str)>,
+    legacy_reply: Option<usize>,
+    apply: impl Fn(PathValue<'_, '_>, usize) -> RedisResult<T>,
+) -> RedisResult<Vec<Option<T>>> {
+    if let Some((ctx, command)) = creation.filter(|_| !plan.additions.is_empty()) {
+        attach_creations::<M>(key, Ok(plan.additions))
+            .apply_partial_changes_on_error(manager, key, ctx, command)?;
+    }
+    let doc = key.get_value()?.ok_or_else(RedisError::nonexistent_key)?;
+    for group in plan.targets.chunk_by(|a, b| a.0 == b.0).rev() {
+        let path = &group[0].0.elements;
+        let leaf = node_mut(doc, path)?;
+        for (_, index, _) in group {
+            plan.replies[*index] = Some(apply(PathValue::IValue(leaf), path.len())?);
+        }
+    }
+    if let Some(index) = legacy_reply.filter(|_| !plan.replies.is_empty()) {
+        plan.replies.swap(0, index);
+        plan.replies.truncate(1);
+    }
+    Ok(plan.replies)
 }
 
 pub(crate) fn append<M: Manager<V = IValue, O = IValue>>(
@@ -399,37 +448,30 @@ pub(crate) fn append<M: Manager<V = IValue, O = IValue>>(
     let append = |leaf: PathValue<'_, '_>, depth| {
         crate::ivalue_manager::arr_append_at(leaf, depth, values.iter().cloned(), operand_depth)
     };
-    let mut plan = prepare_targets(
+    let plan = prepare_targets(
         manager,
         doc,
         query,
         Some(ijson::IArray::new().into()),
+        None,
         |v| v.as_array().map(|a| a.len() as usize),
         append,
     )?;
     validate_arrays(rules, doc, &plan, |len, repeats, depth| {
         crate::auto_create::validate_array_depth(depth, operand_depth)?;
-        Ok(ArrayDelta {
+        Ok(Some(ArrayDelta {
             before: 0..len,
             values,
             repeats,
             after: 0..0,
-        })
+        }))
     })?;
-    let doc = if plan.additions.is_empty() {
-        doc
-    } else {
-        attach_creations::<M>(key, Ok(plan.additions)).apply_partial_changes_on_error(
-            manager,
-            key,
-            ctx,
-            "json.arrappend",
-        )?;
-        key.get_value()?.ok_or_else(RedisError::nonexistent_key)?
-    };
-    for (path, index, _) in plan.targets {
-        let leaf = node_mut(doc, &path.elements)?;
-        plan.replies[index] = Some(append(PathValue::IValue(leaf), path.elements.len())?);
-    }
-    Ok(plan.replies)
+    apply_arrays(
+        plan,
+        manager,
+        key,
+        Some((ctx, "json.arrappend")),
+        None,
+        append,
+    )
 }
