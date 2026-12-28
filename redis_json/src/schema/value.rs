@@ -40,7 +40,7 @@ impl<V> Clone for ContainerRef<'_, V> {
 }
 
 impl<'a, V: SchemaValue> ArrayDelta<'a, V> {
-    fn len(&self) -> usize {
+    pub(super) fn len(&self) -> usize {
         self.before.len() + self.values.len() * self.repeats + self.after.len()
     }
 

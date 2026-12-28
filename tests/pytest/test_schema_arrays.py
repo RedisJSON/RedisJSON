@@ -1,3 +1,4 @@
+import json
 from common import *
 
 
@@ -198,3 +199,55 @@ def test_arrinsert_legacy_creation_preserves_numeric_key_ties():
         env.expect('JSON.SET', key, '$', '{"1":{},"01":{"d":{"v":[1]}}}').ok()
         env.expect('JSON.ARRINSERT', key, '.*.d.v', 0, '7').equal(2)
         env.expect('JSON.GET', key).equal('{"1":{"d":{"v":[7]}},"01":{"d":{"v":[7,1]}}}')
+
+
+def test_array_incremental_validation_with_invalid_retained_item(env):
+    for key in ('partial:1', 'strict:1'):
+        env.expect('JSON.SET', key, '$', '[-1,2,3]').ok()
+    _both_policies(env, '{"type":"array","items":{"minimum":0},"minItems":2,"maxItems":5}')
+    for command, args in [('ARRAPPEND', ('4',)), ('ARRINSERT', (1, '5')),
+                          ('ARRPOP', (-1,)), ('ARRTRIM', (0, 1))]:
+        env.expect('JSON.' + command, 'strict:1', '$', *args).error().contains('$[0]')
+    env.expect('JSON.GET', 'strict:1').equal('[-1,2,3]')
+
+    key = 'partial:1'
+    env.expect('JSON.ARRAPPEND', key, '$', '4', '-2').error().contains('$[4]')
+    env.expect('JSON.ARRINSERT', key, '$', 1, '-2').error().contains('$[1]')
+    env.expect('JSON.ARRAPPEND', key, '$', '4').equal([4])
+    env.expect('JSON.ARRINSERT', key, '$', 1, '5').equal([5])
+    env.expect('JSON.ARRAPPEND', key, '$', '6').error()
+    env.expect('JSON.ARRPOP', key, '$', -1).equal(['4'])
+    env.expect('JSON.ARRTRIM', key, '$', 0, 1).equal([2])
+    env.expect('JSON.ARRPOP', key, '$', -1).error()
+    env.expect('JSON.GET', key).equal('[-1,5]')
+
+
+def test_array_incremental_item_error_path(env):
+    schema = '{"properties":{"a":{"items":{"properties":{"x":{"minimum":0}}}}}}'
+    for key in _both_policies(env, schema):
+        env.expect('JSON.SET', key, '$', '{"a":[{}]}').ok()
+        env.expect('JSON.ARRAPPEND', key, '$.a', '{}', '{"x":-1}').error().contains("$['a'][2]['x']")
+        env.expect('JSON.GET', key).equal('{"a":[{}]}')
+
+
+def test_array_condition_checks_retained_items(env):
+    schema = '{"if":{"minItems":2},"then":{"items":{"minimum":0}}}'
+    for key in _both_policies(env, schema):
+        env.expect('JSON.SET', key, '$', '[-1]').ok()
+        env.expect('JSON.ARRAPPEND', key, '$', '2').error().contains('$[0]')
+        env.expect('JSON.GET', key).equal('[-1]')
+
+
+def test_array_incremental_type_declarations(env):
+    for i, types in enumerate(['array', ['array'], ['null', 'array'], ['null', 'object']]):
+        prefix = f'type{i}:'
+        key = prefix + '1'
+        env.expect('JSON.SET', key, '$', '[-1,2]').ok()
+        schema = json.dumps({'type': types, 'items': {'minimum': 0}})
+        env.expect('JSON.SCHEMA.CREATE', f'rule{i}', schema, 'PREFIX', 1, prefix).ok()
+        if 'array' in types:
+            env.expect('JSON.ARRAPPEND', key, '$', '3').equal([3])
+            env.expect('JSON.ARRAPPEND', key, '$', '-2').error().contains('$[3]')
+        else:
+            env.expect('JSON.ARRAPPEND', key, '$', '3').error()
+            env.expect('JSON.GET', key).equal('[-1,2]')
