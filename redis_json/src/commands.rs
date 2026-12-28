@@ -1512,7 +1512,11 @@ fn compare_paths_for_mutation(v1: &[String], v2: &[String]) -> Ordering {
     compare_steps(v1, v2, |s| s.parse().ok())
 }
 
-fn compare_steps<S: Ord>(a: &[S], b: &[S], index: impl Fn(&S) -> Option<usize>) -> Ordering {
+pub(crate) fn compare_steps<S: Ord>(
+    a: &[S],
+    b: &[S],
+    index: impl Fn(&S) -> Option<usize>,
+) -> Ordering {
     for (left, right) in a.iter().zip(b) {
         let order = match (index(left), index(right)) {
             (None, None) => left.cmp(right),
