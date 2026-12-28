@@ -11,6 +11,7 @@
 //! and results, and lend only the final changes to validation.
 
 use crate::commands::prepare_typed_paths_for_updating;
+use crate::ivalue_manager::PathValue;
 use crate::manager::err_bad_object;
 use crate::schema::{Change, Edit, Rules};
 use ijson::IValue;
@@ -106,4 +107,62 @@ pub(crate) fn clear(rules: &Rules, doc: &IValue, query: Query) -> RedisResult<Ve
         }),
     )?;
     Ok(targets.into_iter().map(|(path, _)| path).collect())
+}
+
+fn node_mut<'a>(doc: &'a mut IValue, path: &[PTrackerElement]) -> RedisResult<&'a mut IValue> {
+    path.iter().try_fold(doc, |node, step| {
+        match step {
+            PTrackerElement::Key(name) => node
+                .as_object_mut()
+                .and_then(|obj| obj.get_mut(name.as_str())),
+            PTrackerElement::Index(i) => node.as_array_mut().and_then(|arr| arr.get_mut(*i)),
+        }
+        .ok_or_else(err_bad_object)
+    })
+}
+
+/// Run the ordinary scalar operation on detached leaves. Keep one reply per
+/// occurrence, but validate and store only the final value of each path.
+pub(crate) fn transform<T>(
+    rules: &Rules,
+    doc: &mut IValue,
+    query: Query,
+    accepts: impl Fn(&IValue) -> bool,
+    mut apply: impl FnMut(PathValue<'_, '_>) -> RedisResult<T>,
+) -> RedisResult<Vec<Option<T>>> {
+    let mut replies = Vec::new();
+    let mut targets: SmallVec<[_; 4]> = SmallVec::new();
+    let _ = json_path::visit_once_with_paths(query, &*doc, |m| {
+        if accepts(m.res.as_ref()) {
+            targets.push((m.path_tracker.unwrap(), replies.len(), m.res));
+        }
+        replies.push(None);
+        std::ops::ControlFlow::<()>::Continue(())
+    });
+    targets.sort_unstable_by(|a, b| a.0.elements.cmp(&b.0.elements).then(a.1.cmp(&b.1)));
+    let mut changes: SmallVec<[_; 4]> = SmallVec::new();
+    let mut targets = targets.into_iter().peekable();
+    while let Some((path, index, original)) = targets.next() {
+        let mut result = match original {
+            ValueRef::Borrowed(v) => v.clone(),
+            ValueRef::Owned(v) => v,
+        };
+        replies[index] = Some(apply(PathValue::IValue(&mut result))?);
+        while let Some((_, index, _)) = targets.next_if(|next| next.0 == path) {
+            replies[index] = Some(apply(PathValue::IValue(&mut result))?);
+        }
+        changes.push((path.elements, result));
+    }
+    drop(targets);
+    rules.validate(
+        doc,
+        changes.iter().map(|(path, value)| Edit {
+            path,
+            change: Change::Replace(value),
+        }),
+    )?;
+    for (path, value) in changes {
+        *node_mut(doc, &path)? = value;
+    }
+    Ok(replies)
 }

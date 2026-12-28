@@ -448,7 +448,7 @@ fn arr_trim_walk(
 }
 
 /// TOGGLE on one boolean: its new value.
-fn bool_toggle_at(v: PathValue<'_, '_>) -> RedisResult<bool> {
+pub(crate) fn bool_toggle_at(v: PathValue<'_, '_>) -> RedisResult<bool> {
     let PathValue::IValue(v) = v else {
         return Err(crate::manager::err_bad_object());
     };
