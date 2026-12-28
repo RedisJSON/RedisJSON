@@ -104,9 +104,9 @@ type ConcretePath = Vec<String>;
 type PathSlice = [String];
 
 /// A command target; `None` means its value does not exist yet.
-struct WriteTarget {
-    path: PTracker,
-    value_type: Option<SelectValueType>,
+pub(crate) struct WriteTarget {
+    pub path: PTracker,
+    pub value_type: Option<SelectValueType>,
 }
 
 /// Where suffix traversal stopped, and the remaining object keys to create.
@@ -189,10 +189,10 @@ impl SetTarget {
 /// A detached subtree, attached at the first missing field.
 #[cfg_attr(test, derive(Debug, PartialEq))]
 pub(crate) struct Addition<O> {
-    path: PTracker,
+    pub path: PTracker,
     final_len: usize,
-    value: O,
-    destination_indices: Vec<usize>,
+    pub value: O,
+    pub destination_indices: Vec<usize>,
 }
 
 impl<O> Addition<O> {
@@ -256,7 +256,10 @@ pub(crate) fn prepare_set<M: Manager>(
 }
 
 impl<O> PreparedSet<O, SetTarget> {
-    pub(crate) fn edits<'a>(&'a self, value: &'a IValue) -> impl Iterator<Item = Edit<'a>>
+    pub(crate) fn validation_edits<'a>(
+        &'a self,
+        value: &'a IValue,
+    ) -> impl Iterator<Item = Edit<'a>>
     where
         O: Borrow<IValue>,
     {
@@ -346,7 +349,10 @@ pub(crate) struct CopyPlan<O> {
 }
 
 impl<O: Borrow<IValue>> CopyPlan<O> {
-    pub(crate) fn edits<'a>(&'a self, value: &'a IValue) -> impl Iterator<Item = Edit<'a>> {
+    pub(crate) fn validation_edits<'a>(
+        &'a self,
+        value: &'a IValue,
+    ) -> impl Iterator<Item = Edit<'a>> {
         self.replacement_indices
             .iter()
             .map(move |&index| Edit {
@@ -643,7 +649,7 @@ fn walk_suffix<'a, V: SelectValue>(
 /// `leaf` is the command's own value for SET/MERGE, or a seed (`[]`, `0`, `""`)
 /// for commands whose operation needs something to act on. Preparation visits
 /// ancestors first to combine overlaps and discard additions below replacements.
-fn prepare_paths<M: Manager>(
+pub(crate) fn prepare_paths<M: Manager>(
     manager: &M,
     mut query: Query,
     root: &M::V,

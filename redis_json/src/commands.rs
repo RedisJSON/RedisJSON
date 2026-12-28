@@ -606,7 +606,7 @@ pub fn json_copy_command_impl<M: Manager<V = ijson::IValue>>(
                 same_key.then_some(source_location.as_slice()),
                 auto_create_enabled(),
             )?;
-            rules.validate(doc, plan.edits(value.borrow()))?;
+            rules.validate(doc, plan.validation_edits(value.borrow()))?;
             apply_copy::<M::O, M::V>(&mut destination, plan, &value)?
         }
     };
@@ -810,7 +810,7 @@ pub fn json_set_command_impl<M: Manager<V = ijson::IValue>>(
                     None,
                 )?;
                 if prepared.additions.is_ok() {
-                    rules.validate(doc, prepared.edits(val.borrow()))?;
+                    rules.validate(doc, prepared.validation_edits(val.borrow()))?;
                 }
                 let PreparedSet {
                     updates: update_info,
@@ -2221,7 +2221,7 @@ macro_rules! json_toggle_command {
     };
 }
 
-pub fn json_bool_toggle_command_impl<M: Manager<V = ijson::IValue>>(
+pub fn json_bool_toggle_command_impl<M: Manager<V = ijson::IValue, O = ijson::IValue>>(
     manager: M,
     ctx: &Context,
     args: Vec<RedisString>,
@@ -2238,12 +2238,15 @@ pub fn json_bool_toggle_command_impl<M: Manager<V = ijson::IValue>>(
     let mut query = compile_readonly(path.get_path())?;
     let results = if !rules.is_empty() {
         crate::write_plan::transform(
+            &manager,
             &rules,
             doc,
             query,
+            None,
             ijson::IValue::is_bool,
             crate::ivalue_manager::bool_toggle_at,
         )?
+        .apply(&manager, &mut redis_key, ctx, "json.toggle")?
     } else {
         let walked = match query.write_steps() {
             Some(steps) => redis_key.bool_toggle_steps(&steps)?,
@@ -2375,7 +2378,7 @@ macro_rules! json_strappend_command {
     };
 }
 
-pub fn json_str_append_command_impl<M: Manager>(
+pub fn json_str_append_command_impl<M: Manager<V = ijson::IValue, O = ijson::IValue>>(
     manager: M,
     ctx: &Context,
     args: Vec<RedisString>,
@@ -2397,49 +2400,72 @@ pub fn json_str_append_command_impl<M: Manager>(
         json = path_or_json;
     }
 
+    let rules = Rules::for_key(ctx, key.as_slice());
     let mut redis_key = manager.open_key_write(ctx, key)?;
-    redis_key
+    let doc = redis_key
         .get_value()?
         .ok_or_else(RedisError::nonexistent_key)?;
     let mut query = compile_readonly(path.get_path())?;
-    if let Some(steps) = query.write_steps() {
-        // Every match at one depth and nothing to create: append where the walk finds
-        // it, unless this holder leaves it to the two-phase path below (`None`).
-        if seeds_nothing(&mut redis_key, &steps)? {
-            if let Some(results) = redis_key.str_append_steps(&steps, json)? {
-                return finish_multi_write(
+    let results = if !rules.is_empty() {
+        use crate::ivalue_manager::{str_append_at, str_append_operand};
+        let mut operand = None;
+        let plan = crate::write_plan::transform(
+            &manager,
+            &rules,
+            doc,
+            query,
+            Some(ijson::IValue::from("")),
+            ijson::IValue::is_string,
+            |target| {
+                let suffix = match &operand {
+                    Some(value) => value,
+                    None => operand.insert(str_append_operand(json)?),
+                };
+                str_append_at(target, suffix)
+            },
+        )?;
+        plan.apply(&manager, &mut redis_key, ctx, "json.strappend")?
+    } else {
+        let walked = match query.write_steps() {
+            Some(steps) if seeds_nothing(&mut redis_key, &steps)? => {
+                redis_key.str_append_steps(&steps, json)?
+            }
+            _ => None,
+        };
+        let Some(results) = walked else {
+            // The empty string leaves the append below to produce `json` on its own.
+            let paths = seed_missing_paths_compiled(
+                &manager,
+                &mut redis_key,
+                ctx,
+                "json.strappend",
+                query,
+                Seed::EmptyString { suffix: json },
+            )?;
+
+            return if path.is_legacy() {
+                json_str_append_legacy(
                     manager,
                     &mut redis_key,
                     ctx,
-                    "json.strappend",
-                    results,
-                    path.is_legacy().then_some("not a string"),
-                    RedisValue::from,
-                );
-            }
-        }
-    }
-    // The empty string leaves the append below to produce `json` on its own.
-    let paths = seed_missing_paths_compiled(
-        &manager,
+                    paths.into_iter().flatten().collect(),
+                    json,
+                )
+            } else {
+                json_str_append_impl(manager, &mut redis_key, ctx, paths, json)
+            };
+        };
+        results
+    };
+    finish_multi_write(
+        manager,
         &mut redis_key,
         ctx,
         "json.strappend",
-        query,
-        Seed::EmptyString { suffix: json },
-    )?;
-
-    if path.is_legacy() {
-        json_str_append_legacy(
-            manager,
-            &mut redis_key,
-            ctx,
-            paths.into_iter().flatten().collect(),
-            json,
-        )
-    } else {
-        json_str_append_impl(manager, &mut redis_key, ctx, paths, json)
-    }
+        results,
+        path.is_legacy().then_some("not a string"),
+        RedisValue::from,
+    )
 }
 
 /// Whether a seeded command may apply `steps` in one walk: always with auto-creation
