@@ -10,6 +10,8 @@
 //! Prepare mutations for keys with schema bindings. Writers own their paths
 //! and results, and lend only the final changes to validation.
 
+mod packed;
+
 use crate::auto_create::{attach_creations, auto_create_enabled, prepare_paths, Addition};
 use crate::commands::prepare_typed_paths_for_updating;
 use crate::ivalue_manager::PathValue;
@@ -125,6 +127,7 @@ fn node_mut<'a>(doc: &'a mut IValue, path: &[PTrackerElement]) -> RedisResult<&'
 /// The original reply order is independent of the order of the unique writes.
 pub(crate) struct ScalarPlan<T> {
     replacements: SmallVec<[(PTracker, IValue); 4]>,
+    promotions: Vec<(usize, IValue)>,
     additions: Vec<Addition<IValue>>,
     replies: Vec<Option<T>>,
 }
@@ -143,8 +146,11 @@ impl<T> ScalarPlan<T> {
         }
         if !self.replacements.is_empty() {
             let doc = key.get_value()?.ok_or_else(RedisError::nonexistent_key)?;
+            for (slot, value) in self.promotions {
+                packed::promote(doc, &self.replacements[slot].0.elements, value)?;
+            }
             for (path, value) in self.replacements {
-                *node_mut(doc, &path.elements)? = value;
+                packed::store(doc, &path.elements, value)?;
             }
         }
         Ok(self.replies)
@@ -211,17 +217,35 @@ pub(crate) fn transform<T>(
     };
     targets.sort_unstable_by(|a, b| a.0.elements.cmp(&b.0.elements).then(a.1.cmp(&b.1)));
     let mut replacements: SmallVec<[_; 4]> = SmallVec::new();
-    let mut targets = targets.into_iter().peekable();
-    while let Some((path, index, original)) = targets.next() {
-        let mut result = match original {
-            ValueRef::Borrowed(v) => v.clone(),
-            ValueRef::Owned(v) => v,
-        };
-        replies[index] = Some(apply(PathValue::IValue(&mut result))?);
-        while let Some((_, index, _)) = targets.next_if(|next| next.0 == path) {
-            replies[index] = Some(apply(PathValue::IValue(&mut result))?);
+    let mut promotions = Vec::new();
+    // Scalar duplicates share one result. Packed siblings also share the
+    // array's storage type, which may change in the middle of a command.
+    for group in targets.chunk_by_mut(|a, b| match &a.2 {
+        ValueRef::Borrowed(_) => a.0 == b.0,
+        ValueRef::Owned(_) => {
+            b.0.elements
+                .starts_with(&a.0.elements[..a.0.elements.len() - 1])
         }
-        replacements.push((path, result));
+    }) {
+        if let ValueRef::Borrowed(v) = group[0].2 {
+            let mut result = v.clone();
+            for (_, index, _) in group.iter() {
+                replies[*index] = Some(apply(PathValue::IValue(&mut result))?);
+            }
+            let path = PTracker {
+                elements: std::mem::take(&mut group[0].0.elements),
+            };
+            replacements.push((path, result));
+        } else {
+            packed::prepare(
+                doc,
+                group,
+                &mut apply,
+                &mut replies,
+                &mut replacements,
+                &mut promotions,
+            )?;
+        }
     }
     let edits = replacements.iter().map(|(path, value)| Edit {
         path: &path.elements,
@@ -230,6 +254,7 @@ pub(crate) fn transform<T>(
     rules.validate(doc, edits.chain(additions.iter().map(Addition::edit)))?;
     Ok(ScalarPlan {
         replacements,
+        promotions,
         additions,
         replies,
     })

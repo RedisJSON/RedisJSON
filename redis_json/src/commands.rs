@@ -1853,7 +1853,7 @@ fn json_type_legacy<M: Manager>(redis_key: &M::ReadHolder, path: &str) -> RedisR
     Ok(value)
 }
 
-fn json_num_op<M: Manager>(
+fn json_num_op<M: Manager<V = ijson::IValue, O = ijson::IValue>>(
     manager: M,
     ctx: &Context,
     args: Vec<RedisString>,
@@ -1866,68 +1866,82 @@ fn json_num_op<M: Manager>(
     let path = Path::new(args.next_str()?);
     let number = args.next_str()?;
 
+    let rules = Rules::for_key(ctx, key.as_slice());
     let mut redis_key = manager.open_key_write(ctx, key)?;
     // Only NUMINCRBY has an identity to seed a created leaf with, so
     // MULTBY and POWBY keep their reply for a path that does not exist.
     let create = matches!(op, NumOp::Incr);
-    redis_key
+    let doc = redis_key
         .get_value()?
         .ok_or_else(RedisError::nonexistent_key)?;
     let mut query = compile_readonly(path.get_path())?;
-    let one_walk = match query.write_steps() {
-        Some(steps) if !create || seeds_nothing(&mut redis_key, &steps)? => Some(steps),
-        _ => None,
-    };
-    // Every match at one depth: mutate it where the walk finds it, unless this holder
-    // leaves it to the two-phase path below (`None`).
-    let walked = match one_walk {
-        Some(steps) => redis_key.num_op_steps(&steps, number, op)?,
-        None => None,
-    };
-    let results = if let Some(results) = walked {
-        if !is_resp3(ctx) && path.is_legacy() {
-            return json_num_op_legacy_reply(manager, &mut redis_key, ctx, results, cmd);
-        }
-        if results.iter().any(Option::is_some) {
-            redis_key.notify_keyspace_event(ctx, cmd)?;
-            manager.apply_changes(ctx);
-        }
-        results
+    let results = if !rules.is_empty() {
+        let plan = crate::write_plan::transform(
+            &manager,
+            &rules,
+            doc,
+            query,
+            create.then(|| ijson::IValue::from(0)),
+            ijson::IValue::is_number,
+            crate::ivalue_manager::NumOperand::operation(number, op),
+        )?;
+        plan.apply(&manager, &mut redis_key, ctx, cmd)?
     } else {
-        let paths = if create {
-            seed_missing_paths_compiled(
-                &manager,
-                &mut redis_key,
-                ctx,
-                cmd,
-                query,
-                Seed::Zero { increment: number },
-            )?
-        } else {
-            let root = redis_key
-                .get_value()?
-                .ok_or_else(RedisError::nonexistent_key)?;
-            filter_paths(values_and_paths(query, root), |v| {
-                matches!(
-                    v.get_type(),
-                    SelectValueType::Long | SelectValueType::Double
-                )
-            })
+        let walked = match query.write_steps() {
+            Some(steps) if !create || seeds_nothing(&mut redis_key, &steps)? => {
+                redis_key.num_op_steps(&steps, number, op)?
+            }
+            _ => None,
         };
-        if !is_resp3(ctx) && path.is_legacy() {
-            return json_num_op_legacy(
-                manager,
-                &mut redis_key,
-                ctx,
-                paths.into_iter().flatten().collect(),
-                number,
-                op,
-                cmd,
-            );
-        }
-        json_num_op_impl(manager, &mut redis_key, ctx, paths, number, op, cmd)?
+        let Some(results) = walked else {
+            let paths = if create {
+                seed_missing_paths_compiled(
+                    &manager,
+                    &mut redis_key,
+                    ctx,
+                    cmd,
+                    query,
+                    Seed::Zero { increment: number },
+                )?
+            } else {
+                let root = redis_key
+                    .get_value()?
+                    .ok_or_else(RedisError::nonexistent_key)?;
+                filter_paths(values_and_paths(query, root), |v| {
+                    matches!(
+                        v.get_type(),
+                        SelectValueType::Long | SelectValueType::Double
+                    )
+                })
+            };
+            if !is_resp3(ctx) && path.is_legacy() {
+                return json_num_op_legacy(
+                    manager,
+                    &mut redis_key,
+                    ctx,
+                    paths.into_iter().flatten().collect(),
+                    number,
+                    op,
+                    cmd,
+                );
+            }
+            let results = json_num_op_impl(manager, &mut redis_key, ctx, paths, number, op, cmd)?;
+            return num_op_reply(ctx, results);
+        };
+        results
     };
 
+    if !is_resp3(ctx) && path.is_legacy() {
+        return json_num_op_legacy_reply(manager, &mut redis_key, ctx, results, cmd);
+    }
+    if results.iter().any(Option::is_some) {
+        redis_key.notify_keyspace_event(ctx, cmd)?;
+        manager.apply_changes(ctx);
+    }
+    num_op_reply(ctx, results)
+}
+
+fn num_op_reply(ctx: &Context, results: Vec<Option<Number>>) -> RedisResult {
     // check context flags to see if RESP3 is enabled
     if is_resp3(ctx) {
         let res = results
@@ -1947,7 +1961,10 @@ fn json_num_op<M: Manager>(
     } else {
         // Convert to RESP2 format return as one JSON array
         let values = to_json_value::<Number>(results, Value::Null);
-        Ok(KeyValue::<M::V>::serialize_object(&values, &ReplyFormatOptions::default())?.into())
+        Ok(
+            KeyValue::<ijson::IValue>::serialize_object(&values, &ReplyFormatOptions::default())?
+                .into(),
+        )
     }
 }
 
@@ -2072,7 +2089,7 @@ macro_rules! json_numincrby_command {
     };
 }
 
-pub fn json_num_incrby_command_impl<M: Manager>(
+pub fn json_num_incrby_command_impl<M: Manager<V = ijson::IValue, O = ijson::IValue>>(
     manager: M,
     ctx: &Context,
     args: Vec<RedisString>,
@@ -2123,7 +2140,7 @@ macro_rules! json_nummultby_command {
     };
 }
 
-pub fn json_num_multby_command_impl<M: Manager>(
+pub fn json_num_multby_command_impl<M: Manager<V = ijson::IValue, O = ijson::IValue>>(
     manager: M,
     ctx: &Context,
     args: Vec<RedisString>,
@@ -2174,7 +2191,7 @@ macro_rules! json_numpowby_command {
     };
 }
 
-pub fn json_num_powby_command_impl<M: Manager>(
+pub fn json_num_powby_command_impl<M: Manager<V = ijson::IValue, O = ijson::IValue>>(
     manager: M,
     ctx: &Context,
     args: Vec<RedisString>,
