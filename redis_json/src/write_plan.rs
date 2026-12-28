@@ -69,3 +69,41 @@ pub(crate) fn delete(rules: &Rules, doc: &IValue, query: Query) -> RedisResult<V
     }
     Ok(paths)
 }
+
+pub(crate) fn clear(rules: &Rules, doc: &IValue, query: Query) -> RedisResult<Vec<PTracker>> {
+    use crate::commands::{clear_takes, prune_update_paths, typed_index};
+    use json_path::select_value::SelectValueType::*;
+
+    let mut targets: Vec<_> = calc_once_with_paths(query, doc)
+        .into_iter()
+        .filter(|m| clear_takes(m.res.as_ref()))
+        .map(|m| (m.path_tracker.unwrap(), m.res))
+        .collect();
+    prune_update_paths(&mut targets, |(p, _)| &p.elements, typed_index);
+    // An individual packed number cannot be cleared. Its array can, so check
+    // only after pruning descendants of a selected container.
+    if targets.iter().any(|(_, v)| matches!(v, ValueRef::Owned(_))) {
+        return Err(err_bad_object());
+    }
+    let zero = IValue::from(0);
+    let decimal = IValue::from(0.0);
+    let object = IValue::from(ijson::IObject::new());
+    let array = IValue::from(ijson::IArray::new());
+    rules.validate(
+        doc,
+        targets.iter().map(|(p, v)| {
+            let value = match v.get_type() {
+                Object => &object,
+                Array => &array,
+                Long => &zero,
+                Double => &decimal,
+                _ => unreachable!("filtered by clear_takes"),
+            };
+            Edit {
+                path: &p.elements,
+                change: Change::Replace(value),
+            }
+        }),
+    )?;
+    Ok(targets.into_iter().map(|(path, _)| path).collect())
+}
