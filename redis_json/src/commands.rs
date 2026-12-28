@@ -2221,7 +2221,7 @@ macro_rules! json_toggle_command {
     };
 }
 
-pub fn json_bool_toggle_command_impl<M: Manager>(
+pub fn json_bool_toggle_command_impl<M: Manager<V = ijson::IValue>>(
     manager: M,
     ctx: &Context,
     args: Vec<RedisString>,
@@ -2229,45 +2229,54 @@ pub fn json_bool_toggle_command_impl<M: Manager>(
     let mut args = args.into_iter().skip(1);
     let key = args.next_arg()?;
     let path = Path::new(args.next_str()?);
+    let rules = Rules::for_key(ctx, key.as_slice());
     let mut redis_key = manager.open_key_write(ctx, key)?;
 
-    redis_key
+    let doc = redis_key
         .get_value()?
         .ok_or_else(RedisError::nonexistent_key)?;
     let mut query = compile_readonly(path.get_path())?;
-    if let Some(steps) = query.write_steps() {
-        // Every match at one depth: toggle where the walk finds it, unless this holder
-        // leaves it to the two-phase path below (`None`). Both the legacy and the
-        // JSONPath form visit matches in this order (neither sorts its paths).
-        if let Some(results) = redis_key.bool_toggle_steps(&steps)? {
-            return if path.is_legacy() {
-                finish_multi_write(
-                    manager,
-                    &mut redis_key,
-                    ctx,
-                    "json.toggle",
-                    results,
-                    Some("not a bool"),
-                    |b: bool| RedisValue::from(b.to_string()),
-                )
-            } else {
-                finish_multi_write(
-                    manager,
-                    &mut redis_key,
-                    ctx,
-                    "json.toggle",
-                    results,
-                    None,
-                    |b: bool| RedisValue::Integer(b.into()),
-                )
-            };
-        }
-    }
-
-    if path.is_legacy() {
-        json_bool_toggle_legacy(manager, &mut redis_key, ctx, query)
+    let results = if !rules.is_empty() {
+        crate::write_plan::transform(
+            &rules,
+            doc,
+            query,
+            ijson::IValue::is_bool,
+            crate::ivalue_manager::bool_toggle_at,
+        )?
     } else {
-        json_bool_toggle_impl(manager, &mut redis_key, ctx, query)
+        let walked = match query.write_steps() {
+            Some(steps) => redis_key.bool_toggle_steps(&steps)?,
+            None => None,
+        };
+        match walked {
+            Some(results) => results,
+            None if path.is_legacy() => {
+                return json_bool_toggle_legacy(manager, &mut redis_key, ctx, query)
+            }
+            None => return json_bool_toggle_impl(manager, &mut redis_key, ctx, query),
+        }
+    };
+    if path.is_legacy() {
+        finish_multi_write(
+            manager,
+            &mut redis_key,
+            ctx,
+            "json.toggle",
+            results,
+            Some("not a bool"),
+            |b: bool| RedisValue::from(b.to_string()),
+        )
+    } else {
+        finish_multi_write(
+            manager,
+            &mut redis_key,
+            ctx,
+            "json.toggle",
+            results,
+            None,
+            |b: bool| RedisValue::Integer(b.into()),
+        )
     }
 }
 
