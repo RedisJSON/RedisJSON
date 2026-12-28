@@ -928,7 +928,7 @@ macro_rules! json_merge_command {
     };
 }
 
-pub fn json_merge_command_impl<M: Manager>(
+pub fn json_merge_command_impl<M: Manager<V = ijson::IValue>>(
     manager: M,
     ctx: &Context,
     args: Vec<RedisString>,
@@ -950,6 +950,7 @@ pub fn json_merge_command_impl<M: Manager>(
         };
     }
 
+    let rules = Rules::for_key(ctx, key.as_slice());
     let mut redis_key = manager.open_key_write(ctx, key)?;
     let current = redis_key.get_value()?;
 
@@ -958,6 +959,10 @@ pub fn json_merge_command_impl<M: Manager>(
     match current {
         Some(doc) => {
             if path == JSON_ROOT_PATH {
+                if !rules.is_empty() {
+                    let plan = crate::write_plan::prepare_merge(doc, &val, None)?;
+                    plan.validate(&rules, doc)?;
+                }
                 redis_key.merge_value(Vec::new(), val)?;
                 redis_key.notify_keyspace_event(ctx, "json.merge")?;
                 manager.apply_changes(ctx);
@@ -966,17 +971,24 @@ pub fn json_merge_command_impl<M: Manager>(
                 let query = compile(path.get_path())?;
                 // Creation runs alongside the updates, not instead of them: a
                 // multi-target path can match some places and miss others.
-                let PreparedSet {
-                    updates: mut update_info,
-                    additions,
-                    ..
-                } = prepare_set(
+                let prepared = crate::auto_create::prepare_set_with(
                     &manager,
                     doc,
                     query.clone(),
                     &val,
                     SetOptions::MergeExisting,
+                    auto_create_enabled(),
+                    None,
                 )?;
+                if !rules.is_empty() && prepared.additions.is_ok() {
+                    let plan = crate::write_plan::prepare_merge(doc, &val, Some(&prepared))?;
+                    plan.validate(&rules, doc)?;
+                }
+                let PreparedSet {
+                    updates: mut update_info,
+                    additions,
+                    ..
+                } = prepared.into_concrete();
                 if update_info.is_empty() && additions.as_ref().is_ok_and(Vec::is_empty) {
                     nothing_to_write(query, doc)
                 } else {
@@ -1033,6 +1045,7 @@ pub fn json_merge_command_impl<M: Manager>(
             // we cannot invent.
             // prepare_new_document translates that missing chain into an error.
             let doc = prepare_new_document(&manager, &path, val)?;
+            rules.validate_document(doc.borrow())?;
             redis_key.set_value(Vec::new(), doc)?;
             redis_key.notify_keyspace_event(ctx, "json.merge")?;
             manager.apply_changes(ctx);

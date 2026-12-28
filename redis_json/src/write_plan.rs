@@ -17,7 +17,7 @@ use crate::auto_create::{
     SetTarget,
 };
 use crate::commands::{compare_steps, prepare_typed_paths_for_updating, typed_index};
-use crate::ivalue_manager::PathValue;
+use crate::ivalue_manager::{can_merge, follow_path, merge, PathValue};
 use crate::manager::{compile_readonly, err_bad_object, Manager, WriteHolder};
 use crate::redisjson::Path;
 use crate::schema::{ArrayDelta, Change, Edit, Rules};
@@ -27,7 +27,8 @@ use json_path::json_path::{PTracker, PTrackerElement, Query, UserPathTracker};
 use json_path::select_value::{SelectValue, SelectValueType, ValueRef};
 use redis_module::{Context, RedisError, RedisResult};
 use smallvec::SmallVec;
-use std::borrow::Borrow;
+use std::borrow::{Borrow, Cow};
+use std::collections::BTreeMap;
 
 impl SetTarget {
     fn edit<'a>(&'a self, value: &'a IValue) -> Option<Edit<'a>> {
@@ -93,6 +94,149 @@ impl<O: Clone + Borrow<IValue>> CopyPlan<O> {
     }
 }
 
+type MergePath<'a> = Cow<'a, [PTrackerElement]>;
+
+/// Project only the fields touched by MERGE before attaching any new branches.
+#[derive(Default)]
+pub(crate) struct MergePlan<'a> {
+    // A missing value means removal. Keep the original field presence for size checks.
+    fields: BTreeMap<MergePath<'a>, (bool, Option<Cow<'a, IValue>>)>,
+}
+
+pub(crate) fn prepare_merge<'a, O: Borrow<IValue>>(
+    doc: &IValue,
+    patch: &'a O,
+    prepared: Option<&'a PreparedSet<O, SetTarget>>,
+) -> RedisResult<MergePlan<'a>> {
+    let mut plan = MergePlan::default();
+    let patch = patch.borrow();
+    let Some(prepared) = prepared else {
+        if can_merge(doc, patch, 0) {
+            plan.collect(Cow::Borrowed(&[]), Some(doc), patch);
+        }
+        return Ok(plan);
+    };
+
+    // Like the writer, attach missing paths as-is before merging existing targets.
+    for addition in prepared.additions.iter().flatten() {
+        plan.fields.insert(
+            Cow::Borrowed(&addition.path.elements),
+            (false, Some(Cow::Borrowed(addition.value.borrow()))),
+        );
+    }
+    'targets: for target in &prepared.updates {
+        let path = &target.path().elements;
+        if let SetTarget::Add { final_len, .. } = target {
+            if final_len.is_some() {
+                plan.fields
+                    .insert(Cow::Borrowed(path), (false, Some(Cow::Borrowed(patch))));
+            }
+            continue;
+        }
+        // A previous target may have changed this node or one of its ancestors.
+        for depth in 0..=path.len() {
+            let Some((_, value)) = plan.fields.get_mut(&path[..depth]) else {
+                continue;
+            };
+            let Some(value) = value else {
+                continue 'targets;
+            };
+            let tail = PTracker {
+                elements: path[depth..].to_vec(),
+            };
+            match follow_path(tail.to_string_path(), value.to_mut()) {
+                Some((PathValue::IValue(node), _)) => {
+                    if can_merge(node, patch, path.len()) {
+                        merge(node, patch.clone());
+                    }
+                }
+                Some(_) => break 'targets,
+                None => {}
+            }
+            continue 'targets;
+        }
+        // A packed element stops the writer. Preserve its error in the apply phase.
+        let ValueRef::Borrowed(node) = lookup(doc, path)? else {
+            break;
+        };
+        if can_merge(node, patch, path.len()) {
+            plan.collect(Cow::Borrowed(path), Some(node), patch);
+        }
+    }
+    Ok(plan)
+}
+
+impl<'a> MergePlan<'a> {
+    fn collect(&mut self, path: MergePath<'a>, original: Option<&IValue>, patch: &'a IValue) {
+        // Only object-to-object merges preserve siblings under MODIFIED_ONLY.
+        if let (Some(object), Some(fields)) =
+            (original.and_then(IValue::as_object), patch.as_object())
+        {
+            if !self.fields.contains_key(&path) {
+                for (key, value) in fields {
+                    let mut child_path = Vec::with_capacity(path.len() + 1);
+                    child_path.extend_from_slice(&path);
+                    child_path.push(PTrackerElement::Key(key.as_str().to_owned()));
+                    let child = object.get(key.as_str());
+                    if value.is_null() {
+                        self.fields
+                            .insert(Cow::Owned(child_path), (child.is_some(), None));
+                    } else {
+                        self.collect(Cow::Owned(child_path), child, value);
+                    }
+                }
+                return;
+            }
+        }
+
+        // Borrow the patch unless a nested deletion or earlier edit changes its value.
+        let previous = self.fields.remove(&path).and_then(|(_, v)| v);
+        let value = if patch.is_object() && (previous.is_some() || has_deletion(patch)) {
+            let mut result = previous.map_or(IValue::NULL, Cow::into_owned);
+            merge(&mut result, patch.clone());
+            Cow::Owned(result)
+        } else {
+            Cow::Borrowed(patch)
+        };
+        self.fields.insert(path, (original.is_some(), Some(value)));
+    }
+
+    pub(crate) fn validate(&self, rules: &Rules, doc: &IValue) -> RedisResult<()> {
+        let mut edits: SmallVec<[Edit; 4]> = SmallVec::new();
+        for (path, (existed, value)) in &self.fields {
+            // A replacement or removal subsumes all previous edits below it.
+            if edits.last().is_some_and(|e| path.starts_with(e.path)) {
+                continue;
+            }
+            let change = match (*existed, value.as_deref()) {
+                (true, Some(value)) => Change::Replace(value),
+                (false, Some(value)) => Change::Insert {
+                    value,
+                    final_len: 0,
+                },
+                (true, None) => Change::Remove { final_len: 0 },
+                (false, None) => continue,
+            };
+            edits.push(Edit { path, change });
+        }
+        if edits
+            .iter()
+            .any(|edit| !matches!(edit.change, Change::Replace(_)))
+        {
+            set_final_lengths(doc, &mut edits)?;
+        }
+        rules.validate_sorted(doc, &edits)
+    }
+}
+
+fn has_deletion(patch: &IValue) -> bool {
+    patch.as_object().is_some_and(|fields| {
+        fields
+            .into_iter()
+            .any(|(_, value)| value.is_null() || has_deletion(value))
+    })
+}
+
 fn node_at<'a>(root: &'a IValue, path: &[PTrackerElement]) -> RedisResult<&'a IValue> {
     path.iter().try_fold(root, |node, step| {
         match step {
@@ -105,6 +249,36 @@ fn node_at<'a>(root: &'a IValue, path: &[PTrackerElement]) -> RedisResult<&'a IV
         })
         .ok_or_else(err_bad_object)
     })
+}
+
+// Siblings share a final length even when recursive selectors interleave
+// parents, or a merge both inserts and removes fields in the same object.
+fn set_final_lengths(doc: &IValue, edits: &mut [Edit<'_>]) -> RedisResult<()> {
+    fn parent<'a>(edit: &Edit<'a>) -> &'a [PTrackerElement] {
+        &edit.path[..edit.path.len() - 1]
+    }
+    edits.sort_unstable_by_key(parent);
+    for siblings in edits.chunk_by_mut(|a, b| parent(a) == parent(b)) {
+        let mut len = node_at(doc, parent(&siblings[0]))?
+            .len()
+            .ok_or_else(err_bad_object)?;
+        for edit in siblings.iter() {
+            match edit.change {
+                Change::Insert { .. } => len += 1,
+                Change::Remove { .. } => len = len.checked_sub(1).ok_or_else(err_bad_object)?,
+                _ => {}
+            }
+        }
+        for edit in siblings {
+            if let Change::Insert { final_len, .. } | Change::Remove { final_len } =
+                &mut edit.change
+            {
+                *final_len = len;
+            }
+        }
+    }
+    edits.sort_unstable_by_key(|e| e.path);
+    Ok(())
 }
 
 pub(crate) struct DeletePlan {
@@ -126,11 +300,6 @@ impl DeletePlan {
         if rules.is_empty() {
             return Ok(());
         }
-        // Siblings need the same final length, even when a recursive selector
-        // interleaves them with removals further down the tree.
-        fn parent<'a>(edit: &Edit<'a>) -> &'a [PTrackerElement] {
-            &edit.path[..edit.path.len() - 1]
-        }
         let mut edits: SmallVec<[_; 4]> = self
             .paths
             .iter()
@@ -139,17 +308,7 @@ impl DeletePlan {
                 change: Change::Remove { final_len: 0 },
             })
             .collect();
-        edits.sort_unstable_by(|a, b| parent(a).cmp(parent(b)));
-        for siblings in edits.chunk_by_mut(|a, b| parent(a) == parent(b)) {
-            let final_len = node_at(doc, parent(&siblings[0]))?
-                .len()
-                .and_then(|len| len.checked_sub(siblings.len()))
-                .ok_or_else(err_bad_object)?;
-            for edit in siblings {
-                edit.change = Change::Remove { final_len };
-            }
-        }
-        edits.sort_unstable_by_key(|e| e.path);
+        set_final_lengths(doc, &mut edits)?;
         rules.validate_sorted(doc, &edits)
     }
 
