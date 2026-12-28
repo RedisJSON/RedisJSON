@@ -76,7 +76,7 @@ use serde_json::Value;
 
 #[cfg(test)]
 use crate::commands::prepare_paths_for_updating;
-use crate::commands::prepare_typed_paths_for_updating;
+use crate::commands::{prune_update_paths, typed_index};
 use crate::key_value::KeyValue;
 use crate::manager::{
     err_copy_target_not_found, err_invalid_path, err_json, err_projection_readonly,
@@ -154,12 +154,20 @@ fn split_field(mut path: PTracker) -> (ConcretePath, String) {
 }
 
 impl SetTarget {
-    pub(crate) fn into_concrete(self) -> UpdateInfo {
+    pub(crate) fn path(&self) -> &PTracker {
         match self {
-            Self::Replace(path) => UpdateInfo::SUI(SetUpdateInfo {
+            Self::Replace(path) | Self::Add { path, .. } => path,
+        }
+    }
+}
+
+impl From<SetTarget> for UpdateInfo {
+    fn from(target: SetTarget) -> Self {
+        match target {
+            SetTarget::Replace(path) => UpdateInfo::SUI(SetUpdateInfo {
                 path: path.to_string_path(),
             }),
-            Self::Add { path, .. } => {
+            SetTarget::Add { path, .. } => {
                 let (path, key) = split_field(path);
                 UpdateInfo::AUI(crate::manager::AddUpdateInfo { path, key })
             }
@@ -226,11 +234,7 @@ pub(crate) fn prepare_set<M: Manager>(
 impl<O> PreparedSet<O, SetTarget> {
     pub(crate) fn into_concrete(self) -> PreparedSet<O> {
         PreparedSet {
-            updates: self
-                .updates
-                .into_iter()
-                .map(SetTarget::into_concrete)
-                .collect(),
+            updates: self.updates.into_iter().map(UpdateInfo::from).collect(),
             additions: self.additions,
             has_existing_targets: self.has_existing_targets,
         }
@@ -281,15 +285,15 @@ pub(crate) fn prepare_set_with<M: Manager>(
                 destinations.push(target.path.clone());
             }
             if target.value_type.is_some() && option != SetOptions::NotExists {
-                updates.push(target.path);
+                updates.push(SetTarget::Replace(target.path));
             }
         },
     )?;
     if option != SetOptions::MergeExisting {
-        prepare_typed_paths_for_updating(&mut updates);
+        prune_update_paths(&mut updates, |target| &target.path().elements, typed_index);
     }
     Ok(PreparedSet {
-        updates: updates.into_iter().map(SetTarget::Replace).collect(),
+        updates,
         additions,
         has_existing_targets,
     })

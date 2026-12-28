@@ -5,7 +5,7 @@ use std::io::Write;
 use std::ops::ControlFlow;
 
 use json_path::{
-    calc_once, calc_once_projection, calc_once_with_paths, compile,
+    calc_once, calc_once_projection, compile,
     json_path::{PTracker, PTrackerElement, Query},
     select_value::{is_equal, SelectValue, SelectValueType, ValueRef},
     visit_once_with_paths,
@@ -16,7 +16,7 @@ use serde_json::Value;
 
 use crate::{
     auto_create::{validate_legacy_creation_path, SetTarget},
-    commands::{prepare_typed_paths_for_updating, FoundIndex, ObjectLen, Values},
+    commands::{prune_update_paths, typed_index, FoundIndex, ObjectLen, Values},
     formatter::{RedisJsonFormatter, ReplyFormatOptions},
     manager::{compile_readonly, err_invalid_path, err_json, err_projection_readonly, UpdateInfo},
     redisjson::{normalize_arr_indices, Path, ReplyFormat, SetOptions},
@@ -412,7 +412,7 @@ impl<'a, V: SelectValue + 'a> KeyValue<'a, V> {
         }
     }
 
-    /// Find existing targets matched by `query`, returned as `SetUpdateInfo` entries.
+    /// Collect replacement targets directly, without retaining the matched values.
     /// This only selects targets; it does not modify the document or plan additions.
     ///
     /// Empty when nothing matches, and always empty for `NX`, which only ever
@@ -429,17 +429,18 @@ impl<'a, V: SelectValue + 'a> KeyValue<'a, V> {
         if option == SetOptions::NotExists {
             return Ok(Vec::new());
         }
-        let mut res = calc_once_with_paths(query, self.val.as_ref())
-            .into_iter()
-            .map(|matched| matched.path_tracker.unwrap())
-            .collect::<Vec<_>>();
+        let mut targets = Vec::new();
+        let _ = visit_once_with_paths(query, self.val.as_ref(), |matched| {
+            targets.push(SetTarget::Replace(matched.path_tracker.unwrap()));
+            ControlFlow::<()>::Continue(())
+        });
         if let Some(matches) = matches {
-            matches.extend(res.iter().cloned());
+            matches.extend(targets.iter().map(SetTarget::path).cloned());
         }
         if option != SetOptions::MergeExisting {
-            prepare_typed_paths_for_updating(&mut res);
+            prune_update_paths(&mut targets, |target| &target.path().elements, typed_index);
         }
-        Ok(res.into_iter().map(SetTarget::Replace).collect())
+        Ok(targets)
     }
 
     /// Find existing updates or final-key additions without mutating the document.
@@ -452,7 +453,7 @@ impl<'a, V: SelectValue + 'a> KeyValue<'a, V> {
         Ok(self
             .find_typed_paths(query, option, None)?
             .into_iter()
-            .map(SetTarget::into_concrete)
+            .map(UpdateInfo::from)
             .collect())
     }
 

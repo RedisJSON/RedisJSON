@@ -816,7 +816,7 @@ pub fn json_set_command_impl<M: Manager<V = ijson::IValue>>(
                     updates: update_info,
                     additions,
                     has_existing_targets,
-                } = prepared.into_concrete();
+                } = prepared;
                 if update_info.is_empty() && additions.as_ref().is_ok_and(Vec::is_empty) {
                     // NX omits existing targets from the updates, so an empty
                     // creation list can mean that every target already exists.
@@ -1343,11 +1343,11 @@ impl From<bool> for ApplyUpdatesResult {
 fn apply_updates<M: Manager>(
     redis_key: &mut M::WriteHolder,
     value: M::O,
-    mut update_info: Vec<UpdateInfo>,
+    mut update_info: Vec<impl Into<UpdateInfo>>,
 ) -> ApplyUpdatesResult {
-    // If there is only one update info, we can avoid cloning the value
+    // Convert each target only when writing it. A single target can take the value.
     if update_info.len() == 1 {
-        match update_info.pop().unwrap() {
+        match update_info.pop().unwrap().into() {
             UpdateInfo::SUI(sui) => redis_key.set_value(sui.path, value),
             UpdateInfo::AUI(aui) => redis_key.dict_add(aui.path, &aui.key, value),
         }
@@ -1357,7 +1357,7 @@ fn apply_updates<M: Manager>(
         update_info
             .into_iter()
             .map(|ui| {
-                match ui {
+                match ui.into() {
                     UpdateInfo::SUI(sui) => redis_key.set_value(sui.path, value.clone()),
                     UpdateInfo::AUI(aui) => redis_key.dict_add(aui.path, &aui.key, value.clone()),
                 }
