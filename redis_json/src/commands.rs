@@ -3852,7 +3852,7 @@ macro_rules! json_clear_command {
     };
 }
 
-pub fn json_clear_command_impl<M: Manager>(
+pub fn json_clear_command_impl<M: Manager<V = ijson::IValue>>(
     manager: M,
     ctx: &Context,
     args: Vec<RedisString>,
@@ -3867,35 +3867,44 @@ pub fn json_clear_command_impl<M: Manager>(
     let path = parse_optional_path(args.next())?;
     let path = path.get_path();
 
+    let rules = Rules::for_key(ctx, key.as_slice());
     let mut redis_key = manager.open_key_write(ctx, key)?;
 
-    redis_key
+    let doc = redis_key
         .get_value()?
         .ok_or_else(RedisError::nonexistent_key)?;
 
     let mut query = compile_readonly(path)?;
-    // Every match at one depth, none selected twice: no match is nested in another, so
-    // clear where the walk finds it, in the order the two-phase command clears in,
-    // unless this holder leaves it to the two-phase path below (`None`). A union can
-    // select a position twice, and the two-phase command filters both before clearing
-    // either; a recursive descent can match a node and its descendants, which the
-    // two-phase path prunes to the outermost.
-    let walked = match query.write_steps() {
-        Some(steps) if !has_union(&steps) => redis_key.clear_steps(&steps)?,
-        _ => None,
-    };
-    let cleared = match walked {
-        Some(cleared) => cleared,
-        None => {
-            let root = redis_key
-                .get_value()?
-                .ok_or_else(RedisError::nonexistent_key)?;
-            let mut paths = find_paths_compiled(query, root, |v| clear_takes(v.as_ref()));
-            // Skip nested matches because clearing their parent already removes them.
-            prepare_paths_for_updating(&mut paths);
-            paths
-                .into_iter()
-                .try_fold(0, |acc, p| redis_key.clear(p).map(|v| acc + v))?
+    let cleared = if !rules.is_empty() {
+        crate::write_plan::clear(&rules, doc, query)?
+            .into_iter()
+            .try_fold(0, |acc, p| {
+                redis_key.clear(p.to_string_path()).map(|v| acc + v)
+            })?
+    } else {
+        // Every match at one depth, none selected twice: no match is nested in another, so
+        // clear where the walk finds it, in the order the two-phase command clears in,
+        // unless this holder leaves it to the two-phase path below (`None`). A union can
+        // select a position twice, and the two-phase command filters both before clearing
+        // either; a recursive descent can match a node and its descendants, which the
+        // two-phase path prunes to the outermost.
+        let walked = match query.write_steps() {
+            Some(steps) if !has_union(&steps) => redis_key.clear_steps(&steps)?,
+            _ => None,
+        };
+        match walked {
+            Some(cleared) => cleared,
+            None => {
+                let root = redis_key
+                    .get_value()?
+                    .ok_or_else(RedisError::nonexistent_key)?;
+                let mut paths = find_paths_compiled(query, root, |v| clear_takes(v.as_ref()));
+                // Skip nested matches because clearing their parent already removes them.
+                prepare_paths_for_updating(&mut paths);
+                paths
+                    .into_iter()
+                    .try_fold(0, |acc, p| redis_key.clear(p).map(|v| acc + v))?
+            }
         }
     };
     if cleared > 0 {
