@@ -367,19 +367,16 @@ impl<V: SchemaValue> SchemaNode<V> {
             properties,
             items: child("items"),
             // Only uniform item constraints and size bounds can be checked independently.
-            incremental_array: schema.as_object().is_some_and(|fields| {
-                fields.iter().all(|(key, value)| match key.as_str() {
-                    "type" => {
-                        value == "array"
-                            || value
-                                .as_array()
-                                .is_some_and(|types| types.iter().any(|t| t == "array"))
-                    }
-                    "items" | "minItems" | "maxItems" | "$schema" | "$defs" | "title"
-                    | "description" => true,
-                    _ => false,
-                })
-            }),
+            incremental_array: schema != &Value::Bool(false)
+                && !has_literals
+                && schema.get("$ref").is_none()
+                && refs::branches(schema).next().is_none()
+                && schema.get("type").is_none_or(|ty| {
+                    ty == "array"
+                        || ty
+                            .as_array()
+                            .is_some_and(|types| types.iter().any(|t| t == "array"))
+                }),
             additional_properties: child("additionalProperties"),
             reference: lookup(schema).map(|node| index.intern(node, lookup)),
             local_rules: LocalRules::from_schema(schema),

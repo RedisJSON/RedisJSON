@@ -315,3 +315,41 @@ def test_array_enum_requires_the_complete_result(env):
         env.expect('JSON.ARRTRIM', key, '$', 1, -1).error().contains("Schema 'rule'")
         env.expect('JSON.ARRPOP', key, '$', 0).error().contains("Schema 'rule'")
         env.expect('JSON.GET', key).equal('[1,2]')
+
+
+def test_array_unrelated_keywords_do_not_revalidate_retained_items(env):
+    for key in ('partial:1', 'strict:1'):
+        env.expect('JSON.SET', key, '$', '[-1,2]').ok()
+    schema = {
+        'type': ['array', 'object', 'string', 'number'],
+        'items': {'minimum': 0},
+        'properties': {'id': {'const': 1}}, 'required': ['id'], 'additionalProperties': False,
+        'minProperties': 1, 'maxProperties': 2, 'minLength': 1, 'maxLength': 12,
+        'minimum': 0, 'maximum': 10, 'exclusiveMinimum': 0, 'exclusiveMaximum': 10,
+        'multipleOf': 2,
+    }
+    _both_policies(env, json.dumps(schema))
+    env.expect('JSON.ARRAPPEND', 'strict:1', '$', '3').error().contains('$[0]')
+    key = 'partial:1'
+    env.expect('JSON.ARRAPPEND', key, '$', '3').equal([3])
+    env.expect('JSON.ARRINSERT', key, '$', 1, '4').equal([4])
+    env.expect('JSON.ARRPOP', key, '$', -1).equal(['3'])
+    env.expect('JSON.ARRTRIM', key, '$', 0, 1).equal([2])
+    env.expect('JSON.ARRAPPEND', key, '$', '-2').error().contains('$[2]')
+    env.expect('JSON.GET', key).equal('[-1,4]')
+
+
+def test_array_whole_value_rules_still_reject_appends(env):
+    for i, schema in enumerate((
+        'false',
+        '{"const":[1]}',
+        '{"if":true,"then":false}',
+        '{"if":false,"else":false}',
+        '{"$defs":{"fixed":{"const":[1]}},"$ref":"#/$defs/fixed","items":{"minimum":0}}',
+    )):
+        prefix = f'whole{i}:'
+        key = prefix + '1'
+        env.expect('JSON.SET', key, '$', '[1]').ok()
+        env.expect('JSON.SCHEMA.CREATE', f'rule{i}', schema, 'PREFIX', 1, prefix).ok()
+        env.expect('JSON.ARRAPPEND', key, '$', '2').error().contains(f"Schema 'rule{i}'")
+        env.expect('JSON.GET', key).equal('[1]')
