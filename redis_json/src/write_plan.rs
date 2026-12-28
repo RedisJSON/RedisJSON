@@ -13,18 +13,20 @@
 mod packed;
 
 use crate::auto_create::{
-    attach_creations, auto_create_enabled, prepare_paths, Addition, CopyPlan, PreparedSet,
-    SetTarget,
+    attach_creations, auto_create_enabled, nest_in_objects, prepare_paths, prepare_set_with,
+    root_key_chain, Addition, CopyPlan, PreparedSet, SetTarget,
 };
 use crate::commands::{compare_steps, prepare_typed_paths_for_updating, typed_index};
 use crate::ivalue_manager::{can_merge, follow_path, merge, PathValue};
-use crate::manager::{compile_readonly, err_bad_object, Manager, WriteHolder};
-use crate::redisjson::Path;
+use crate::manager::{
+    compile_readonly, err_bad_object, Manager, WriteHolder, ERR_RECURSION_LIMIT_EXCEEDED,
+};
+use crate::redisjson::{Path, SetOptions, JSON_ROOT_PATH};
 use crate::schema::{ArrayDelta, Change, Edit, Rules};
 use ijson::IValue;
 use json_path::calc_once_with_paths;
 use json_path::json_path::{PTracker, PTrackerElement, Query, UserPathTracker};
-use json_path::select_value::{SelectValue, SelectValueType, ValueRef};
+use json_path::select_value::{SelectValue, SelectValueType, ValueRef, MAX_DEPTH};
 use redis_module::{Context, RedisError, RedisResult};
 use smallvec::SmallVec;
 use std::borrow::{Borrow, Cow};
@@ -94,21 +96,21 @@ impl<O: Clone + Borrow<IValue>> CopyPlan<O> {
     }
 }
 
-type MergePath<'a> = Cow<'a, [PTrackerElement]>;
+type MutationPath<'a> = Cow<'a, [PTrackerElement]>;
 
-/// Project only the fields touched by MERGE before attaching any new branches.
+/// Project the final fields touched by MERGE or by all MSET triplets for one key.
 #[derive(Default)]
-pub(crate) struct MergePlan<'a> {
+pub(crate) struct MutationPlan<'a> {
     // A missing value means removal. Keep the original field presence for size checks.
-    fields: BTreeMap<MergePath<'a>, (bool, Option<Cow<'a, IValue>>)>,
+    fields: BTreeMap<MutationPath<'a>, (bool, Option<Cow<'a, IValue>>)>,
 }
 
 pub(crate) fn prepare_merge<'a, O: Borrow<IValue>>(
     doc: &IValue,
     patch: &'a O,
     prepared: Option<&'a PreparedSet<O, SetTarget>>,
-) -> RedisResult<MergePlan<'a>> {
-    let mut plan = MergePlan::default();
+) -> RedisResult<MutationPlan<'a>> {
+    let mut plan = MutationPlan::default();
     let patch = patch.borrow();
     let Some(prepared) = prepared else {
         if can_merge(doc, patch, 0) {
@@ -166,8 +168,144 @@ pub(crate) fn prepare_merge<'a, O: Borrow<IValue>>(
     Ok(plan)
 }
 
-impl<'a> MergePlan<'a> {
-    fn collect(&mut self, path: MergePath<'a>, original: Option<&IValue>, patch: &'a IValue) {
+impl<'a> MutationPlan<'a> {
+    /// Legacy targets were resolved against the original document. With auto-creation
+    /// enabled each selector sees what preceding triplets on this key produced.
+    pub(crate) fn stage_mset<M: Manager<V = IValue, O = IValue>>(
+        &mut self,
+        manager: &M,
+        original: Option<&IValue>,
+        path: Path,
+        targets: Option<&'a [SetTarget]>,
+        value: &'a IValue,
+    ) -> RedisResult<()> {
+        if path == JSON_ROOT_PATH || (original.is_none() && self.fields.is_empty()) {
+            self.fields.clear();
+            self.fields
+                .insert(Cow::Borrowed(&[]), (true, Some(Cow::Borrowed(value))));
+            return Ok(());
+        }
+        if let Some(targets) = targets {
+            for target in targets {
+                let path = Cow::Borrowed(target.path().elements.as_slice());
+                let (add, valid) = match target {
+                    SetTarget::Replace(_) => (false, true),
+                    SetTarget::Add { final_len, .. } => (true, final_len.is_some()),
+                };
+                self.assign(path, Cow::Borrowed(value), add, valid)?;
+            }
+            return Ok(());
+        }
+
+        let mut query = compile_readonly(path.get_path())?;
+        query.skip_admission();
+        let doc = self.mset_source(manager, original, &query)?;
+        let prepared =
+            match prepare_set_with(manager, &doc, query, value, SetOptions::None, true, None) {
+                Ok(prepared) => prepared,
+                Err(RedisError::Str(ERR_RECURSION_LIMIT_EXCEEDED)) => return Ok(()),
+                Err(error) => return Err(error),
+            };
+        // The writer skips the entire triplet on failed branch preparation.
+        let Ok(additions) = prepared.additions else {
+            return Ok(());
+        };
+        for addition in additions {
+            let path = Cow::Owned(addition.path.elements);
+            self.assign(path, Cow::Owned(addition.value), true, true)?;
+        }
+        for target in prepared.updates {
+            let SetTarget::Replace(path) = target else {
+                unreachable!("auto-creation records additions separately")
+            };
+            let path = Cow::Owned(path.elements);
+            self.assign(path, Cow::Borrowed(value), false, true)?;
+        }
+        Ok(())
+    }
+
+    /// JSONPath needs a concrete value only when resolving targets again.
+    fn mset_source<'s>(
+        &'s self,
+        manager: &impl Manager<V = IValue, O = IValue>,
+        original: Option<&'s IValue>,
+        query: &Query,
+    ) -> RedisResult<Cow<'s, IValue>> {
+        if let Some((_, Some(root))) = self.fields.get(&[][..]) {
+            return Ok(Cow::Borrowed(root));
+        }
+        let doc = original.ok_or_else(err_bad_object)?;
+        if self.fields.is_empty() {
+            return Ok(Cow::Borrowed(doc));
+        }
+        // A plain path can only observe an earlier write to one of its prefixes.
+        // Rebuild just that branch if needed, even on a large document.
+        if let Some(keys) = root_key_chain(query.clone())? {
+            let mut prefix = Vec::with_capacity(keys.len());
+            for key in &keys {
+                prefix.push(PTrackerElement::Key(key.clone()));
+                if let Some((_, Some(value))) = self.fields.get(prefix.as_slice()) {
+                    let branch =
+                        nest_in_objects(manager, &keys[..prefix.len()], value.as_ref().clone())?;
+                    return Ok(Cow::Owned(branch));
+                }
+            }
+            return Ok(Cow::Borrowed(doc));
+        }
+        // Filters, wildcards and array selectors may observe other branches.
+        let mut copy = doc.clone();
+        for (path, existed, value) in self.visible_fields() {
+            if let Some(value) = value {
+                assign_below(&mut copy, path, !existed, value.clone())?;
+            }
+        }
+        Ok(Cow::Owned(copy))
+    }
+
+    fn assign(
+        &mut self,
+        path: MutationPath<'a>,
+        value: Cow<'a, IValue>,
+        add: bool,
+        valid_parent: bool,
+    ) -> RedisResult<()> {
+        if path.len() + value.calculate_value_depth() >= MAX_DEPTH {
+            return Ok(());
+        }
+        for depth in 0..=path.len() {
+            let Some((_, Some(previous))) = self.fields.get_mut(&path[..depth]) else {
+                continue;
+            };
+            if depth < path.len() {
+                // The new parent can accept a field even if the original could not.
+                assign_below(previous.to_mut(), &path[depth..], add, value.into_owned())?;
+            } else if !add {
+                // A second legacy dict_add on the same field is a no-op.
+                *previous = value;
+            }
+            return Ok(());
+        }
+        if valid_parent {
+            self.fields.insert(path, (!add, Some(value)));
+        }
+        Ok(())
+    }
+
+    fn visible_fields(&self) -> impl Iterator<Item = (&[PTrackerElement], bool, Option<&IValue>)> {
+        // A replacement or removal subsumes all previous edits below it.
+        let mut previous: Option<&[PTrackerElement]> = None;
+        self.fields
+            .iter()
+            .filter_map(move |(path, (existed, value))| {
+                if (!existed && value.is_none()) || previous.is_some_and(|p| path.starts_with(p)) {
+                    return None;
+                }
+                previous = Some(path);
+                Some((path.as_ref(), *existed, value.as_deref()))
+            })
+    }
+
+    fn collect(&mut self, path: MutationPath<'a>, original: Option<&IValue>, patch: &'a IValue) {
         // Only object-to-object merges preserve siblings under MODIFIED_ONLY.
         if let (Some(object), Some(fields)) =
             (original.and_then(IValue::as_object), patch.as_object())
@@ -203,12 +341,8 @@ impl<'a> MergePlan<'a> {
 
     pub(crate) fn validate(&self, rules: &Rules, doc: &IValue) -> RedisResult<()> {
         let mut edits: SmallVec<[Edit; 4]> = SmallVec::new();
-        for (path, (existed, value)) in &self.fields {
-            // A replacement or removal subsumes all previous edits below it.
-            if edits.last().is_some_and(|e| path.starts_with(e.path)) {
-                continue;
-            }
-            let change = match (*existed, value.as_deref()) {
+        for (path, existed, value) in self.visible_fields() {
+            let change = match (existed, value) {
                 (true, Some(value)) => Change::Replace(value),
                 (false, Some(value)) => Change::Insert {
                     value,
@@ -227,6 +361,38 @@ impl<'a> MergePlan<'a> {
         }
         rules.validate_sorted(doc, &edits)
     }
+}
+
+/// Apply a nested assignment to a detached value, preserving legacy add vs replace.
+fn assign_below(
+    doc: &mut IValue,
+    path: &[PTrackerElement],
+    add: bool,
+    value: IValue,
+) -> RedisResult<()> {
+    let mut path = PTracker {
+        elements: path.to_vec(),
+    }
+    .to_string_path();
+    let field = path.pop().expect("non-root assignment");
+    let Some((PathValue::IValue(parent), _)) = follow_path(path, doc) else {
+        return Ok(());
+    };
+    if let Some(obj) = parent.as_object_mut() {
+        if obj.contains_key(field.as_str()) != add {
+            obj.insert(field, value)?;
+        }
+    } else if !add {
+        if let (Some(array), Ok(index)) = (parent.as_array_mut(), field.parse::<usize>()) {
+            if let Some(slot) = array.get_mut(index) {
+                *slot = value;
+            } else if array.remove(index).is_some() {
+                // Packed numbers have no addressable IValue slot.
+                array.insert(index, value)?;
+            }
+        }
+    }
+    Ok(())
 }
 
 fn has_deletion(patch: &IValue) -> bool {
