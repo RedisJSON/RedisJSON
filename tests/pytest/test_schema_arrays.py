@@ -134,6 +134,55 @@ def test_arrpop_empty_and_null(env):
         env.expect('JSON.GET', key).equal('[[],[],1]')
 
 
+def test_arrtrim_repeated_range(env):
+    for key in _both_policies(env, '{"items":{"minItems":2}}'):
+        doc = '[[1,2,3,4],[5,6]]'
+        env.expect('JSON.SET', key, '$', doc).ok()
+        env.expect('JSON.ARRTRIM', key, '$[0,0]', 1, -2).error().contains('$[0]')
+        env.expect('JSON.GET', key).equal(doc)
+        env.expect('JSON.ARRTRIM', key, '$[0,0]', 1, -1).equal([3, 2])
+        env.expect('JSON.ARRTRIM', key, '$[0]', 5, 10).error().contains('$[0]')
+        env.expect('JSON.GET', key).equal('[[3,4],[5,6]]')
+
+
+def test_array_commands_atomic_multi_target_failure(env):
+    schema = '{"properties":{"b":{"minItems":2,"maxItems":2}}}'
+    doc = '{"a":[1,2,3],"b":[4,5]}'
+    for key in _both_policies(env, schema):
+        env.expect('JSON.SET', key, '$', doc).ok()
+        env.expect('EXPIRE', key, 600).true()
+        expiry = env.cmd('PEXPIRETIME', key)
+        for cmd, args in [('ARRINSERT', (0, '0')), ('ARRPOP', (0,)), ('ARRTRIM', (1, -1))]:
+            env.expect('JSON.' + cmd, key, '$.*', *args).error().contains("$['b']")
+            env.expect('JSON.GET', key).equal(doc)
+            env.expect('PEXPIRETIME', key).equal(expiry)
+
+
+def test_array_commands_nested_matches(env):
+    for key in _both_policies(env, '{"properties":{"a":{"items":{"minItems":1}}}}'):
+        doc = '{"a":[[1],[2,3]]}'
+        env.expect('JSON.SET', key, '$', doc).ok()
+        # Removing the second child leaves the first empty. Reject the entire command.
+        env.expect('JSON.ARRPOP', key, '$..*', -1).error().contains("$['a'][0]")
+        env.expect('JSON.GET', key).equal(doc)
+        # Removing the first child discards its empty result. The remaining child moves to 0.
+        env.expect('JSON.ARRPOP', key, '$..*', 0).equal(['[]', '1', '2', None, None, None])
+        env.expect('JSON.GET', key).equal('{"a":[[3]]}')
+        env.expect('JSON.SET', key, '$', doc).ok()
+        env.expect('JSON.ARRTRIM', key, '$..*', 1, -1).equal([1, 0, 1, None, None, None])
+        env.expect('JSON.GET', key).equal('{"a":[[3]]}')
+        env.expect('JSON.ARRINSERT', key, '$..*', 0, '[4]').equal([2, 2, None])
+        env.expect('JSON.GET', key).equal('{"a":[[4],[[4],3]]}')
+
+
+def test_array_commands_legacy_reply_order(env):
+    for key in _both_policies(env, '{"type":"object"}'):
+        env.expect('JSON.SET', key, '$', '{"z":[3,4,5],"a":[1]}').ok()
+        env.expect('JSON.ARRINSERT', key, '.*', 0, '0').equal(4)
+        env.expect('JSON.ARRPOP', key, '.*').equal('5')
+        env.expect('JSON.ARRTRIM', key, '.*', 1, -1).equal(2)
+
+
 def test_arrpop_resp3():
     env = Env(protocol=3, decodeResponses=True)
     for key in _both_policies(env, '{"minItems":1}'):

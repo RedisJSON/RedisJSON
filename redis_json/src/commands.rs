@@ -3606,7 +3606,7 @@ macro_rules! json_arrtrim_command {
         $item
     };
 }
-pub fn json_arr_trim_command_impl<M: Manager>(
+pub fn json_arr_trim_command_impl<M: Manager<V = ijson::IValue, O = ijson::IValue>>(
     manager: M,
     ctx: &Context,
     args: Vec<RedisString>,
@@ -3618,8 +3618,21 @@ pub fn json_arr_trim_command_impl<M: Manager>(
     let start = args.next_i64()?;
     let stop = args.next_i64()?;
 
+    let rules = Rules::for_key(ctx, key.as_slice());
     let mut redis_key = manager.open_key_write(ctx, key)?;
-
+    if !rules.is_empty() {
+        let results =
+            crate::write_plan::trim(&manager, &rules, &mut redis_key, &path, start, stop)?;
+        return finish_multi_write(
+            manager,
+            &mut redis_key,
+            ctx,
+            "json.arrtrim",
+            results,
+            path.is_legacy().then_some("not an array"),
+            |n| RedisValue::Integer(n as i64),
+        );
+    }
     if path.is_legacy() {
         json_arr_trim_legacy(manager, &mut redis_key, ctx, path.get_path(), start, stop)
     } else {

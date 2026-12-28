@@ -533,3 +533,39 @@ pub(crate) fn pop<M: Manager<V = IValue, O = IValue>>(
     })?;
     apply_arrays(plan, manager, key, None, legacy_reply, pop)
 }
+
+pub(crate) fn trim<M: Manager<V = IValue, O = IValue>>(
+    manager: &M,
+    rules: &Rules,
+    key: &mut M::WriteHolder,
+    path: &Path,
+    start: i64,
+    stop: i64,
+) -> RedisResult<Vec<Option<usize>>> {
+    let doc = key.get_value()?.ok_or_else(RedisError::nonexistent_key)?;
+    let trim = |leaf: PathValue<'_, '_>, _| crate::ivalue_manager::arr_trim_at(leaf, start, stop);
+    let mut legacy_reply = path.is_legacy().then_some(0);
+    let plan = prepare_targets(
+        manager,
+        doc,
+        compile_readonly(path.get_path())?,
+        None,
+        legacy_reply.as_mut(),
+        |v| v.as_array().map(|a| a.len() as usize),
+        trim,
+    )?;
+    validate_arrays(rules, doc, &plan, |len, repeats, _| {
+        let mut kept = 0..len;
+        for _ in 0..repeats {
+            let slice = crate::array_index::trim_range(start, stop, kept.len());
+            kept = kept.start + slice.start..kept.start + slice.end;
+        }
+        Ok(Some(ArrayDelta {
+            before: kept,
+            values: &[],
+            repeats: 0,
+            after: 0..0,
+        }))
+    })?;
+    apply_arrays(plan, manager, key, None, legacy_reply, trim)
+}
