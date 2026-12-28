@@ -7,9 +7,9 @@
  * GNU Affero General Public License v3 (AGPLv3).
  */
 
-use super::{DefinitionError, Schema, SchemaValue};
+use super::{DefinitionError, Rules, Schema, SchemaValue};
 use radix_trie::Trie;
-use redis_module::{raw, Context, RedisGILGuard};
+use redis_module::{raw, Context, ContextFlags, RedisGILGuard};
 use std::{collections::HashMap, rc::Rc};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -132,7 +132,41 @@ impl<V: SchemaValue> Database<V> {
     }
 }
 
+impl Rules {
+    /// Retain compiled schemas, never the registry guard, while planning a write.
+    pub(crate) fn for_key(ctx: &Context, key: &[u8]) -> Self {
+        let mut rules = Self::default();
+        if !ctx
+            .get_flags()
+            .intersects(ContextFlags::REPLICATED | ContextFlags::LOADING)
+        {
+            with_registry::<ijson::IValue, _>(ctx, |registry, db| {
+                for binding in registry.bindings(db, key) {
+                    if !rules.0.iter().any(|(schema, policy)| {
+                        Rc::ptr_eq(schema, &binding.schema) && *policy == binding.policy
+                    }) {
+                        rules.0.push((Rc::clone(&binding.schema), binding.policy));
+                    }
+                }
+            });
+        }
+        rules
+    }
+}
+
 impl<V: SchemaValue> SchemaRegistry<V> {
+    fn bindings<'a>(
+        &'a self,
+        db: i32,
+        key: &'a [u8],
+    ) -> impl Iterator<Item = &'a IndexedBinding<V>> {
+        self.databases
+            .get(&db)
+            .into_iter()
+            .flat_map(move |database| database.prefixes.get_all_ancestor_values_bytes(key))
+            .flatten()
+    }
+
     /// Yield each matching binding, shortest prefix first. Overlapping bindings
     /// on the same schema may have different policies.
     pub(crate) fn matching_schemas<'a>(
@@ -140,18 +174,8 @@ impl<V: SchemaValue> SchemaRegistry<V> {
         db: i32,
         key: &'a [u8],
     ) -> impl Iterator<Item = (&'a str, &'a Schema<V>, ValidationPolicy)> + 'a {
-        self.databases
-            .get(&db)
-            .into_iter()
-            .flat_map(move |database| database.prefixes.get_all_ancestor_values_bytes(key))
-            .flatten()
-            .map(|binding| {
-                (
-                    binding.schema.name.as_ref(),
-                    &binding.schema.compiled,
-                    binding.policy,
-                )
-            })
+        self.bindings(db, key)
+            .map(|b| (b.schema.name.as_ref(), &b.schema.compiled, b.policy))
     }
 
     /// Compile before publishing. For repeated prefixes the last policy wins.
