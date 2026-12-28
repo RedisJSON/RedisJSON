@@ -83,6 +83,127 @@ def test_json_copy_array_elements_and_literal_keys():
     env.assertEqual(get(env, DST), before)
 
 
+def test_json_copy_validates_new_destination():
+    env = Env(decodeResponses=True, moduleArgs='json-auto-create-deep-paths yes', noDefaultModuleArgs=True)
+    schema = '{"type":"object","required":["profile"],"properties":{"profile":{"properties":{"age":{"minimum":18}}}}}'
+    env.expect('JSON.SCHEMA.CREATE', 'adult', schema, 'PREFIX', 1, DST).ok()
+    put(env, SRC, {'age': 17})
+    env.expect('JSON.COPY', SRC, '$', DST, '$', 'XX').equal(copy_response(env, []))
+    env.expect('JSON.COPY', SRC, '$', DST, '$').error().contains("Schema 'adult'")
+    env.expect('JSON.COPY', SRC, '$.age', DST, '$.profile.age', 'NX').error().contains("$['profile']['age']")
+    env.expect('EXISTS', DST).equal(0)
+    env.assertEqual(get(env, SRC), {'age': 17})
+    put(env, SRC, {'age': 18})
+    expect_copy(env, SRC, '$.age', DST, '$.profile.age', 'NX')
+    env.assertEqual(get(env, DST), {'profile': {'age': 18}})
+
+
+def test_json_copy_validates_root_replacement():
+    env = Env(decodeResponses=True)
+    put(env, DST, {'old': 1})
+    put(env, SRC, {'profile': {'age': 17}})
+    schema = '{"required":["age"],"properties":{"age":{"minimum":18}}}'
+    env.expect('JSON.SCHEMA.CREATE', 'adult', schema, 'PREFIX', 1, DST).ok()
+    # A skipped copy must not validate the existing document or the source.
+    env.expect('JSON.COPY', DST, '$', DST, '$').equal(copy_response(env, []))
+    env.expect('JSON.COPY', SRC, '$.profile', DST, '$', 'NX').equal(copy_response(env, []))
+    env.expect('EXPIRE', DST, 600).true()
+    expiry = env.cmd('PEXPIRETIME', DST)
+    env.expect('JSON.COPY', SRC, '$.profile', DST, '.', 'XX').error().contains("$['age']")
+    env.assertEqual(get(env, DST), {'old': 1})
+    env.expect('PEXPIRETIME', DST).equal(expiry)
+    put(env, SRC, {'profile': {'age': 18}})
+    expect_copy(env, SRC, '$.profile', DST, '$', 'XX')
+    env.assertEqual(get(env, DST), {'age': 18})
+
+
+def test_json_copy_validates_existing_fields():
+    env = Env(decodeResponses=True)
+    put(env, SRC, {'age': 17})
+    put(env, DST, {'age': 16, 'n': 1})
+    strict = DST + ':strict'
+    put(env, strict, {'age': 17, 'n': 1})
+    schema = '{"properties":{"age":{"minimum":18}}}'
+    env.expect('JSON.SCHEMA.CREATE', 'adult', schema, 'PREFIX', 1, DST).ok()
+    env.expect('JSON.SCHEMA.BIND', 'adult', 'PREFIX', 1, strict, 'POLICY', 'ALWAYS').ok()
+    env.expect('JSON.COPY', SRC, '$.age', DST, '$.age', 'NX').equal(copy_response(env, []))
+    env.expect('JSON.COPY', SRC, '$.age', DST, '.age', 'XX').error().contains("$['age']")
+    env.assertEqual(get(env, DST), {'age': 16, 'n': 1})
+    env.expect('JSON.COPY', SRC, '$.age', strict, '$.n').error().contains("$['age']")
+    env.assertEqual(get(env, strict), {'age': 17, 'n': 1})
+    expect_copy(env, SRC, '$.age', DST, '$.n')
+
+
+def test_json_copy_validates_all_replacements_together():
+    env = Env(decodeResponses=True)
+    put(env, DST, {'a': 1, 'b': 1, 'src': 2})
+    schema = '{"if":{"properties":{"a":{"const":2}}},"then":{"properties":{"b":{"const":2}}}}'
+    env.expect('JSON.SCHEMA.CREATE', 'pair', schema, 'PREFIX', 1, DST).ok()
+    env.expect('JSON.COPY', DST, '$.src', DST, '$.a').error().contains("Schema 'pair'")
+    env.assertEqual(get(env, DST), {'a': 1, 'b': 1, 'src': 2})
+    rows = copy_rows(env, env.cmd('JSON.COPY', DST, '$.src', DST, '$["b","a","src","b"]'))
+    env.assertEqual(rows, [("$['b']", '2'), ("$['a']", '2')])
+    env.assertEqual(get(env, DST), {'a': 2, 'b': 2, 'src': 2})
+
+
+def test_json_copy_validates_insertions():
+    for auto in ('no', 'yes'):
+        env = Env(decodeResponses=True, moduleArgs=f'json-auto-create-deep-paths {auto}', noDefaultModuleArgs=True)
+        schema = '{"properties":{"age":{"minimum":18}},"maxProperties":2}'
+        env.expect('JSON.SCHEMA.CREATE', 'adult', schema, 'PREFIX', 1, DST).ok()
+        put(env, DST, {'name': 'Tal'})
+        put(env, SRC, 17)
+        env.expect('JSON.COPY', SRC, '$', DST, '$.age', 'XX').equal(copy_response(env, []))
+        env.expect('JSON.COPY', SRC, '$', DST, '$.age', 'NX').error().contains("$['age']")
+        env.assertEqual(get(env, DST), {'name': 'Tal'})
+        put(env, SRC, 18)
+        expect_copy(env, SRC, '$', DST, '$.age', 'NX')
+        put(env, SRC, 17)
+        env.expect('JSON.COPY', SRC, '$', DST, '$.age', 'NX').equal(copy_response(env, []))
+        env.expect('JSON.COPY', SRC, '$', DST, '$.extra').error().contains('maxProperties')
+        env.assertEqual(get(env, DST), {'name': 'Tal', 'age': 18})
+
+
+def test_json_copy_validates_deep_insertions_together():
+    env = Env(decodeResponses=True, moduleArgs='json-auto-create-deep-paths yes', noDefaultModuleArgs=True)
+    schema = '{"items":{"properties":{"profile":{"properties":{"age":{"minimum":18}}}}}}'
+    env.expect('JSON.SCHEMA.CREATE', 'adult', schema, 'PREFIX', 1, DST, 'POLICY', 'ALWAYS').ok()
+    put(env, DST, [{}, {}])
+    put(env, SRC, 17)
+    path = '$[1,0,1].profile.age'
+    env.expect('JSON.COPY', SRC, '$', DST, path).error().contains("Schema 'adult'")
+    env.assertEqual(get(env, DST), [{}, {}])
+    put(env, SRC, 18)
+    env.expect('JSON.COPY', SRC, '$', DST, path).equal(copy_response(env, [
+        ["$[1]['profile']['age']", '18'], ["$[0]['profile']['age']", '18']]))
+    env.assertEqual(get(env, DST), [{'profile': {'age': 18}}, {'profile': {'age': 18}}])
+
+
+def test_json_copy_validates_mixed_changes_together():
+    env = Env(decodeResponses=True, moduleArgs='json-auto-create-deep-paths yes', noDefaultModuleArgs=True)
+    # Replacing a.age with 2 requires inserting b.age in the same write.
+    schema = {
+        'if': {'properties': {'a': {'properties': {'age': {'const': 2}}}}},
+        'then': {'properties': {'b': {'required': ['age']}}},
+        'properties': {'b': {'properties': {'age': {'maximum': 2}}}},
+    }
+    for policy in ('MODIFIED_ONLY', 'ALWAYS'):
+        key = DST + policy
+        env.expect('JSON.SCHEMA.CREATE', policy, json.dumps(schema), 'PREFIX', 1, key, 'POLICY', policy).ok()
+        before = {'a': {'age': 1}, 'b': {}}
+        put(env, key, before)
+        path = "$['b','a','b'].age"
+        put(env, SRC, 3)
+        env.expect('JSON.COPY', SRC, '$', key, path).error().contains("$['b']['age']")
+        env.assertEqual(get(env, key), before)
+        put(env, SRC, 2)
+        env.expect('JSON.COPY', SRC, '$', key, path, 'XX').error().contains("Schema")
+        env.assertEqual(get(env, key), before)
+        env.expect('JSON.COPY', SRC, '$', key, path).equal(copy_response(env, [
+            ["$['b']['age']", '2'], ["$['a']['age']", '2']]))
+        env.assertEqual(get(env, key), {'a': {'age': 2}, 'b': {'age': 2}})
+
+
 def test_json_copy_creation_and_ttl():
     env = Env(decodeResponses=True)
     put(env, SRC, {'value': 42})

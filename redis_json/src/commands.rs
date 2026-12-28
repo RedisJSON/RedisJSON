@@ -515,7 +515,7 @@ fn reply_copy_map(ctx: &Context, replies: Vec<(String, RedisValue)>) -> RedisRes
     Ok(RedisValue::NoReply)
 }
 
-pub fn json_copy_command_impl<M: Manager>(
+pub fn json_copy_command_impl<M: Manager<V = ijson::IValue>>(
     manager: M,
     ctx: &Context,
     args: Vec<RedisString>,
@@ -570,6 +570,7 @@ pub fn json_copy_command_impl<M: Manager>(
             selected.path_tracker.unwrap().to_string_path(),
         )
     };
+    let rules = Rules::for_key(ctx, destination_key.as_slice());
     let mut destination = manager.open_key_write(ctx, destination_key)?;
     let (replies, any_written) = match destination.get_value()? {
         None if option == SetOptions::AlreadyExists => return reply_copy_map(ctx, Vec::new()),
@@ -581,6 +582,7 @@ pub fn json_copy_command_impl<M: Manager>(
                 .ok_or_else(err_invalid_path)?;
             let reply_path = KeyValue::<M::V>::format_path(selected.path_tracker.as_ref().unwrap());
             let serialized = serde_json::to_string(selected.res.as_ref())?;
+            rules.validate_document(doc.borrow())?;
             let written = destination.set_value(Vec::new(), doc)?;
             (vec![copy_reply(reply_path, serialized, written)], written)
         }
@@ -604,6 +606,7 @@ pub fn json_copy_command_impl<M: Manager>(
                 same_key.then_some(source_location.as_slice()),
                 auto_create_enabled(),
             )?;
+            rules.validate(doc, plan.edits(value.borrow()))?;
             apply_copy::<M::O, M::V>(&mut destination, plan, &value)?
         }
     };

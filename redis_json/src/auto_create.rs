@@ -345,6 +345,22 @@ pub(crate) struct CopyPlan<O> {
     pub creations: Vec<CopyCreation<O>>,
 }
 
+impl<O: Borrow<IValue>> CopyPlan<O> {
+    pub(crate) fn edits<'a>(&'a self, value: &'a IValue) -> impl Iterator<Item = Edit<'a>> {
+        self.replacement_indices
+            .iter()
+            .map(move |&index| Edit {
+                path: &self.trackers[index].elements,
+                change: Change::Replace(value),
+            })
+            .chain(
+                self.creations
+                    .iter()
+                    .map(|creation| creation.addition.edit()),
+            )
+    }
+}
+
 pub(crate) struct CopyCreation<O> {
     pub addition: Addition<O>,
     /// Indices into CopyPlan::trackers, including leaves combined into one attachment.
