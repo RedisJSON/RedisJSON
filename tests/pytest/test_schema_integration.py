@@ -165,3 +165,40 @@ def test_schema_acl_dangerous_category_gates_management(env):
         except ResponseError as e:
             env.assertContains('no permissions', str(e))
     env.expect('JSON.SCHEMA.BINDS', 'adult').equal([['user:', 'MODIFIED_ONLY']])
+
+
+def _assert_lands_unvalidated(env, key, doc):
+    env.expect('JSON.GET', key).equal(doc)
+    violations = env.cmd('JSON.SCHEMA.VALIDATE', key)
+    env.assertEqual([v[0] for v in violations], ['adult'], message=key)
+
+
+def test_schema_core_key_commands_skip_validation(env):
+    # RENAME, COPY and RESTORE are core commands, not validated JSON writes: an invalid document
+    # lands in a bound prefix as is, even over a valid one, and only VALIDATE reports it.
+    env.expect('JSON.SCHEMA.CREATE', 'adult', ADULT, 'PREFIX', 1, 'user:').ok()
+    bad = '{"age":1}'
+    env.expect('JSON.SET', 'src:{a}', '$', bad).ok()
+    env.expect('JSON.SET', 'user:{a}2', '$', '{"age":30}').ok()
+
+    env.expect('COPY', 'src:{a}', 'user:{a}1').equal(1)
+    env.expect('COPY', 'src:{a}', 'user:{a}2', 'REPLACE').equal(1)
+    dump = _client(env).execute_command('DUMP', 'src:{a}')
+    env.expect('RESTORE', 'user:{a}3', 0, dump).ok()
+    env.expect('RENAMENX', 'src:{a}', 'user:{a}4').equal(1)
+    env.expect('JSON.SET', 'src:{a}', '$', bad).ok()
+    env.expect('RENAME', 'src:{a}', 'user:{a}5').true()
+    for n in range(1, 6):
+        _assert_lands_unvalidated(env, f'user:{{a}}{n}', bad)
+
+
+def test_schema_move_from_another_database_skips_validation(env):
+    # Schemas belong to one database: db 1 has none, so the write there passes, and MOVE
+    # brings the invalid document into db 0 unchecked.
+    env.skipOnCluster()
+    env.expect('JSON.SCHEMA.CREATE', 'adult', ADULT, 'PREFIX', 1, 'user:').ok()
+    db1 = _client(env, db=1, decode_responses=True)
+    env.assertEqual(db1.execute_command('JSON.SCHEMA.LIST'), [])
+    env.assertEqual(db1.execute_command('JSON.SET', 'user:1', '$', '{"age":1}'), 'OK')
+    env.assertEqual(db1.execute_command('MOVE', 'user:1', 0), 1)
+    _assert_lands_unvalidated(env, 'user:1', '{"age":1}')
