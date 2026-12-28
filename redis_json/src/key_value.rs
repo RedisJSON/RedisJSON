@@ -18,7 +18,7 @@ use crate::{
     auto_create::{validate_legacy_creation_path, SetTarget},
     commands::{prune_update_paths, typed_index, FoundIndex, ObjectLen, Values},
     formatter::{RedisJsonFormatter, ReplyFormatOptions},
-    manager::{compile_readonly, err_invalid_path, err_json, err_projection_readonly, UpdateInfo},
+    manager::{compile_readonly, err_invalid_path, err_json, err_projection_readonly},
     redisjson::{normalize_arr_indices, Path, ReplyFormat, SetOptions},
 };
 
@@ -416,7 +416,7 @@ impl<'a, V: SelectValue + 'a> KeyValue<'a, V> {
     /// This only selects targets; it does not modify the document or plan additions.
     ///
     /// Empty when nothing matches, and always empty for `NX`, which only ever
-    /// adds. To include permitted additions, use [`Self::find_paths`].
+    /// adds. To include permitted additions, use [`Self::find_typed_paths`].
     fn find_existing_targets(
         &self,
         query: Query,
@@ -445,15 +445,16 @@ impl<'a, V: SelectValue + 'a> KeyValue<'a, V> {
 
     /// Find existing updates or final-key additions without mutating the document.
     /// Used when auto-create is off, and for XX (existing targets only).
+    #[cfg(test)]
     pub(crate) fn find_paths(
         &self,
         query: Query,
         option: SetOptions,
-    ) -> RedisResult<Vec<UpdateInfo>> {
+    ) -> RedisResult<Vec<crate::manager::UpdateInfo>> {
         Ok(self
             .find_typed_paths(query, option, None)?
             .into_iter()
-            .map(UpdateInfo::from)
+            .map(crate::manager::UpdateInfo::from)
             .collect())
     }
 
