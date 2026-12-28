@@ -120,3 +120,62 @@ def test_merge_preserves_apply_error_after_validation():
         _reject(env, key, "$..['0']", '[1]', "$['0']")
         env.expect('JSON.MERGE', key, "$..['0']", '[1,2]').error().contains('bad object type')
         env.expect('JSON.GET', key).equal('{"0":[1,2],"other":{"0":[1,2]}}')
+
+
+def test_merge_switches_conditional_branch_and_removes_old_field(env):
+    schema = ('{"if":{"properties":{"country":{"const":"US"}}},'
+              '"then":{"required":["zip"]},"else":{"required":["city"]}}')
+    for key in _both_policies(env, schema):
+        env.expect('JSON.SET', key, '$', '{"country":"CA","city":"Toronto"}').ok()
+        _reject(env, key, '$', '{"country":"US","city":null}', '$')
+        env.expect('JSON.MERGE', key, '$', '{"country":"US","city":null,"zip":"10001"}').ok()
+        _reject(env, key, '$', '{"country":"CA","zip":null}', '$')
+        env.expect('JSON.MERGE', key, '$', '{"city":"Ottawa","zip":null,"country":"CA"}').ok()
+        env.expect('JSON.SCHEMA.VALIDATE', key).equal([])
+        env.assertEqual(json.loads(env.cmd('JSON.GET', key)), {'country': 'CA', 'city': 'Ottawa'})
+
+
+def test_merge_swap_fields_in_multiple_objects_with_exact_size(env):
+    schema = '{"items":{"minProperties":2,"maxProperties":2,"required":["id"]}}'
+    for key in _both_policies(env, schema):
+        env.expect('JSON.SET', key, '$', '[{"id":1,"x":0},{"id":2,"y":1}]').ok()
+        env.expect('EXPIRE', key, 600).true()
+        _reject(env, key, '$[*]', '{"x":null,"z":3}', '$[1]')
+        env.expect('JSON.MERGE', key, '$[*]', '{"z":3,"x":null,"y":null}').ok()
+        env.assertEqual(json.loads(env.cmd('JSON.GET', key)), [{'id': 1, 'z': 3}, {'id': 2, 'z': 3}])
+
+
+def test_merge_replaces_array_instead_of_appending(env):
+    schema = '{"properties":{"a":{"items":{"minimum":1},"maxItems":2}}}'
+    for key in _both_policies(env, schema):
+        env.expect('JSON.SET', key, '$', '{"a":[1,2],"keep":true}').ok()
+        _reject(env, key, '$', '{"keep":null,"a":[2,0]}', "$['a'][1]")
+        env.expect('JSON.MERGE', key, '$', '{"a":[3]}').ok()
+        env.assertEqual(json.loads(env.cmd('JSON.GET', key)), {'a': [3], 'keep': True})
+
+
+def test_merge_additional_properties_and_literal_keys(env):
+    schema = '{"properties":{"a.b":{"additionalProperties":{"type":"integer"}}}}'
+    for key in _both_policies(env, schema):
+        env.expect('JSON.SET', key, '$', '{"a.b":{"0":1}}').ok()
+        _reject(env, key, '$["a.b"]', '{"0":null,"a/b~":false}', "$['a.b']['a/b~']")
+        env.expect('JSON.MERGE', key, '$["a.b"]', '{"0":null,"a/b~":2}').ok()
+        env.expect('JSON.GET', key).equal('{"a.b":{"a/b~":2}}')
+
+
+def test_merge_duplicate_targets_do_not_double_count_new_fields(env):
+    for key in _both_policies(env, '{"items":{"maxProperties":1}}'):
+        env.expect('JSON.SET', key, '$', '[{},{}]').ok()
+        env.expect('JSON.MERGE', key, '$[0,1,0]', '{"id":1}').ok()
+        env.expect('JSON.GET', key).equal('[{"id":1},{"id":1}]')
+        _reject(env, key, '$[0,0]', '{"other":1}', '$[0]')
+
+
+def test_merge_rejects_invalid_new_branch_without_creating_key():
+    env = Env(moduleArgs='json-auto-create-deep-paths yes', noDefaultModuleArgs=True)
+    schema = '{"properties":{"p":{"properties":{"q":{"additionalProperties":false}}}}}'
+    for key in _both_policies(env, schema):
+        env.expect('JSON.MERGE', key, '$.p.q', '{"bad":1}').error().contains("Schema 'rule'")
+        env.expect('EXISTS', key).equal(0)
+        env.expect('JSON.MERGE', key, '$.p.q', '{}').ok()
+        env.expect('JSON.GET', key).equal('{"p":{"q":{}}}')

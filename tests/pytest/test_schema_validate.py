@@ -50,3 +50,48 @@ def test_schema_validate_database_isolation(env):
         env.expect('JSON.SCHEMA.VALIDATE', 'user:1').equal([])
     finally:
         env.expect('SELECT', 0).true()
+
+
+def test_validate_reports_remaining_errors_after_each_repair(env):
+    key = 'doc:1'
+    env.expect('JSON.SET', key, '$', '{"scores":[-1,2,-3],"name":""}').ok()
+    env.expect('EXPIRE', key, 600).true()
+    deadline = env.cmd('PEXPIRETIME', key)
+    schema = '{"properties":{"scores":{"items":{"minimum":0}},"name":{"minLength":1}}}'
+    env.expect('JSON.SCHEMA.CREATE', 'rules', schema, 'PREFIX', 1, 'doc:').ok()
+    errors = env.cmd('JSON.SCHEMA.VALIDATE', key)
+    env.assertEqual(sorted(e[1] for e in errors), ["$['name']", "$['scores'][0]", "$['scores'][2]"])
+    env.expect('JSON.ARRPOP', key, '$.scores', 0).equal(['-1'])
+    env.expect('JSON.STRAPPEND', key, '$.name', '"A"').equal([1])
+    errors = env.cmd('JSON.SCHEMA.VALIDATE', key)
+    env.assertEqual([e[1] for e in errors], ["$['scores'][1]"])
+    env.expect('JSON.NUMINCRBY', key, '$.scores[1]', 3).equal('[0]')
+    env.expect('JSON.SCHEMA.VALIDATE', key).equal([])
+    env.expect('PEXPIRETIME', key).equal(deadline)
+
+
+def test_validate_recursive_reference_after_merge_and_delete(env):
+    key = 'tree:1'
+    env.expect('JSON.SET', key, '$', '{"id":1,"children":[{"id":2,"children":[{}]}]}').ok()
+    schema = '{"required":["id"],"properties":{"children":{"items":{"$ref":"#"}}}}'
+    env.expect('JSON.SCHEMA.CREATE', 'tree', schema, 'PREFIX', 1, 'tree:').ok()
+    errors = env.cmd('JSON.SCHEMA.VALIDATE', key)
+    env.assertEqual([e[1] for e in errors], ["$['children'][0]['children'][0]"])
+    env.expect('JSON.MERGE', key, '$.children[0].children[0]', '{"id":3}').ok()
+    env.expect('JSON.SCHEMA.VALIDATE', key).equal([])
+    env.expect('JSON.DEL', key, '$..id').error().contains("Schema 'tree'")
+    env.expect('JSON.SCHEMA.VALIDATE', key).equal([])
+    env.expect('JSON.GET', key, '$..id').equal('[1,2,3]')
+
+
+def test_validate_repeated_prefixes_do_not_multiply_violations(env):
+    key = 'a:b:c:1'
+    env.expect('JSON.SET', key, '$', '-1').ok()
+    for name in ('one', 'two'):
+        env.expect('JSON.SCHEMA.CREATE', name, '{"minimum":0}', 'PREFIX', 3, 'a:', 'a:b:', 'a:b:c:').ok()
+        env.expect('JSON.SCHEMA.BIND', name, 'PREFIX', 1, 'a:b:', 'POLICY', 'ALWAYS').ok()
+    errors = env.cmd('JSON.SCHEMA.VALIDATE', key)
+    env.assertEqual(sorted(e[:2] for e in errors), [['one', '$'], ['two', '$']])
+    env.expect('JSON.SCHEMA.DEL', 'one').ok()
+    env.expect('JSON.SCHEMA.UNBIND', 'two', 'PREFIX', 2, 'a:b:', 'a:b:c:').equal(2)
+    env.assertEqual([e[:2] for e in env.cmd('JSON.SCHEMA.VALIDATE', key)], [['two', '$']])

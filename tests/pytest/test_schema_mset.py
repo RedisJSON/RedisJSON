@@ -95,3 +95,37 @@ def test_mset_auto_create_skips_failed_triplet():
         env.expect('JSON.SET', key, '$', '{}').ok()
         env.expect('JSON.MSET', key, '$.before', '1', key, deep, '0', key, '$.after', '2').equal(None)
         env.assertEqual(json.loads(env.cmd('JSON.GET', key)), {'before': 1, 'after': 2})
+
+
+def test_mset_interleaved_keys_preserve_each_document_and_expiry(env):
+    first, second = _both_policies(env, '{"properties":{"n":{"maximum":10}}}')
+    keys = (first, 'free:{1}', second)
+    for i, key in enumerate(keys):
+        env.expect('JSON.SET', key, '$', '{"n":1}').ok()
+        env.expect('EXPIRE', key, 600 + i).true()
+    expiry = [env.cmd('PEXPIRETIME', key) for key in keys]
+    env.expect('JSON.MSET', first, '$.n', '2', keys[1], '$.n', '3', second, '$.n', '4',
+               first, '$.n', '11').error().contains("Schema 'rule'")
+    for key, deadline in zip(keys, expiry):
+        env.expect('JSON.GET', key).equal('{"n":1}')
+        env.expect('PEXPIRETIME', key).equal(deadline)
+
+
+def test_mset_different_schemas_on_the_same_slot(env):
+    env.expect('JSON.SCHEMA.CREATE', 'low', '{"maximum":5}', 'PREFIX', 1, 'low:').ok()
+    env.expect('JSON.SCHEMA.CREATE', 'high', '{"minimum":6}', 'PREFIX', 1, 'high:').ok()
+    a, b = 'low:{pair}', 'high:{pair}'
+    env.expect('JSON.MSET', a, '$', '5', b, '$', '5').error().contains("Schema 'high'")
+    env.expect('EXISTS', a, b).equal(0)
+    env.expect('JSON.MSET', a, '$', '5', b, '$', '6').ok()
+    env.expect('JSON.MSET', b, '$', '7', a, '$', '6').error().contains("Schema 'low'")
+    env.expect('JSON.GET', a).equal('5')
+    env.expect('JSON.GET', b).equal('6')
+
+
+def test_mset_invalid_json_in_last_triplet_does_not_write_first_key(env):
+    first, second = _both_policies(env, '{"type":"object"}')
+    env.expect('JSON.SET', first, '$', '{"x":1}').ok()
+    env.expect('JSON.MSET', first, '$.x', '2', second, '$', '{').error()
+    env.expect('JSON.GET', first).equal('{"x":1}')
+    env.expect('EXISTS', second).equal(0)
