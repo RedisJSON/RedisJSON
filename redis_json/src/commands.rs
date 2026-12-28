@@ -1629,7 +1629,7 @@ macro_rules! json_del_command {
     };
 }
 
-pub fn json_del_command_impl<M: Manager>(
+pub fn json_del_command_impl<M: Manager<V = ijson::IValue>>(
     manager: M,
     ctx: &Context,
     args: Vec<RedisString>,
@@ -1642,14 +1642,16 @@ pub fn json_del_command_impl<M: Manager>(
         Some(s) => Path::new(s.try_as_str()?),
     };
 
+    let rules = Rules::for_key(ctx, key.as_slice());
     let mut redis_key = manager.open_key_write(ctx, key)?;
     let deleted = if let Some(doc) = redis_key.get_value()? {
         if path != JSON_ROOT_PATH {
-            let mut paths = find_paths(path.get_path(), doc, |_| true)?;
-            prepare_paths_for_updating(&mut paths);
-            paths
-                .into_iter()
-                .try_fold(0, |acc, p| redis_key.delete_path(p).map(|v| acc + v as i64))?
+            let paths = crate::write_plan::delete(&rules, doc, compile_readonly(path.get_path())?)?;
+            paths.into_iter().try_fold(0, |acc, p| {
+                redis_key
+                    .delete_path(p.to_string_path())
+                    .map(|v| acc + v as i64)
+            })?
         } else {
             1
         }

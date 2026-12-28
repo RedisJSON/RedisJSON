@@ -122,10 +122,6 @@ impl<'a, V: SchemaValue> NodeRef<'a, V> {
         }
     }
 
-    pub(super) fn container_len(&self) -> Option<usize> {
-        SelectValue::len(self.value()?)
-    }
-
     pub(super) fn with_updates(mut self, updates: Updates<'a, V>) -> Self {
         if let Self::Value(_, edits, _) = &mut self {
             *edits = updates;

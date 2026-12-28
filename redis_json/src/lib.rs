@@ -55,6 +55,7 @@ use crate::redisjson::Format;
 
 mod array_index;
 pub mod auto_create;
+mod write_plan;
 mod backward;
 pub mod c_api;
 pub mod commands;
