@@ -23,8 +23,8 @@ def test_schema_validate_all_matching_schemas(env):
 
 def test_schema_validate_paths(env):
     schema = '{"properties":{"0":{"properties":{"a/b~":{"items":{"minimum":1}}}}}}'
-    env.expect('JSON.SCHEMA.CREATE', 'nested', schema, 'PREFIX', 1, 'doc:', 'POLICY', 'ALWAYS').ok()
     env.expect('JSON.SET', 'doc:1', '$', '{"0":{"a/b~":[1,0]}}').ok()
+    env.expect('JSON.SCHEMA.CREATE', 'nested', schema, 'PREFIX', 1, 'doc:', 'POLICY', 'ALWAYS').ok()
     errors = env.cmd('JSON.SCHEMA.VALIDATE', 'doc:1')
     paths = json.loads(env.cmd('JSON.PATH', 'doc:1', '$["0"]["a/b~"][1]'))
     env.assertEqual([row[1] for row in errors], paths)
@@ -41,8 +41,8 @@ def test_schema_validate_errors(env):
 
 def test_schema_validate_database_isolation(env):
     env.skipOnCluster()
-    env.expect('JSON.SCHEMA.CREATE', 'local', 'false', 'PREFIX', 1, 'user:').ok()
     env.expect('JSON.SET', 'user:1', '$', 'null').ok()
+    env.expect('JSON.SCHEMA.CREATE', 'local', 'false', 'PREFIX', 1, 'user:').ok()
     env.assertEqual(len(env.cmd('JSON.SCHEMA.VALIDATE', 'user:1')), 1)
     try:
         env.expect('SELECT', 1).true()
