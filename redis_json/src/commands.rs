@@ -8,10 +8,10 @@
  */
 
 use crate::auto_create::{
-    apply_copy, attach_creations, auto_create_enabled, copy_reply, has_write_target,
-    needs_creation, nest_in_objects, nothing_to_write, prepare_copy, prepare_new_document,
-    prepare_set, root_key_chain, seed_missing_paths, seed_missing_paths_compiled,
-    validate_legacy_creation_path, validate_set_parent, PreparedSet, Seed,
+    attach_creations, auto_create_enabled, copy_reply, has_write_target, needs_creation,
+    nest_in_objects, nothing_to_write, prepare_copy, prepare_new_document, prepare_set,
+    root_key_chain, seed_missing_paths, seed_missing_paths_compiled, validate_legacy_creation_path,
+    validate_set_parent, PreparedSet, Seed,
 };
 use crate::defrag::defrag_info;
 use crate::formatter::ReplyFormatOptions;
@@ -37,6 +37,7 @@ use std::ops::ControlFlow;
 use std::str::FromStr;
 
 use crate::schema::Rules;
+use crate::write_plan::WritePlan;
 use json_path::json_path::{PTracker, PTrackerElement, WriteStep};
 use json_path::{
     calc_once, calc_once_with_paths, compile, json_path::Query, json_path::UserPathTracker,
@@ -606,8 +607,8 @@ pub fn json_copy_command_impl<M: Manager<V = ijson::IValue>>(
                 same_key.then_some(source_location.as_slice()),
                 auto_create_enabled(),
             )?;
-            rules.validate(doc, plan.validation_edits(value.borrow()))?;
-            apply_copy::<M::O, M::V>(&mut destination, plan, &value)?
+            plan.validate(&rules, doc, value.borrow())?;
+            plan.apply(&mut destination, &value)?
         }
     };
     if any_written {
@@ -800,7 +801,7 @@ pub fn json_set_command_impl<M: Manager<V = ijson::IValue>>(
                 }
             } else {
                 let query = compile(path.get_path())?;
-                let prepared = crate::auto_create::prepare_set_with(
+                let plan = crate::auto_create::prepare_set_with(
                     &manager,
                     doc,
                     query.clone(),
@@ -809,38 +810,22 @@ pub fn json_set_command_impl<M: Manager<V = ijson::IValue>>(
                     auto_create_enabled(),
                     None,
                 )?;
-                if prepared.additions.is_ok() {
-                    rules.validate(doc, prepared.validation_edits(val.borrow()))?;
+                if plan.additions.is_ok() {
+                    plan.validate(&rules, doc, val.borrow())?;
                 }
-                let PreparedSet {
-                    updates: update_info,
-                    additions,
-                    has_existing_targets,
-                } = prepared;
-                if update_info.is_empty() && additions.as_ref().is_ok_and(Vec::is_empty) {
+                if plan.updates.is_empty() && plan.additions.as_ref().is_ok_and(Vec::is_empty) {
                     // NX omits existing targets from the updates, so an empty
                     // creation list can mean that every target already exists.
                     let nx_has_existing_targets = op == SetOptions::NotExists
                         && auto_create_enabled()
-                        && has_existing_targets;
+                        && plan.has_existing_targets;
                     if op == SetOptions::AlreadyExists || nx_has_existing_targets {
                         Ok(RedisValue::Null)
                     } else {
                         nothing_to_write(query, doc)
                     }
                 } else {
-                    let created = attach_creations::<M>(&mut redis_key, additions)
-                        .apply_partial_changes_on_error(
-                            &manager,
-                            &mut redis_key,
-                            ctx,
-                            "json.set",
-                        )?;
-                    let result: ApplyUpdatesResult = if update_info.is_empty() {
-                        ApplyUpdatesResult::AllUpdated
-                    } else {
-                        apply_updates::<M>(&mut redis_key, val, update_info)
-                    };
+                    let (created, result) = plan.apply(&manager, &mut redis_key, ctx, val)?;
                     // If anything changed, notify the keyspace event.
                     // But only return OK if all paths are updated, otherwise return null
                     if created || result.any_updated() {
@@ -1340,6 +1325,25 @@ impl From<bool> for ApplyUpdatesResult {
     }
 }
 
+impl<O> PreparedSet<O, crate::auto_create::SetTarget> {
+    fn apply<M: Manager<O = O>>(
+        self,
+        manager: &M,
+        key: &mut M::WriteHolder,
+        ctx: &Context,
+        value: O,
+    ) -> RedisResult<(bool, ApplyUpdatesResult)> {
+        let created = attach_creations::<M>(key, self.additions)
+            .apply_partial_changes_on_error(manager, key, ctx, "json.set")?;
+        let result = if self.updates.is_empty() {
+            ApplyUpdatesResult::AllUpdated
+        } else {
+            apply_updates::<M>(key, value, self.updates)
+        };
+        Ok((created, result))
+    }
+}
+
 fn apply_updates<M: Manager>(
     redis_key: &mut M::WriteHolder,
     value: M::O,
@@ -1650,12 +1654,9 @@ pub fn json_del_command_impl<M: Manager<V = ijson::IValue>>(
     let mut redis_key = manager.open_key_write(ctx, key)?;
     let deleted = if let Some(doc) = redis_key.get_value()? {
         if path != JSON_ROOT_PATH {
-            let paths = crate::write_plan::delete(&rules, doc, compile_readonly(path.get_path())?)?;
-            paths.into_iter().try_fold(0, |acc, p| {
-                redis_key
-                    .delete_path(p.to_string_path())
-                    .map(|v| acc + v as i64)
-            })?
+            let plan = crate::write_plan::prepare_delete(doc, compile_readonly(path.get_path())?);
+            plan.validate(&rules, doc)?;
+            plan.apply(&mut redis_key)?
         } else {
             1
         }
@@ -1890,15 +1891,15 @@ fn json_num_op<M: Manager<V = ijson::IValue, O = ijson::IValue>>(
         num_op_reply(ctx, results)
     };
     if !rules.is_empty() {
-        let plan = crate::write_plan::transform(
+        let plan = crate::write_plan::prepare_transform(
             &manager,
-            &rules,
             doc,
             query,
             create.then(|| ijson::IValue::from(0)),
             ijson::IValue::is_number,
             crate::ivalue_manager::NumOperand::operation(number, op),
         )?;
+        plan.validate(&rules, doc)?;
         let results = plan.apply(&manager, &mut redis_key, ctx, cmd)?;
         return finish(manager, &mut redis_key, results);
     }
@@ -2276,15 +2277,15 @@ pub fn json_bool_toggle_command_impl<M: Manager<V = ijson::IValue, O = ijson::IV
         )
     };
     if !rules.is_empty() {
-        let plan = crate::write_plan::transform(
+        let plan = crate::write_plan::prepare_transform(
             &manager,
-            &rules,
             doc,
             query,
             None,
             ijson::IValue::is_bool,
             crate::ivalue_manager::bool_toggle_at,
         )?;
+        plan.validate(&rules, doc)?;
         let results = plan.apply(&manager, &mut redis_key, ctx, "json.toggle")?;
         return finish(manager, &mut redis_key, results);
     }
@@ -2435,15 +2436,15 @@ pub fn json_str_append_command_impl<M: Manager<V = ijson::IValue, O = ijson::IVa
         )
     };
     if !rules.is_empty() {
-        let plan = crate::write_plan::transform(
+        let plan = crate::write_plan::prepare_transform(
             &manager,
-            &rules,
             doc,
             query,
             Some(ijson::IValue::from("")),
             ijson::IValue::is_string,
             crate::ivalue_manager::str_append_operation(json),
         )?;
+        plan.validate(&rules, doc)?;
         let results = plan.apply(&manager, &mut redis_key, ctx, "json.strappend")?;
         return finish(manager, &mut redis_key, results);
     }
@@ -2737,9 +2738,13 @@ pub fn json_arr_append_command_impl<M: Manager<V = ijson::IValue, O = ijson::IVa
             |n: usize| RedisValue::from(n as i64),
         )
     };
+    let doc = redis_key
+        .get_value()?
+        .ok_or_else(RedisError::nonexistent_key)?;
     if !rules.is_empty() {
-        let results =
-            crate::write_plan::insert(&manager, &rules, &mut redis_key, ctx, &path, &args, None)?;
+        let plan = crate::write_plan::prepare_insert(&manager, doc, &path, &args, None)?;
+        plan.validate(&rules, doc)?;
+        let results = plan.apply(&manager, &mut redis_key, ctx, "json.arrappend")?;
         return finish(manager, &mut redis_key, results);
     }
     let operand_depth = args
@@ -2747,9 +2752,6 @@ pub fn json_arr_append_command_impl<M: Manager<V = ijson::IValue, O = ijson::IVa
         .map(SelectValue::calculate_value_depth)
         .max()
         .unwrap_or(0);
-    redis_key
-        .get_value()?
-        .ok_or_else(RedisError::nonexistent_key)?;
     let mut query = compile_readonly(path.get_path())?;
     if let Some(steps) = query.write_steps() {
         // Every match at one depth and nothing to create: append where the walk finds
@@ -3018,15 +3020,12 @@ pub fn json_arr_insert_command_impl<M: Manager<V = ijson::IValue, O = ijson::IVa
     let rules = Rules::for_key(ctx, key.as_slice());
     let mut redis_key = manager.open_key_write(ctx, key)?;
     if !rules.is_empty() {
-        let results = crate::write_plan::insert(
-            &manager,
-            &rules,
-            &mut redis_key,
-            ctx,
-            &path,
-            &args,
-            Some(index),
-        )?;
+        let doc = redis_key
+            .get_value()?
+            .ok_or_else(RedisError::nonexistent_key)?;
+        let plan = crate::write_plan::prepare_insert(&manager, doc, &path, &args, Some(index))?;
+        plan.validate(&rules, doc)?;
+        let results = plan.apply(&manager, &mut redis_key, ctx, "json.arrinsert")?;
         return finish_multi_write(
             manager,
             &mut redis_key,
@@ -3484,13 +3483,15 @@ fn json_arr_pop_impl<M: Manager<V = ijson::IValue, O = ijson::IValue>>(
             Ok(res.into())
         };
 
-    if !rules.is_empty() {
-        let popped = crate::write_plan::pop(&manager, rules, redis_key, path, index)?;
-        return finish(manager, redis_key, popped);
-    }
-    redis_key
+    let doc = redis_key
         .get_value()?
         .ok_or_else(RedisError::nonexistent_key)?;
+    if !rules.is_empty() {
+        let plan = crate::write_plan::prepare_pop(&manager, doc, path, index)?;
+        plan.validate(rules, doc)?;
+        let popped = plan.apply(&manager, redis_key, ctx, "json.arrpop")?;
+        return finish(manager, redis_key, popped);
+    }
     let mut query = compile_readonly(path.get_path())?;
     if let Some(steps) = query.write_steps() {
         if let Some(popped) = redis_key.arr_pop_steps(&steps, index)? {
@@ -3621,8 +3622,12 @@ pub fn json_arr_trim_command_impl<M: Manager<V = ijson::IValue, O = ijson::IValu
     let rules = Rules::for_key(ctx, key.as_slice());
     let mut redis_key = manager.open_key_write(ctx, key)?;
     if !rules.is_empty() {
-        let results =
-            crate::write_plan::trim(&manager, &rules, &mut redis_key, &path, start, stop)?;
+        let doc = redis_key
+            .get_value()?
+            .ok_or_else(RedisError::nonexistent_key)?;
+        let plan = crate::write_plan::prepare_trim(&manager, doc, &path, start, stop)?;
+        plan.validate(&rules, doc)?;
+        let results = plan.apply(&manager, &mut redis_key, ctx, "json.arrtrim")?;
         return finish_multi_write(
             manager,
             &mut redis_key,
@@ -3982,11 +3987,9 @@ pub fn json_clear_command_impl<M: Manager<V = ijson::IValue>>(
 
     let mut query = compile_readonly(path)?;
     let cleared = if !rules.is_empty() {
-        crate::write_plan::clear(&rules, doc, query)?
-            .into_iter()
-            .try_fold(0, |acc, p| {
-                redis_key.clear(p.to_string_path()).map(|v| acc + v)
-            })?
+        let plan = crate::write_plan::prepare_clear(doc, query)?;
+        plan.validate(&rules, doc)?;
+        plan.apply(&mut redis_key)?
     } else {
         // Every match at one depth, none selected twice: no match is nested in another, so
         // clear where the walk finds it, in the order the two-phase command clears in,

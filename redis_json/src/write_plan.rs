@@ -23,8 +23,8 @@ use crate::redisjson::Path;
 use crate::schema::{ArrayDelta, Change, Edit, Rules};
 use ijson::IValue;
 use json_path::calc_once_with_paths;
-use json_path::json_path::{PTracker, PTrackerElement, Query};
-use json_path::select_value::{SelectValue, ValueRef};
+use json_path::json_path::{PTracker, PTrackerElement, Query, UserPathTracker};
+use json_path::select_value::{SelectValue, SelectValueType, ValueRef};
 use redis_module::{Context, RedisError, RedisResult};
 use smallvec::SmallVec;
 use std::borrow::Borrow;
@@ -61,29 +61,35 @@ impl<O: Borrow<IValue>> Addition<O> {
 }
 
 impl<O: Borrow<IValue>> PreparedSet<O, SetTarget> {
-    pub(crate) fn validation_edits<'a>(
-        &'a self,
-        value: &'a IValue,
-    ) -> impl Iterator<Item = Edit<'a>> {
-        self.updates
+    pub(crate) fn validate(&self, rules: &Rules, doc: &IValue, value: &IValue) -> RedisResult<()> {
+        let edits = self
+            .updates
             .iter()
-            .filter_map(move |target| target.edit(value))
-            .chain(self.additions.iter().flatten().map(Addition::edit))
+            .filter_map(|target| target.edit(value))
+            .chain(self.additions.iter().flatten().map(Addition::edit));
+        rules.validate(doc, edits)
     }
 }
 
-impl<O: Borrow<IValue>> CopyPlan<O> {
-    pub(crate) fn validation_edits<'a>(
-        &'a self,
-        value: &'a IValue,
-    ) -> impl Iterator<Item = Edit<'a>> {
-        self.replacement_indices
+impl<O: Clone + Borrow<IValue>> CopyPlan<O> {
+    pub(crate) fn validate(&self, rules: &Rules, doc: &IValue, value: &IValue) -> RedisResult<()> {
+        let edits = self
+            .replacement_indices
             .iter()
-            .map(move |&index| Edit {
+            .map(|&index| Edit {
                 path: &self.trackers[index].elements,
                 change: Change::Replace(value),
             })
-            .chain(self.creations.iter().map(Addition::edit))
+            .chain(self.creations.iter().map(Addition::edit));
+        rules.validate(doc, edits)
+    }
+
+    pub(crate) fn apply(
+        self,
+        key: &mut impl WriteHolder<O, IValue>,
+        value: &O,
+    ) -> RedisResult<(Vec<(String, redis_module::RedisValue)>, bool)> {
+        crate::auto_create::apply_copy::<O, IValue>(key, self, value)
     }
 }
 
@@ -101,20 +107,32 @@ fn node_at<'a>(root: &'a IValue, path: &[PTrackerElement]) -> RedisResult<&'a IV
     })
 }
 
-pub(crate) fn delete(rules: &Rules, doc: &IValue, query: Query) -> RedisResult<Vec<PTracker>> {
+pub(crate) struct DeletePlan {
+    paths: Vec<PTracker>,
+}
+
+pub(crate) fn prepare_delete(doc: &IValue, query: Query) -> DeletePlan {
     let mut paths = calc_once_with_paths(query, doc)
         .into_iter()
         .map(|m| m.path_tracker.unwrap())
         .filter(|p| !p.elements.is_empty())
         .collect();
     prepare_typed_paths_for_updating(&mut paths);
-    if !rules.is_empty() {
+    DeletePlan { paths }
+}
+
+impl DeletePlan {
+    pub(crate) fn validate(&self, rules: &Rules, doc: &IValue) -> RedisResult<()> {
+        if rules.is_empty() {
+            return Ok(());
+        }
         // Siblings need the same final length, even when a recursive selector
         // interleaves them with removals further down the tree.
         fn parent<'a>(edit: &Edit<'a>) -> &'a [PTrackerElement] {
             &edit.path[..edit.path.len() - 1]
         }
-        let mut edits: SmallVec<[_; 4]> = paths
+        let mut edits: SmallVec<[_; 4]> = self
+            .paths
             .iter()
             .map(|p| Edit {
                 path: &p.elements,
@@ -132,47 +150,76 @@ pub(crate) fn delete(rules: &Rules, doc: &IValue, query: Query) -> RedisResult<V
             }
         }
         edits.sort_unstable_by_key(|e| e.path);
-        rules.validate_sorted(doc, &edits)?;
+        rules.validate_sorted(doc, &edits)
     }
-    Ok(paths)
+
+    pub(crate) fn apply<O: Clone>(self, key: &mut impl WriteHolder<O, IValue>) -> RedisResult<i64> {
+        self.paths.into_iter().try_fold(0, |acc, p| {
+            key.delete_path(p.to_string_path()).map(|v| acc + v as i64)
+        })
+    }
 }
 
-pub(crate) fn clear(rules: &Rules, doc: &IValue, query: Query) -> RedisResult<Vec<PTracker>> {
+pub(crate) struct ClearPlan {
+    targets: Vec<(PTracker, Option<SelectValueType>)>,
+}
+
+pub(crate) fn prepare_clear(doc: &IValue, query: Query) -> RedisResult<ClearPlan> {
     use crate::commands::{clear_takes, prune_update_paths, typed_index};
-    use json_path::select_value::SelectValueType::*;
 
     let mut targets: Vec<_> = calc_once_with_paths(query, doc)
         .into_iter()
         .filter(|m| clear_takes(m.res.as_ref()))
-        .map(|m| (m.path_tracker.unwrap(), m.res))
+        .map(|m| {
+            let kind = match m.res {
+                ValueRef::Borrowed(v) => Some(v.get_type()),
+                ValueRef::Owned(_) => None,
+            };
+            (m.path_tracker.unwrap(), kind)
+        })
         .collect();
     prune_update_paths(&mut targets, |(p, _)| &p.elements, typed_index);
     // An individual packed number cannot be cleared. Its array can, so check
     // only after pruning descendants of a selected container.
-    if targets.iter().any(|(_, v)| matches!(v, ValueRef::Owned(_))) {
+    if targets.iter().any(|(_, v)| v.is_none()) {
         return Err(err_bad_object());
     }
-    let zero = IValue::from(0);
-    let decimal = IValue::from(0.0);
-    let object = IValue::from(ijson::IObject::new());
-    let array = IValue::from(ijson::IArray::new());
-    rules.validate(
-        doc,
-        targets.iter().map(|(p, v)| {
-            let value = match v.get_type() {
-                Object => &object,
-                Array => &array,
-                Long => &zero,
-                Double => &decimal,
-                _ => unreachable!("filtered by clear_takes"),
-            };
-            Edit {
-                path: &p.elements,
-                change: Change::Replace(value),
-            }
-        }),
-    )?;
-    Ok(targets.into_iter().map(|(path, _)| path).collect())
+    Ok(ClearPlan { targets })
+}
+
+impl ClearPlan {
+    pub(crate) fn validate(&self, rules: &Rules, doc: &IValue) -> RedisResult<()> {
+        use SelectValueType::*;
+        let zero = IValue::from(0);
+        let decimal = IValue::from(0.0);
+        let object = IValue::from(ijson::IObject::new());
+        let array = IValue::from(ijson::IArray::new());
+        rules.validate(
+            doc,
+            self.targets.iter().map(|(p, v)| {
+                let value = match v {
+                    Some(Object) => &object,
+                    Some(Array) => &array,
+                    Some(Long) => &zero,
+                    Some(Double) => &decimal,
+                    _ => unreachable!("filtered by clear_takes"),
+                };
+                Edit {
+                    path: &p.elements,
+                    change: Change::Replace(value),
+                }
+            }),
+        )
+    }
+
+    pub(crate) fn apply<O: Clone>(
+        self,
+        key: &mut impl WriteHolder<O, IValue>,
+    ) -> RedisResult<usize> {
+        self.targets.into_iter().try_fold(0, |acc, (p, _)| {
+            key.clear(p.to_string_path()).map(|v| acc + v)
+        })
+    }
 }
 
 fn node_mut<'a>(doc: &'a mut IValue, path: &[PTrackerElement]) -> RedisResult<&'a mut IValue> {
@@ -187,16 +234,37 @@ fn node_mut<'a>(doc: &'a mut IValue, path: &[PTrackerElement]) -> RedisResult<&'
     })
 }
 
+/// Multi-match writes validate the final state, then return one reply per match.
+pub(crate) trait WritePlan<T> {
+    fn validate(&self, rules: &Rules, doc: &IValue) -> RedisResult<()>;
+
+    fn apply<M: Manager<V = IValue, O = IValue>>(
+        self,
+        manager: &M,
+        key: &mut M::WriteHolder,
+        ctx: &Context,
+        command: &str,
+    ) -> RedisResult<Vec<Option<T>>>;
+}
+
 /// The original reply order is independent of the order of the unique writes.
-pub(crate) struct ScalarPlan<T> {
+struct ScalarPlan<T> {
     replacements: SmallVec<[(PTracker, IValue); 4]>,
     promotions: Vec<(usize, IValue)>,
     additions: Vec<Addition<IValue>>,
     replies: Vec<Option<T>>,
 }
 
-impl<T> ScalarPlan<T> {
-    pub(crate) fn apply<M: Manager<V = IValue, O = IValue>>(
+impl<T> WritePlan<T> for ScalarPlan<T> {
+    fn validate(&self, rules: &Rules, doc: &IValue) -> RedisResult<()> {
+        let edits = self.replacements.iter().map(|(path, value)| Edit {
+            path: &path.elements,
+            change: Change::Replace(value),
+        });
+        rules.validate(doc, edits.chain(self.additions.iter().map(Addition::edit)))
+    }
+
+    fn apply<M: Manager<V = IValue, O = IValue>>(
         self,
         manager: &M,
         key: &mut M::WriteHolder,
@@ -314,15 +382,14 @@ fn prepare_targets<'a, V, T>(
 
 /// Run the ordinary scalar operation on detached leaves. Keep one reply per
 /// occurrence, but validate and store only the final value of each path.
-pub(crate) fn transform<T>(
+pub(crate) fn prepare_transform<T>(
     manager: &impl Manager<V = IValue, O = IValue>,
-    rules: &Rules,
     doc: &IValue,
     query: Query,
     seed: Option<IValue>,
     accepts: impl Fn(&IValue) -> bool,
     mut apply: impl FnMut(PathValue<'_, '_>) -> RedisResult<T>,
-) -> RedisResult<ScalarPlan<T>> {
+) -> RedisResult<impl WritePlan<T>> {
     let PreparedTargets {
         mut targets,
         additions,
@@ -367,11 +434,6 @@ pub(crate) fn transform<T>(
             )?;
         }
     }
-    let edits = replacements.iter().map(|(path, value)| Edit {
-        path: &path.elements,
-        change: Change::Replace(value),
-    });
-    rules.validate(doc, edits.chain(additions.iter().map(Addition::edit)))?;
     Ok(ScalarPlan {
         replacements,
         promotions,
@@ -380,94 +442,122 @@ pub(crate) fn transform<T>(
     })
 }
 
-/// Validate one final array per path, preserving all occurrences for the writer.
-fn validate_arrays<'a, T>(
-    rules: &Rules,
-    doc: &IValue,
-    plan: &PreparedTargets<usize, T>,
-    delta: impl Fn(usize, usize, usize) -> RedisResult<Option<ArrayDelta<'a>>>,
-) -> RedisResult<()> {
-    let mut changes = SmallVec::<[_; 4]>::new();
-    for group in plan.targets.chunk_by(|a, b| a.0 == b.0) {
-        let (path, _, len) = &group[0];
-        if let Some(change) = delta(*len, group.len(), path.elements.len())? {
-            changes.push((path.elements.as_slice(), change));
-        }
-    }
-    let edits = changes.iter().map(|(path, delta)| Edit {
-        path,
-        change: Change::Array(delta),
-    });
-    if plan.additions.is_empty() {
-        // Grouping preserved path order. Only new branches can interleave with it.
-        let sorted: SmallVec<[_; 4]> = edits.collect();
-        rules.validate_sorted(doc, &sorted)
-    } else {
-        rules.validate(doc, edits.chain(plan.additions.iter().map(Addition::edit)))
-    }
-}
-
-/// Apply descendants before their parents can shift or remove them. Within a
-/// group, preserve match order so repeated operations return successive results.
-fn apply_arrays<T, M: Manager<V = IValue, O = IValue>>(
-    mut plan: PreparedTargets<usize, T>,
-    manager: &M,
-    key: &mut M::WriteHolder,
-    creation: Option<(&Context, &str)>,
+struct ArrayPlan<T, A, D> {
+    prepared: PreparedTargets<usize, T>,
     legacy_reply: Option<usize>,
-    apply: impl Fn(PathValue<'_, '_>, usize) -> RedisResult<T>,
-) -> RedisResult<Vec<Option<T>>> {
-    if let Some((ctx, command)) = creation.filter(|_| !plan.additions.is_empty()) {
-        attach_creations::<M>(key, Ok(plan.additions))
-            .apply_partial_changes_on_error(manager, key, ctx, command)?;
-    }
-    let doc = key.get_value()?.ok_or_else(RedisError::nonexistent_key)?;
-    for group in plan.targets.chunk_by(|a, b| a.0 == b.0).rev() {
-        let path = &group[0].0.elements;
-        let leaf = node_mut(doc, path)?;
-        for (_, index, _) in group {
-            plan.replies[*index] = Some(apply(PathValue::IValue(leaf), path.len())?);
-        }
-    }
-    if let Some(index) = legacy_reply.filter(|_| !plan.replies.is_empty()) {
-        plan.replies.swap(0, index);
-        plan.replies.truncate(1);
-    }
-    Ok(plan.replies)
+    apply: A,
+    delta: D,
 }
 
-/// ARRAPPEND has no explicit insertion index.
-pub(crate) fn insert<M: Manager<V = IValue, O = IValue>>(
-    manager: &M,
-    rules: &Rules,
-    key: &mut M::WriteHolder,
-    ctx: &Context,
+impl<'a, T, A, D> WritePlan<T> for ArrayPlan<T, A, D>
+where
+    D: Fn(usize, usize, usize) -> RedisResult<Option<ArrayDelta<'a>>>,
+    A: Fn(PathValue<'_, '_>, usize) -> RedisResult<T>,
+{
+    /// Validate one final array per path, preserving all occurrences for the writer.
+    fn validate(&self, rules: &Rules, doc: &IValue) -> RedisResult<()> {
+        let plan = &self.prepared;
+        let mut changes = SmallVec::<[_; 4]>::new();
+        for group in plan.targets.chunk_by(|a, b| a.0 == b.0) {
+            let (path, _, len) = &group[0];
+            if let Some(change) = (self.delta)(*len, group.len(), path.elements.len())? {
+                changes.push((path.elements.as_slice(), change));
+            }
+        }
+        let edits = changes.iter().map(|(path, delta)| Edit {
+            path,
+            change: Change::Array(delta),
+        });
+        if plan.additions.is_empty() {
+            // Grouping preserved path order. Only new branches can interleave with it.
+            let sorted: SmallVec<[_; 4]> = edits.collect();
+            rules.validate_sorted(doc, &sorted)
+        } else {
+            rules.validate(doc, edits.chain(plan.additions.iter().map(Addition::edit)))
+        }
+    }
+
+    /// Apply descendants before their parents can shift or remove them. Within a
+    /// group, preserve match order so repeated operations return successive results.
+    fn apply<M: Manager<V = IValue, O = IValue>>(
+        self,
+        manager: &M,
+        key: &mut M::WriteHolder,
+        ctx: &Context,
+        command: &str,
+    ) -> RedisResult<Vec<Option<T>>> {
+        let Self {
+            prepared: mut plan,
+            legacy_reply,
+            apply,
+            ..
+        } = self;
+        if !plan.additions.is_empty() {
+            attach_creations::<M>(key, Ok(plan.additions))
+                .apply_partial_changes_on_error(manager, key, ctx, command)?;
+        }
+        let doc = key.get_value()?.ok_or_else(RedisError::nonexistent_key)?;
+        for group in plan.targets.chunk_by(|a, b| a.0 == b.0).rev() {
+            let path = &group[0].0.elements;
+            let leaf = node_mut(doc, path)?;
+            for (_, index, _) in group {
+                plan.replies[*index] = Some(apply(PathValue::IValue(leaf), path.len())?);
+            }
+        }
+        if let Some(index) = legacy_reply.filter(|_| !plan.replies.is_empty()) {
+            plan.replies.swap(0, index);
+            plan.replies.truncate(1);
+        }
+        Ok(plan.replies)
+    }
+}
+
+fn prepare_array<'a, T: 'a>(
+    manager: &impl Manager<V = IValue, O = IValue>,
+    doc: &IValue,
     path: &Path,
-    values: &[IValue],
-    index: Option<i64>,
-) -> RedisResult<Vec<Option<usize>>> {
-    let doc = key.get_value()?.ok_or_else(RedisError::nonexistent_key)?;
-    let depth = values
-        .iter()
-        .map(SelectValue::calculate_value_depth)
-        .max()
-        .unwrap_or(0);
-    let insert = |leaf: PathValue<'_, '_>, level| match index {
-        Some(i) => crate::ivalue_manager::arr_insert_at(leaf, level, values, i, depth),
-        None => crate::ivalue_manager::arr_append_at(leaf, level, values.iter().cloned(), depth),
-    };
-    let seed = matches!(index, None | Some(0)).then(|| ijson::IArray::new().into());
-    let mut legacy_reply = (index.is_some() && path.is_legacy()).then_some(0);
-    let plan = prepare_targets(
+    seed: Option<IValue>,
+    legacy: bool,
+    apply: impl Fn(PathValue<'_, '_>, usize) -> RedisResult<T> + 'a,
+    delta: impl Fn(usize, usize, usize) -> RedisResult<Option<ArrayDelta<'a>>> + 'a,
+) -> RedisResult<impl WritePlan<T> + 'a> {
+    let mut legacy_reply = legacy.then_some(0);
+    let prepared = prepare_targets(
         manager,
         doc,
         compile_readonly(path.get_path())?,
         seed,
         legacy_reply.as_mut(),
         |v| v.as_array().map(|a| a.len() as usize),
-        insert,
+        &apply,
     )?;
-    validate_arrays(rules, doc, &plan, |len, repeats, level| {
+    Ok(ArrayPlan {
+        prepared,
+        legacy_reply,
+        apply,
+        delta,
+    })
+}
+
+/// ARRAPPEND has no explicit insertion index.
+pub(crate) fn prepare_insert<'a>(
+    manager: &impl Manager<V = IValue, O = IValue>,
+    doc: &IValue,
+    path: &Path,
+    values: &'a [IValue],
+    index: Option<i64>,
+) -> RedisResult<impl WritePlan<usize> + 'a> {
+    let depth = values
+        .iter()
+        .map(SelectValue::calculate_value_depth)
+        .max()
+        .unwrap_or(0);
+    let apply = move |leaf: PathValue<'_, '_>, level| match index {
+        Some(i) => crate::ivalue_manager::arr_insert_at(leaf, level, values, i, depth),
+        None => crate::ivalue_manager::arr_append_at(leaf, level, values.iter().cloned(), depth),
+    };
+    let seed = matches!(index, None | Some(0)).then(|| ijson::IArray::new().into());
+    let delta = move |len: usize, repeats: usize, level: usize| {
         let at = match index {
             Some(i) => crate::array_index::insertion_index(i, len)?,
             None => len,
@@ -480,42 +570,26 @@ pub(crate) fn insert<M: Manager<V = IValue, O = IValue>>(
             repeats,
             after: at..len,
         }))
-    })?;
-    let command = if index.is_some() {
-        "json.arrinsert"
-    } else {
-        "json.arrappend"
     };
-    apply_arrays(
-        plan,
+    prepare_array(
         manager,
-        key,
-        Some((ctx, command)),
-        legacy_reply,
-        insert,
+        doc,
+        path,
+        seed,
+        index.is_some() && path.is_legacy(),
+        apply,
+        delta,
     )
 }
 
-pub(crate) fn pop<M: Manager<V = IValue, O = IValue>>(
-    manager: &M,
-    rules: &Rules,
-    key: &mut M::WriteHolder,
+pub(crate) fn prepare_pop(
+    manager: &impl Manager<V = IValue, O = IValue>,
+    doc: &IValue,
     path: &Path,
     index: i64,
-) -> RedisResult<Vec<Option<Option<IValue>>>> {
-    let doc = key.get_value()?.ok_or_else(RedisError::nonexistent_key)?;
-    let pop = |leaf: PathValue<'_, '_>, _| crate::ivalue_manager::arr_pop_at(leaf, index);
-    let mut legacy_reply = path.is_legacy().then_some(0);
-    let plan = prepare_targets(
-        manager,
-        doc,
-        compile_readonly(path.get_path())?,
-        None,
-        legacy_reply.as_mut(),
-        |v| v.as_array().map(|a| a.len() as usize),
-        pop,
-    )?;
-    validate_arrays(rules, doc, &plan, |len, repeats, _| {
+) -> RedisResult<impl WritePlan<Option<IValue>>> {
+    let apply = move |leaf: PathValue<'_, '_>, _| crate::ivalue_manager::arr_pop_at(leaf, index);
+    let delta = move |len: usize, repeats: usize, _: usize| {
         if len == 0 {
             return Ok(None);
         }
@@ -530,31 +604,20 @@ pub(crate) fn pop<M: Manager<V = IValue, O = IValue>>(
             repeats: 0,
             after: at + count..len,
         }))
-    })?;
-    apply_arrays(plan, manager, key, None, legacy_reply, pop)
+    };
+    prepare_array(manager, doc, path, None, path.is_legacy(), apply, delta)
 }
 
-pub(crate) fn trim<M: Manager<V = IValue, O = IValue>>(
-    manager: &M,
-    rules: &Rules,
-    key: &mut M::WriteHolder,
+pub(crate) fn prepare_trim(
+    manager: &impl Manager<V = IValue, O = IValue>,
+    doc: &IValue,
     path: &Path,
     start: i64,
     stop: i64,
-) -> RedisResult<Vec<Option<usize>>> {
-    let doc = key.get_value()?.ok_or_else(RedisError::nonexistent_key)?;
-    let trim = |leaf: PathValue<'_, '_>, _| crate::ivalue_manager::arr_trim_at(leaf, start, stop);
-    let mut legacy_reply = path.is_legacy().then_some(0);
-    let plan = prepare_targets(
-        manager,
-        doc,
-        compile_readonly(path.get_path())?,
-        None,
-        legacy_reply.as_mut(),
-        |v| v.as_array().map(|a| a.len() as usize),
-        trim,
-    )?;
-    validate_arrays(rules, doc, &plan, |len, repeats, _| {
+) -> RedisResult<impl WritePlan<usize>> {
+    let apply =
+        move |leaf: PathValue<'_, '_>, _| crate::ivalue_manager::arr_trim_at(leaf, start, stop);
+    let delta = move |len: usize, repeats: usize, _: usize| {
         let mut kept = 0..len;
         for _ in 0..repeats {
             let slice = crate::array_index::trim_range(start, stop, kept.len());
@@ -566,6 +629,6 @@ pub(crate) fn trim<M: Manager<V = IValue, O = IValue>>(
             repeats: 0,
             after: 0..0,
         }))
-    })?;
-    apply_arrays(plan, manager, key, None, legacy_reply, trim)
+    };
+    prepare_array(manager, doc, path, None, path.is_legacy(), apply, delta)
 }
