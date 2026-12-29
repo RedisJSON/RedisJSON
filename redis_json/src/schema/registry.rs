@@ -166,6 +166,14 @@ impl<V: HasSchemaRegistry> Rules<V> {
 }
 
 impl<V: SchemaValue> SchemaRegistry<V> {
+    pub(super) fn databases(
+        &self,
+    ) -> impl ExactSizeIterator<Item = (i32, impl ExactSizeIterator<Item = &SchemaEntry<V>>)> {
+        self.databases
+            .iter()
+            .map(|(&db, data)| (db, data.schemas.values()))
+    }
+
     fn bindings<'a>(
         &'a self,
         db: i32,

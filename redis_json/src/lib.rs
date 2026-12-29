@@ -101,6 +101,7 @@ pub static REDIS_JSON_TYPE: RedisType = RedisType::new(
         // Auxiliary data (v2)
         aux_load: None,
         aux_save: None,
+        // TODO(MOD-22247): enable AUX_BEFORE_RDB together with aux_load. Redis rejects unreadable AUX records.
         aux_save_triggers: 0,
 
         free_effort: None,
@@ -112,7 +113,8 @@ pub static REDIS_JSON_TYPE: RedisType = RedisType::new(
         unlink2: None,
         copy2: None,
         mem_usage2: None,
-        aux_save2: None,
+        // TODO: Register this callback with HDT's value type when adding schema support for HDT.
+        aux_save2: Some(schema::persistence::save::<ijson::IValue>),
     },
 );
 /////////////////////////////////////////////////////

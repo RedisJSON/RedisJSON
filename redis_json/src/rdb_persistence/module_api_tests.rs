@@ -35,6 +35,10 @@ fn io() -> *mut raw::RedisModuleIO {
     std::ptr::NonNull::dangling().as_ptr()
 }
 
+unsafe extern "C" fn save_unsigned(_: *mut raw::RedisModuleIO, value: u64) {
+    RDB.with_borrow_mut(|rdb| rdb.push_back(value.to_be_bytes().to_vec()));
+}
+
 unsafe extern "C" fn save_string_buffer(
     _io: *mut raw::RedisModuleIO,
     buffer: *const c_char,
@@ -119,6 +123,7 @@ impl Server {
             // unit test has no server, and no other test calls them without this lock.
             unsafe {
                 raw::RedisModule_SaveStringBuffer = Some(save_string_buffer);
+                raw::RedisModule_SaveUnsigned = Some(save_unsigned);
                 raw::RedisModule_LoadStringBuffer = Some(load_string_buffer);
                 raw::RedisModule_IsIOError = Some(is_io_error);
                 raw::RedisModule_GetKeyNameFromIO = Some(key_name_from_io);
@@ -948,4 +953,37 @@ fn the_import_side_of_a_slot_migration_does_not_stop_the_stream() {
         assert!(save_session_exists());
         server.end_save();
     }
+}
+
+#[test]
+fn schema_aux_save_skips_empty_registries_and_preserves_binary_prefixes() {
+    let _server = Server::start();
+    let mut registry = crate::schema::SchemaRegistry::<IValue>::default();
+    registry.save_rdb(io());
+    assert!(drain_records().is_empty());
+
+    let definition = br#"{ "type": "object" }"#;
+    registry
+        .create(3, "user", definition, &[(b"a\0\xff", Default::default())])
+        .unwrap();
+    registry.save_rdb(io());
+    let uint = |n: u64| n.to_be_bytes().to_vec();
+    assert_eq!(
+        drain_records(),
+        vec![
+            uint(1),
+            uint(1),
+            uint(3),
+            uint(1),
+            b"user".to_vec(),
+            definition.to_vec(),
+            uint(1),
+            b"a\0\xff".to_vec(),
+            uint(0),
+        ]
+    );
+
+    registry.delete(3, "user").unwrap();
+    registry.save_rdb(io());
+    assert!(drain_records().is_empty());
 }
