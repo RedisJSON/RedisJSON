@@ -86,7 +86,7 @@ impl<'a, V: SchemaValue> ContainerRef<'a, V> {
                     Change::Remove { .. } => None,
                     Change::Replace(value) => original.map(|_| view(value)),
                     Change::Insert { value, .. } => Some(view(value)),
-                    Change::Array(_) => Some(NodeRef(original?, matches, depth + 1)),
+                    Change::Array(_) => Some(NodeRef::Value(original?, matches, depth + 1)),
                 };
             }
         }

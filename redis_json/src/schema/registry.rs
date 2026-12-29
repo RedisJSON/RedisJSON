@@ -132,7 +132,7 @@ impl<V: SchemaValue> Database<V> {
     }
 }
 
-impl Rules {
+impl<V: HasSchemaRegistry> Rules<V> {
     /// Retain compiled schemas, never the registry guard, while planning a write.
     pub(crate) fn for_key(ctx: &Context, key: &[u8]) -> Self {
         let mut rules = Self::default();
@@ -140,7 +140,7 @@ impl Rules {
             .get_flags()
             .intersects(ContextFlags::REPLICATED | ContextFlags::LOADING)
         {
-            with_registry::<ijson::IValue, _>(ctx, |registry, db| {
+            with_registry::<V, _>(ctx, |registry, db| {
                 for binding in registry.bindings(db, key) {
                     if !rules.0.iter().any(|(schema, policy)| {
                         Rc::ptr_eq(schema, &binding.schema) && *policy == binding.policy

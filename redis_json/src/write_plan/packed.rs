@@ -12,10 +12,11 @@
 //! if a selector visits the same array index more than once.
 
 use super::{
-    err_bad_object, node_at, node_mut, IValue, PTracker, PTrackerElement, PathValue, RedisResult,
-    SmallVec, ValueRef,
+    err_bad_object, node_at, PTracker, PTrackerElement, RedisResult, SmallVec, ValueRef, WriteValue,
 };
+use crate::ivalue_manager::PathValue;
 use ijson::array::{ArrayIterItemMut, ArraySliceMut, ArraySliceRef, IArray, TryFromIterator};
+use ijson::IValue;
 use PTrackerElement::Index;
 
 // Keep the list of supported numeric types in one place for reads and writes.
@@ -25,10 +26,10 @@ macro_rules! numeric_types {
     };
 }
 
-pub(super) fn prepare<T>(
+pub(crate) fn prepare<T>(
     doc: &IValue,
     matches: &mut [(PTracker, usize, ValueRef<'_, IValue>)],
-    apply: &mut impl FnMut(PathValue<'_, '_>) -> RedisResult<T>,
+    apply: &mut impl for<'a> FnMut(PathValue<'a, 'a>) -> RedisResult<T>,
     replies: &mut [Option<T>],
     replacements: &mut SmallVec<[(PTracker, IValue); 4]>,
     promotions: &mut Vec<(usize, IValue)>,
@@ -91,7 +92,7 @@ pub(super) fn prepare<T>(
     Ok(())
 }
 
-pub(super) fn promote(
+pub(crate) fn promote(
     doc: &mut IValue,
     path: &[PTrackerElement],
     value: IValue,
@@ -99,7 +100,8 @@ pub(super) fn promote(
     let Some((&Index(i), parent)) = path.split_last() else {
         return Err(err_bad_object());
     };
-    let array = node_mut(doc, parent)?
+    let array = doc
+        .node_mut(parent)?
         .as_array_mut()
         .ok_or_else(err_bad_object)?;
     array.remove(i).ok_or_else(err_bad_object)?;
@@ -107,12 +109,13 @@ pub(super) fn promote(
     Ok(())
 }
 
-pub(super) fn store(doc: &mut IValue, path: &[PTrackerElement], value: IValue) -> RedisResult<()> {
+pub(crate) fn store(doc: &mut IValue, path: &[PTrackerElement], value: IValue) -> RedisResult<()> {
     let Some((&Index(i), parent)) = path.split_last() else {
-        *node_mut(doc, path)? = value;
+        *doc.node_mut(path)? = value;
         return Ok(());
     };
-    let array = node_mut(doc, parent)?
+    let array = doc
+        .node_mut(parent)?
         .as_array_mut()
         .ok_or_else(err_bad_object)?;
     macro_rules! store_at {
