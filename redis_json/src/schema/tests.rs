@@ -33,25 +33,35 @@ fn adapter_conforms_to_json_model() {
 fn both_backends_preserve_unsigned_numbers_and_project_edits() {
     use jsonschema::json::Node;
 
-    fn check<V: SchemaValue>(doc: &V, number: &V) {
+    fn check<V: SchemaValue>(doc: &V, number: &V, wrong: &V) {
         assert_eq!(view(number).as_number(), Some(u64::MAX.into()));
         let schema = super::Schema::<V>::compile(
-            br##"{"$defs":{"id":{"type":"integer"}},"properties":{"id":{"$ref":"#/$defs/id"}},"required":["id"]}"##,
-        ).unwrap();
-        assert!(schema.validate(doc).is_err());
-        schema
-            .validate_at(
-                &[Key("id".into())],
+            br##"{
+                "$defs":{"id":{"type":"integer"}},
+                "properties":{"id":{"$ref":"#/$defs/id"}},
+                "const":{"id":18446744073709551615}
+            }"##,
+        )
+        .unwrap();
+        let path = [Key("id".into())];
+        let insert = |value| {
+            schema.validate_at(
+                &path,
                 Change::Insert { final_len: 1 },
-                Some(number),
+                Some(value),
                 Some(doc),
             )
-            .unwrap();
-        assert!(schema.validate(doc).is_err());
+        };
+        insert(number).unwrap();
+        assert!(matches!(
+            insert(wrong),
+            Err(CheckError::Violation(e)) if e.kind().keyword() == "const"
+        ));
+        assert_eq!(view(doc).to_value().as_ref(), &json!({}));
     }
 
-    check(&json!({}), &json!(u64::MAX));
-    check(&iv(json!({})), &iv(json!(u64::MAX)));
+    check(&json!({}), &json!(u64::MAX), &json!(0));
+    check(&iv(json!({})), &iv(json!(u64::MAX)), &iv(json!(0)));
 }
 
 #[test]
