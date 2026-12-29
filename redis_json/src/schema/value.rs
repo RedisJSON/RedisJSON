@@ -20,7 +20,7 @@ use jsonschema::{
 use serde_json::{Number, Value};
 
 // The validator also needs temporary string nodes for property names.
-pub(crate) trait SchemaValue: SelectValue + for<'s> From<&'s str> + 'static {}
+pub trait SchemaValue: SelectValue + for<'s> From<&'s str> + 'static {}
 impl<V: SelectValue + for<'s> From<&'s str> + 'static> SchemaValue for V {}
 
 pub(super) struct Model<V>(std::marker::PhantomData<fn() -> V>);

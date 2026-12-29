@@ -16,6 +16,7 @@
 pub(crate) mod commands;
 mod refs;
 mod registry;
+pub use registry::{HasSchemaRegistry, SchemaRegistry};
 #[cfg(test)]
 mod tests;
 mod value;

@@ -7,10 +7,9 @@
  * GNU Affero General Public License v3 (AGPLv3).
  */
 
-use super::registry::{with_registry, RegistryError, ValidationPolicy};
+use super::registry::{with_registry, HasSchemaRegistry, RegistryError, ValidationPolicy};
 use super::value::view;
 use crate::manager::{err_syntax, Manager, ReadHolder};
-use ijson::IValue;
 use redis_module::{Context, NextArg, RedisError, RedisResult, RedisString, RedisValue, REDIS_OK};
 use std::collections::HashSet;
 
@@ -81,7 +80,7 @@ macro_rules! json_schema_create_command {
     };
 }
 
-pub fn json_schema_create_command_impl<M: Manager>(
+pub fn json_schema_create_command_impl<M: Manager<V: HasSchemaRegistry>>(
     _manager: M,
     ctx: &Context,
     args: Vec<RedisString>,
@@ -98,7 +97,7 @@ pub fn json_schema_create_command_impl<M: Manager>(
         let policy = parse_policy(options)?;
         prefixes.iter().map(|p| (p.as_slice(), policy)).collect()
     };
-    with_registry(ctx, |registry, db| {
+    with_registry::<M::V, _>(ctx, |registry, db| {
         registry.create(db, name, definition.as_slice(), &bindings)
     })?;
     ctx.replicate_verbatim();
@@ -123,7 +122,7 @@ macro_rules! json_schema_get_command {
     };
 }
 
-pub fn json_schema_get_command_impl<M: Manager>(
+pub fn json_schema_get_command_impl<M: Manager<V: HasSchemaRegistry>>(
     _manager: M,
     ctx: &Context,
     args: Vec<RedisString>,
@@ -132,7 +131,7 @@ pub fn json_schema_get_command_impl<M: Manager>(
         return Err(RedisError::WrongArity);
     };
     let name = name.try_as_str()?;
-    Ok(with_registry(ctx, |registry, db| {
+    Ok(with_registry::<M::V, _>(ctx, |registry, db| {
         registry.get(db, name).map_or(RedisValue::Null, |entry| {
             RedisValue::StringBuffer(entry.definition.to_vec())
         })
@@ -157,7 +156,7 @@ macro_rules! json_schema_list_command {
     };
 }
 
-pub fn json_schema_list_command_impl<M: Manager>(
+pub fn json_schema_list_command_impl<M: Manager<V: HasSchemaRegistry>>(
     _manager: M,
     ctx: &Context,
     args: Vec<RedisString>,
@@ -165,7 +164,7 @@ pub fn json_schema_list_command_impl<M: Manager>(
     if args.len() != 1 {
         return Err(RedisError::WrongArity);
     }
-    Ok(with_registry(ctx, |registry, db| {
+    Ok(with_registry::<M::V, _>(ctx, |registry, db| {
         RedisValue::Array(
             registry
                 .list(db)
@@ -196,7 +195,7 @@ macro_rules! json_schema_del_command {
     };
 }
 
-pub fn json_schema_del_command_impl<M: Manager>(
+pub fn json_schema_del_command_impl<M: Manager<V: HasSchemaRegistry>>(
     _manager: M,
     ctx: &Context,
     args: Vec<RedisString>,
@@ -205,7 +204,7 @@ pub fn json_schema_del_command_impl<M: Manager>(
         return Err(RedisError::WrongArity);
     };
     let name = name.try_as_str()?;
-    with_registry(ctx, |registry, db| registry.delete(db, name))?;
+    with_registry::<M::V, _>(ctx, |registry, db| registry.delete(db, name))?;
     ctx.replicate_verbatim();
     REDIS_OK
 }
@@ -230,7 +229,7 @@ macro_rules! json_schema_binds_command {
     };
 }
 
-pub fn json_schema_binds_command_impl<M: Manager>(
+pub fn json_schema_binds_command_impl<M: Manager<V: HasSchemaRegistry>>(
     _manager: M,
     ctx: &Context,
     args: Vec<RedisString>,
@@ -239,7 +238,7 @@ pub fn json_schema_binds_command_impl<M: Manager>(
         return Err(RedisError::WrongArity);
     };
     let name = name.try_as_str()?;
-    with_registry(ctx, |registry, db| {
+    with_registry::<M::V, _>(ctx, |registry, db| {
         let entry = registry.get(db, name).ok_or(RegistryError::NotFound)?;
         let bindings = entry
             .bindings
@@ -294,7 +293,7 @@ macro_rules! json_schema_bind_command {
     };
 }
 
-pub fn json_schema_bind_command_impl<M: Manager>(
+pub fn json_schema_bind_command_impl<M: Manager<V: HasSchemaRegistry>>(
     _manager: M,
     ctx: &Context,
     args: Vec<RedisString>,
@@ -305,7 +304,7 @@ pub fn json_schema_bind_command_impl<M: Manager>(
     let name = name.try_as_str()?;
     let (prefixes, options) = parse_prefixes(options)?;
     let policy = parse_policy(options)?;
-    with_registry(ctx, |registry, db| {
+    with_registry::<M::V, _>(ctx, |registry, db| {
         prefixes
             .iter()
             .try_for_each(|prefix| registry.bind(db, name, prefix.as_slice(), policy))
@@ -342,7 +341,7 @@ macro_rules! json_schema_unbind_command {
     };
 }
 
-pub fn json_schema_unbind_command_impl<M: Manager>(
+pub fn json_schema_unbind_command_impl<M: Manager<V: HasSchemaRegistry>>(
     _manager: M,
     ctx: &Context,
     args: Vec<RedisString>,
@@ -355,7 +354,7 @@ pub fn json_schema_unbind_command_impl<M: Manager>(
     if !trailing.is_empty() {
         return Err(err_syntax());
     }
-    let removed = with_registry(ctx, |registry, db| {
+    let removed = with_registry::<M::V, _>(ctx, |registry, db| {
         prefixes.iter().try_fold(0_i64, |count, prefix| {
             registry
                 .unbind(db, name, prefix.as_slice())
@@ -394,7 +393,7 @@ macro_rules! json_schema_validate_command {
     };
 }
 
-pub fn json_schema_validate_command_impl<M: Manager<V = IValue>>(
+pub fn json_schema_validate_command_impl<M: Manager<V: HasSchemaRegistry>>(
     manager: M,
     ctx: &Context,
     args: Vec<RedisString>,
@@ -406,7 +405,7 @@ pub fn json_schema_validate_command_impl<M: Manager<V = IValue>>(
     let document = holder
         .get_value()?
         .ok_or_else(RedisError::nonexistent_key)?;
-    Ok(with_registry(ctx, |registry, db| {
+    Ok(with_registry::<M::V, _>(ctx, |registry, db| {
         let mut violations = Vec::new();
         let mut seen = HashSet::new();
         for (name, schema, _) in registry.matching_schemas(db, key.as_slice()) {
