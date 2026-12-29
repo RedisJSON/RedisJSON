@@ -5,19 +5,17 @@ tests run it next to the JSON command and expect the same result. They cover the
 feature spec, commands on expired members, transactions, atomic slot migration, failover, and nested
 documents, which hashes do not have and which are checked against a small model instead. They also
 cover the module's own setting for background removal, and the error on a Redis without the feature.
-
-A test that calls `_skip_until_fixed` expects the hash result, which JSON does not give yet.
 """
 
 import json
 import random
 from time import sleep, time
-from unittest import SkipTest
 
 from redis.exceptions import ResponseError
 from RLTest import Env
 
 from common import TimeLimit, server_version_is_at_least
+from test_llapi import _new_env as _env_with_c_api
 
 
 FUTURE = 4102444800000
@@ -30,11 +28,6 @@ def _env(**kwargs):
     env = Env(decodeResponses=True, **kwargs)
     env.skipOnVersionSmaller('8.6')
     return env
-
-
-def _skip_until_fixed(ticket):
-    """For a test of a known bug. Remove the call together with the fix."""
-    raise SkipTest(ticket)
 
 
 # --- Spec walkthrough ---------------------------------------------------------------------------
@@ -779,7 +772,6 @@ def _documents(connection, prefix):
 
 
 def test_mget_treats_due_members_as_missing():
-    _skip_until_fixed('MOD-22452')
     env = _env(moduleArgs=LAZY_ONLY)
     connection = env.getClusterConnectionIfNeeded()
     _set_pair(connection, 20)
@@ -799,7 +791,6 @@ def test_mget_treats_due_members_as_missing():
 
 
 def test_mset_on_due_members_keeps_the_new_values():
-    _skip_until_fixed('MOD-22452')
     env = _env(moduleArgs=LAZY_ONLY)
     connection = env.getClusterConnectionIfNeeded()
     _wait_for_first_sync(env)
@@ -847,6 +838,55 @@ def test_mset_on_due_members_keeps_the_new_values():
         check('AOF reload', connection)
 
 
+# --- The C API that other modules use to read documents ------------------------------------------
+
+
+# REDISMODULE_OPEN_KEY_ACCESS_EXPIRED, with which RedisModule_HashGet returns expired fields too.
+ACCESS_EXPIRED = 1 << 21
+# Each command opens the key in another way and returns how many values it finds.
+C_API_READS = ['LLAPI.ITER_LEN', 'LLAPI.OPENFROMSTR', 'LLAPI.OPENFLAGS', 'LLAPI.GETJSONFROMHANDLE']
+
+
+def test_c_api_hides_due_members_like_hash():
+    env = _env_with_c_api()
+    env.skipOnVersionSmaller('8.6')
+    if env.isCluster():
+        env.skip()
+    primary = env.getConnection()
+    servers = {'primary': primary}
+    if env.useSlaves:
+        servers['replica'] = env.getSlaveConnection()
+    _wait_for_first_sync(env)
+    for connection in servers.values():
+        connection.config_set(TIME_PERCENT, 0)
+    stored = {'a': 1, 'n': {'x': 2}, 'm': {'y': 3, 'z': 4}, 'keep': 5}
+    visible = {'m': {'z': 4}, 'keep': 5}
+    # Each read gets its own document, because reading may also remove the due members.
+    reads = [('LLAPI.GETJSON', '$'), *[(command, '$..*') for command in C_API_READS],
+             ('LLAPI.OPENFLAGS', '$..*', ACCESS_EXPIRED)]
+    for name in servers:
+        for i in range(len(reads)):
+            for kind, deadline in (('due', _now_ms() + 500), ('live', FUTURE)):
+                key = f'{name}:{kind}:{i}'
+                primary.execute_command('JSON.SET', key, '$', json.dumps(stored))
+                reply = primary.execute_command('JSON.PEXPIREAT', key, deadline, 'PATHS', 3, '$.a', '$.n', '$.m.y')
+                env.assertEqual(reply, [1, 1, 1], message=key)
+    sleep(0.6)
+    if env.useSlaves:
+        env.expect('WAIT', 1, 30000).equal(1)
+    for name, connection in servers.items():
+        for i, (command, *arguments) in enumerate(reads):
+            replies = {kind: connection.execute_command(command, f'{name}:{kind}:{i}', *arguments)
+                       for kind in ('live', 'due')}
+            if command == 'LLAPI.GETJSON':
+                replies = {kind: json.loads(reply) for kind, reply in replies.items()}
+                expected = {'live': stored, 'due': visible}
+            else:
+                # The four top members and the three nested ones, of which four are due.
+                expected = {'live': 7, 'due': 7 if ACCESS_EXPIRED in arguments else 3}
+            env.assertEqual(replies, expected, message=f'{name}: {command} {arguments}')
+
+
 # --- Members that are removed and created again -------------------------------------------------
 
 
@@ -864,7 +904,6 @@ RECREATED = [
 
 
 def test_recreated_members_start_without_a_deadline_like_hash():
-    _skip_until_fixed('MOD-22454')
     env = _env()
     connection = env.getClusterConnectionIfNeeded()
     _wait_for_first_sync(env)
