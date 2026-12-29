@@ -209,11 +209,15 @@ static int OpenFromStrCmd(RedisModuleCtx *ctx, RedisModuleString **argv, int arg
     return REDISMODULE_OK;
 }
 
-/* LLAPI.OPENFLAGS key path -> number of matched nodes (uses openKeyWithFlags, read). */
+/* LLAPI.OPENFLAGS key path [flags] -> number of matched nodes (uses openKeyWithFlags, read).
+ * `flags` is a number of REDISMODULE_OPEN_KEY_* bits to add. */
 static int OpenFlagsCmd(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) {
-    if (argc != 3) return RedisModule_WrongArity(ctx);
+    if (argc != 3 && argc != 4) return RedisModule_WrongArity(ctx);
+    long long flags = 0;
+    if (argc == 4 && RedisModule_StringToLongLong(argv[3], &flags) != REDISMODULE_OK)
+        return RedisModule_ReplyWithError(ctx, "ERR flags must be a number");
     JSONResultsIterator it =
-        get_iter(ctx, japi->openKeyWithFlags(ctx, argv[1], REDISMODULE_READ), argv[2]);
+        get_iter(ctx, japi->openKeyWithFlags(ctx, argv[1], REDISMODULE_READ | (int)flags), argv[2]);
     if (!it) return REDISMODULE_OK;
     RedisModule_ReplyWithLongLong(ctx, (long long)japi->len(it));
     japi->freeIter(it);
