@@ -13,7 +13,7 @@ pub(crate) mod commands;
 pub(crate) mod persistence;
 mod refs;
 mod registry;
-pub(crate) use registry::flush_event;
+pub(crate) use registry::{flush_event, swapdb_event};
 pub use registry::{HasSchemaRegistry, SchemaRegistry};
 #[cfg(test)]
 mod tests;

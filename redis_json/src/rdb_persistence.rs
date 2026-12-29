@@ -360,6 +360,10 @@ pub(crate) fn init(ctx: &Context) -> Status {
             raw::REDISMODULE_EVENT_FLUSHDB,
             crate::schema::flush_event::<ijson::IValue> as unsafe extern "C" fn(_, _, _, _),
         ),
+        (
+            raw::REDISMODULE_EVENT_SWAPDB,
+            crate::schema::swapdb_event::<ijson::IValue> as unsafe extern "C" fn(_, _, _, _),
+        ),
     ] {
         let event = raw::RedisModuleEvent { id, dataver: 1 };
         if raw::subscribe_to_server_event(ctx.ctx, event, Some(callback)) != Status::Ok {
