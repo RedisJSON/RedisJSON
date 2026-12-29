@@ -115,14 +115,15 @@ impl<'a> NodeIndex<'a> {
     }
 }
 
-impl Schema {
+impl<V: super::SchemaValue> Schema<V> {
     pub(crate) fn compile(input: &[u8]) -> Result<Self, DefinitionError> {
         let mut schema: Value = serde_json::from_slice(input).map_err(DefinitionError::Json)?;
         let mut index = NodeIndex::default();
         let mut sources = Vec::new();
         let mut locations = Vec::new();
         check_keywords(&mut schema, Location::new(), &mut locations, &mut sources)?;
-        let mut options = jsonschema::options_for::<super::Model>().with_draft(Draft::Draft202012);
+        let mut options =
+            jsonschema::options_for::<super::Model<V>>().with_draft(Draft::Draft202012);
         let registry;
         let resolver = if sources.is_empty() {
             None

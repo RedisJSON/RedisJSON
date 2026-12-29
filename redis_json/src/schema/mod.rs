@@ -20,13 +20,12 @@ mod value;
 
 use std::{collections::HashMap, sync::Arc};
 
-use ijson::IValue;
 use json_path::json_path::PTrackerElement;
 use jsonschema::{paths::Location, Draft, Retrieve, ValidationError, ValidationOptions, Validator};
 use refs::{Lookup, NodeIndex};
 use serde_json::Value;
 use smallvec::{smallvec, SmallVec};
-use value::{view, Model};
+use value::{view, Model, SchemaValue};
 
 const DIALECT: &str = "https://json-schema.org/draft/2020-12/schema";
 
@@ -47,34 +46,34 @@ pub(crate) enum CheckError<'a> {
 }
 
 /// Child and reference edges are indices, so recursive schemas have no ownership cycles.
-pub(crate) struct Schema {
-    nodes: Box<[SchemaNode]>,
+pub(crate) struct Schema<V: SchemaValue> {
+    nodes: Box<[SchemaNode<V>]>,
 }
 
 // One-based IDs keep an optional edge the size of a single machine word.
 type NodeId = std::num::NonZeroUsize;
 
-impl std::ops::Index<NodeId> for Schema {
-    type Output = SchemaNode;
+impl<V: SchemaValue> std::ops::Index<NodeId> for Schema<V> {
+    type Output = SchemaNode<V>;
 
     fn index(&self, id: NodeId) -> &Self::Output {
         &self.nodes[id.get() - 1]
     }
 }
 
-pub(crate) struct SchemaNode {
-    validator: Validator<Model>,
+pub(crate) struct SchemaNode<V: SchemaValue> {
+    validator: Validator<Model<V>>,
     properties: HashMap<Box<str>, NodeId>,
     items: Option<NodeId>,
     additional_properties: Option<NodeId>,
     reference: Option<NodeId>,
     local_rules: Option<Box<LocalRules>>,
-    rules: Box<[Rule]>,
+    rules: Box<[Rule<V>]>,
 }
 
-struct Rule {
+struct Rule<V: SchemaValue> {
     dependencies: Dependencies,
-    validator: Validator<Model>,
+    validator: Validator<Model<V>>,
 }
 
 /// Direct children whose edits can affect a rule on this node.
@@ -194,7 +193,7 @@ impl LocalRules {
     }
 }
 
-impl SchemaNode {
+impl<V: SchemaValue> SchemaNode<V> {
     /// Return the first structural keyword violated by an edit to a direct child.
     fn parent_violation(&self, child: &PTrackerElement, change: Change) -> Option<&'static str> {
         use PTrackerElement::{Index, Key};
@@ -224,7 +223,7 @@ impl SchemaNode {
 
     fn build<'a>(
         schema: &'a Value,
-        options: &ValidationOptions<'_, Arc<dyn Retrieve>, Model>,
+        options: &ValidationOptions<'_, Arc<dyn Retrieve>, Model<V>>,
         index: &mut NodeIndex<'a>,
         lookup: &Lookup<'a>,
     ) -> Result<Self, DefinitionError> {
@@ -281,12 +280,12 @@ impl SchemaNode {
     }
 }
 
-impl Schema {
-    fn root(&self) -> &SchemaNode {
+impl<V: SchemaValue> Schema<V> {
+    fn root(&self) -> &SchemaNode<V> {
         &self.nodes[0]
     }
 
-    pub(crate) fn validate<'a>(&self, document: &'a IValue) -> Result<(), CheckError<'a>> {
+    pub(crate) fn validate<'a>(&self, document: &'a V) -> Result<(), CheckError<'a>> {
         self.root()
             .validator
             .validate(view(document))
@@ -299,11 +298,11 @@ impl Schema {
         &self,
         path: &'a [PTrackerElement],
         change: Change,
-        value: Option<&'a IValue>,
-        document: Option<&'a IValue>,
+        value: Option<&'a V>,
+        document: Option<&'a V>,
     ) -> Result<(), CheckError<'a>> {
         let mut cursor = None;
-        let mut descend = |node: &SchemaNode, index: usize| {
+        let mut descend = |node: &SchemaNode<V>, index: usize| {
             let step = &path[index];
             for rule in node
                 .rules
@@ -353,7 +352,7 @@ impl Schema {
                 PTrackerElement::Index(_) => node.items,
             })
         };
-        let finish = |node: &SchemaNode| {
+        let finish = |node: &SchemaNode<V>| {
             if matches!(change, Change::Remove { .. }) {
                 return Ok(());
             }
@@ -384,8 +383,8 @@ impl Schema {
         start: NodeId,
         steps: std::ops::Range<usize>,
         change: Change,
-        mut descend: impl FnMut(&SchemaNode, usize) -> Result<Option<NodeId>, CheckError<'a>>,
-        finish: impl Fn(&SchemaNode) -> Result<(), CheckError<'a>>,
+        mut descend: impl FnMut(&SchemaNode<V>, usize) -> Result<Option<NodeId>, CheckError<'a>>,
+        finish: impl Fn(&SchemaNode<V>) -> Result<(), CheckError<'a>>,
     ) -> Result<(), CheckError<'a>> {
         let mut current: SmallVec<[NodeId; 2]> = smallvec![start];
         let mut next = SmallVec::new();
@@ -423,7 +422,7 @@ impl Schema {
 
     pub(crate) fn errors<'a>(
         &'a self,
-        document: &'a IValue,
+        document: &'a V,
     ) -> impl Iterator<Item = ValidationError<'a>> + 'a {
         self.root().validator.iter_errors(view(document))
     }

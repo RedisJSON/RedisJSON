@@ -8,9 +8,12 @@
  */
 
 use super::*;
+use ijson::IValue;
 use jsonschema::json::conformance;
 use serde_json::json;
 use PTrackerElement::{Index, Key};
+
+type Schema = super::Schema<IValue>;
 
 fn iv(value: Value) -> IValue {
     ijson::to_value(value).unwrap()
@@ -22,7 +25,33 @@ fn compile(schema: Value) -> Schema {
 
 #[test]
 fn adapter_conforms_to_json_model() {
-    conformance::assert_conformance::<Model>(&view(&iv(conformance::document())));
+    conformance::assert_conformance::<Model<IValue>>(&view(&iv(conformance::document())));
+    conformance::assert_conformance::<Model<Value>>(&view(&conformance::document()));
+}
+
+#[test]
+fn both_backends_preserve_unsigned_numbers_and_project_edits() {
+    use jsonschema::json::Node;
+
+    fn check<V: SchemaValue>(doc: &V, number: &V) {
+        assert_eq!(view(number).as_number(), Some(u64::MAX.into()));
+        let schema = super::Schema::<V>::compile(
+            br##"{"$defs":{"id":{"type":"integer"}},"properties":{"id":{"$ref":"#/$defs/id"}},"required":["id"]}"##,
+        ).unwrap();
+        assert!(schema.validate(doc).is_err());
+        schema
+            .validate_at(
+                &[Key("id".into())],
+                Change::Insert { final_len: 1 },
+                Some(number),
+                Some(doc),
+            )
+            .unwrap();
+        assert!(schema.validate(doc).is_err());
+    }
+
+    check(&json!({}), &json!(u64::MAX));
+    check(&iv(json!({})), &iv(json!(u64::MAX)));
 }
 
 #[test]

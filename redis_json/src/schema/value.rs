@@ -10,7 +10,6 @@
 use super::Change;
 use std::borrow::Cow;
 
-use ijson::IValue;
 use json_path::json_path::PTrackerElement;
 use json_path::select_value::{SelectValue, SelectValueType as Kind, ValueRef};
 use jsonschema::{
@@ -19,23 +18,34 @@ use jsonschema::{
 };
 use serde_json::{Number, Value};
 
-pub(super) struct Model;
+// The validator also needs temporary string nodes for property names.
+pub(crate) trait SchemaValue: SelectValue + for<'s> From<&'s str> + 'static {}
+impl<V: SelectValue + for<'s> From<&'s str> + 'static> SchemaValue for V {}
+
+pub(super) struct Model<V>(std::marker::PhantomData<fn() -> V>);
 
 // Packed arrays yield owned numbers. All containers and strings borrow the document.
 #[derive(Clone)]
-pub(super) struct NodeRef<'a>(ValueRef<'a, IValue>, Option<Edit<'a>>);
+pub(super) struct NodeRef<'a, V: SelectValue>(ValueRef<'a, V>, Option<Edit<'a, V>>);
 
-#[derive(Clone, Copy)]
-struct Edit<'a> {
+struct Edit<'a, V> {
     path: &'a [PTrackerElement],
     change: Change,
-    value: Option<&'a IValue>,
+    value: Option<&'a V>,
 }
 
-pub(super) struct ObjectRef<'a>(&'a IValue, Option<Edit<'a>>);
+// An edit only holds references, even when the value itself isn't Copy.
+impl<V> Copy for Edit<'_, V> {}
+impl<V> Clone for Edit<'_, V> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
 
-impl<'a> ObjectRef<'a> {
-    fn inserted(&self) -> Option<(&'a str, NodeRef<'a>)> {
+pub(super) struct ObjectRef<'a, V>(&'a V, Option<Edit<'a, V>>);
+
+impl<'a, V: SchemaValue> ObjectRef<'a, V> {
+    fn inserted(&self) -> Option<(&'a str, NodeRef<'a, V>)> {
         match self.1? {
             Edit {
                 path: [PTrackerElement::Key(key)],
@@ -46,7 +56,7 @@ impl<'a> ObjectRef<'a> {
         }
     }
 
-    fn member(&self, key: &str, original: ValueRef<'a, IValue>) -> Option<NodeRef<'a>> {
+    fn member(&self, key: &str, original: ValueRef<'a, V>) -> Option<NodeRef<'a, V>> {
         if let Some(edit) = self.1 {
             if let [PTrackerElement::Key(name), rest @ ..] = edit.path {
                 if name == key {
@@ -62,16 +72,16 @@ impl<'a> ObjectRef<'a> {
     }
 }
 
-pub(super) fn view(v: &IValue) -> NodeRef<'_> {
+pub(super) fn view<V: SchemaValue>(v: &V) -> NodeRef<'_, V> {
     NodeRef(ValueRef::Borrowed(v), None)
 }
 
-impl<'a> NodeRef<'a> {
+impl<'a, V: SchemaValue> NodeRef<'a, V> {
     pub(super) fn with_edit(
         mut self,
         path: &'a [PTrackerElement],
         change: Change,
-        value: Option<&'a IValue>,
+        value: Option<&'a V>,
     ) -> Self {
         self.1 = Some(Edit {
             path,
@@ -85,41 +95,41 @@ impl<'a> NodeRef<'a> {
         match step {
             PTrackerElement::Key(name) => self.as_object()?.get(name),
             PTrackerElement::Index(index) => {
-                self.as_array()?.get_index(*index).map(|v| Self(v, None))
+                self.as_array()?.0.get_index(*index).map(|v| Self(v, None))
             }
         }
     }
 }
 
-impl Json for Model {
-    type Node<'a> = NodeRef<'a>;
+impl<V: SchemaValue> Json for Model<V> {
+    type Node<'a> = NodeRef<'a, V>;
     type PreparedKey = String;
-    type StringBuffer = IValue;
+    type StringBuffer = V;
     const ACYCLIC: bool = true;
     fn prepare_key(k: &str) -> String {
         k.to_owned()
     }
 
-    fn with_string_node<T>(b: &mut IValue, s: &str, f: impl FnOnce(NodeRef<'_>) -> T) -> T {
-        *b = IValue::from(s);
+    fn with_string_node<T>(b: &mut V, s: &str, f: impl FnOnce(NodeRef<'_, V>) -> T) -> T {
+        *b = V::from(s);
         f(view(b))
     }
 }
 
-impl<'a> Node<'a, Model> for NodeRef<'a> {
-    type Object = ObjectRef<'a>;
-    type Array = &'a IValue;
+impl<'a, V: SchemaValue> Node<'a, Model<V>> for NodeRef<'a, V> {
+    type Object = ObjectRef<'a, V>;
+    type Array = ArrayRef<'a, V>;
     type Number = Number;
     fn as_object(&self) -> Option<Self::Object> {
         match self.0 {
-            ValueRef::Borrowed(v) if v.is_object() => Some(ObjectRef(v, self.1)),
+            ValueRef::Borrowed(v) if v.get_type() == Kind::Object => Some(ObjectRef(v, self.1)),
             _ => None,
         }
     }
 
     fn as_array(&self) -> Option<Self::Array> {
         match self.0 {
-            ValueRef::Borrowed(v) if v.is_array() => Some(v),
+            ValueRef::Borrowed(v) if v.is_array() => Some(ArrayRef(v)),
             _ => None,
         }
     }
@@ -132,24 +142,24 @@ impl<'a> Node<'a, Model> for NodeRef<'a> {
     }
 
     fn as_number(&self) -> Option<Number> {
-        let n = self.0.as_number()?;
-        if !n.has_decimal_point() {
-            if let Some(v) = n.to_i64() {
-                return Some(v.into());
-            }
-            if let Some(v) = n.to_u64() {
-                return Some(v.into());
-            }
+        match self.0.get_type() {
+            Kind::Long => self.0.get_long().map(Number::from),
+            // Double also includes u64 values above i64::MAX. Preserve the
+            // backend's numeric representation without converting through f64.
+            Kind::Double => match serde_json::to_value(&*self.0).ok()? {
+                Value::Number(n) => Some(n),
+                _ => None,
+            },
+            _ => None,
         }
-        Number::from_f64(n.to_f64_lossy())
     }
 
     fn as_boolean(&self) -> Option<bool> {
-        self.0.to_bool()
+        self.0.get_bool()
     }
 
     fn is_null(&self) -> bool {
-        self.0.is_null()
+        self.0.get_type() == Kind::Null
     }
 
     fn json_type(&self) -> JsonType {
@@ -185,14 +195,14 @@ impl<'a> Node<'a, Model> for NodeRef<'a> {
                 ));
             }
         }
-        Cow::Owned(serde_json::to_value(&*self.0).expect("IValue represents JSON"))
+        Cow::Owned(serde_json::to_value(&*self.0).expect("SelectValue represents JSON"))
     }
 }
 
-impl<'a> Object<'a, Model> for ObjectRef<'a> {
-    type Node = NodeRef<'a>;
+impl<'a, V: SchemaValue> Object<'a, Model<V>> for ObjectRef<'a, V> {
+    type Node = NodeRef<'a, V>;
     type MemberName = &'a str;
-    type MembersIter = Box<dyn Iterator<Item = (&'a str, NodeRef<'a>)> + 'a>;
+    type MembersIter = Box<dyn Iterator<Item = (&'a str, NodeRef<'a, V>)> + 'a>;
     fn len(&self) -> usize {
         match self.1 {
             Some(Edit {
@@ -204,7 +214,7 @@ impl<'a> Object<'a, Model> for ObjectRef<'a> {
         }
     }
 
-    fn get(&self, key: &String) -> Option<NodeRef<'a>> {
+    fn get(&self, key: &String) -> Option<NodeRef<'a, V>> {
         if let Some((name, value)) = self.inserted() {
             if name == key {
                 return Some(value);
@@ -225,14 +235,21 @@ impl<'a> Object<'a, Model> for ObjectRef<'a> {
     }
 }
 
-impl<'a> Array<'a, Model> for &'a IValue {
-    type Node = NodeRef<'a>;
-    type ElementsIter = Box<dyn Iterator<Item = NodeRef<'a>> + 'a>;
+pub(super) struct ArrayRef<'a, V>(&'a V);
+
+impl<'a, V: SchemaValue> Array<'a, Model<V>> for ArrayRef<'a, V> {
+    type Node = NodeRef<'a, V>;
+    type ElementsIter = Box<dyn Iterator<Item = NodeRef<'a, V>> + 'a>;
     fn len(&self) -> usize {
-        SelectValue::len(*self).expect("container node")
+        SelectValue::len(self.0).expect("container node")
     }
 
     fn elements(&self) -> Self::ElementsIter {
-        Box::new(self.values().expect("array node").map(|v| NodeRef(v, None)))
+        Box::new(
+            self.0
+                .values()
+                .expect("array node")
+                .map(|v| NodeRef(v, None)),
+        )
     }
 }
