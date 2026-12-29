@@ -3,7 +3,8 @@
 The feature aims to behave like hash field expiration, so wherever a hash equivalent exists these
 tests run it next to the JSON command and expect the same result. They cover the examples in the
 feature spec, commands on expired members, transactions, atomic slot migration, failover, and nested
-documents, which hashes do not have and which are checked against a small model instead.
+documents, which hashes do not have and which are checked against a small model instead. They also
+cover the module's own setting for background removal, and the error on a Redis without the feature.
 """
 
 import json
@@ -13,12 +14,13 @@ from time import sleep, time
 from redis.exceptions import ResponseError
 from RLTest import Env
 
-from common import TimeLimit
+from common import TimeLimit, server_version_is_at_least
 
 
 FUTURE = 4102444800000
 # Expired members are removed only when a command touches their key.
-LAZY_ONLY = 'json-active-expire-time-percent 0'
+TIME_PERCENT = 'json-active-expire-time-percent'
+LAZY_ONLY = f'{TIME_PERCENT} 0'
 
 
 def _env(**kwargs):
@@ -850,3 +852,60 @@ def test_members_falling_due_during_failover_expire_like_hash():
             new.execute_command('FAILOVER')
             _wait_for_failover(new)
             _wait_for_link(new)
+
+
+# --- Setting and older Redis --------------------------------------------------------------------
+
+
+def test_active_expire_time_percent_accepts_only_0_to_25():
+    env = _env()
+    env.expect('CONFIG', 'GET', TIME_PERCENT).equal([TIME_PERCENT, '5'])
+    try:
+        for value in ('0', '25', '7'):
+            env.expect('CONFIG', 'SET', TIME_PERCENT, value).ok()
+            env.expect('CONFIG', 'GET', TIME_PERCENT).equal([TIME_PERCENT, value])
+        for value in ('-1', '26', '2.5', 'abc', ''):
+            env.expect('CONFIG', 'SET', TIME_PERCENT, value).raiseError().contains(TIME_PERCENT)
+            env.expect('CONFIG', 'GET', TIME_PERCENT).equal([TIME_PERCENT, '7'])
+    finally:
+        env.cmd('CONFIG', 'SET', TIME_PERCENT, 5)
+
+
+def test_active_expire_time_percent_0_stops_only_background_removal():
+    env = _env()
+    if env.isCluster():
+        env.skip()
+    env.expect('CONFIG', 'SET', TIME_PERCENT, 0).ok()
+    try:
+        # The only member expires, so its removal deletes the key. EXISTS shows that without removing it.
+        for key in ('read', 'unread'):
+            env.expect('JSON.SET', key, '$', '{"a":1}').ok()
+            env.expect('JSON.PEXPIRE', key, 20, 'PATHS', 1, '$.a').equal([1])
+        sleep(1)  # about ten background cycles
+        env.expect('EXISTS', 'read', 'unread').equal(2)
+        env.expect('JSON.GET', 'read').equal(None)
+        env.expect('EXISTS', 'read', 'unread').equal(1)
+        env.expect('CONFIG', 'SET', TIME_PERCENT, 25).ok()
+        with TimeLimit(30):
+            while env.cmd('EXISTS', 'unread'):
+                sleep(0.01)
+    finally:
+        env.cmd('CONFIG', 'SET', TIME_PERCENT, 5)
+
+
+def test_older_redis_rejects_path_expiration_and_keeps_the_document():
+    env = Env(decodeResponses=True)
+    if server_version_is_at_least('8.6'):
+        env.skip()
+    connection = env.getClusterConnectionIfNeeded()
+    connection.execute_command('JSON.SET', 'doc', '$', '{"a":1}')
+    commands = [(f'JSON.{name}',) for name in ('TTL', 'PTTL', 'EXPIRETIME', 'PEXPIRETIME', 'PERSIST')]
+    # Where the feature is supported, a time in the past deletes the member at once.
+    commands += [('JSON.EXPIRE', 0), ('JSON.PEXPIRE', 0), ('JSON.EXPIREAT', 1), ('JSON.PEXPIREAT', 1)]
+    commands += [('JSON.EXPIRE', 100), ('JSON.PEXPIRE', 100)]
+    commands += [('JSON.EXPIREAT', FUTURE // 1000), ('JSON.PEXPIREAT', FUTURE)]
+    for name, *time_argument in commands:
+        for key in ('doc', 'missing'):
+            error = _reply(connection, key, (name, *time_argument, 'PATHS', 1, '$.a'))
+            env.assertEqual(error, 'error: path expiration requires Redis key metadata support', message=(name, key))
+    env.assertEqual(connection.execute_command('JSON.GET', 'doc'), '{"a":1}')
