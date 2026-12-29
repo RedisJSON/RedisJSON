@@ -7,37 +7,37 @@
  * GNU Affero General Public License v3 (AGPLv3).
  */
 
-use super::{DefinitionError, Schema};
+use super::{DefinitionError, Schema, SchemaValue};
 use radix_trie::Trie;
 use std::{collections::HashMap, sync::Arc};
 
 #[derive(Default)]
-pub(crate) struct SchemaRegistry {
-    databases: HashMap<i32, Database>,
+pub(crate) struct SchemaRegistry<V: SchemaValue> {
+    databases: HashMap<i32, Database<V>>,
 }
 
 #[derive(Default)]
-struct Database {
-    schemas: HashMap<Arc<str>, SchemaEntry>,
-    prefixes: PrefixIndex,
+struct Database<V: SchemaValue> {
+    schemas: HashMap<Arc<str>, SchemaEntry<V>>,
+    prefixes: PrefixIndex<V>,
 }
 
-type PrefixIndex = Trie<Vec<u8>, Vec<IndexedBinding>>;
+type PrefixIndex<V> = Trie<Vec<u8>, Vec<IndexedBinding<V>>>;
 
-struct IndexedBinding {
-    schema: Arc<NamedSchema>,
+struct IndexedBinding<V: SchemaValue> {
+    schema: Arc<NamedSchema<V>>,
     policy: ValidationPolicy,
 }
 
-pub(crate) struct NamedSchema {
+pub(crate) struct NamedSchema<V: SchemaValue> {
     pub(crate) name: Arc<str>,
-    pub(crate) compiled: Schema,
+    pub(crate) compiled: Schema<V>,
 }
 
-pub(crate) struct SchemaEntry {
+pub(crate) struct SchemaEntry<V: SchemaValue> {
     /// Keep the original JSON so the compiled schema can be rebuilt on load.
     pub(crate) definition: Box<[u8]>,
-    pub(crate) schema: Arc<NamedSchema>,
+    pub(crate) schema: Arc<NamedSchema<V>>,
     pub(crate) bindings: Vec<PrefixBinding>,
 }
 
@@ -60,8 +60,8 @@ pub(crate) enum RegistryError {
     Definition(DefinitionError),
 }
 
-impl SchemaEntry {
-    fn bind(&mut self, prefixes: &mut PrefixIndex, prefix: &[u8], policy: ValidationPolicy) {
+impl<V: SchemaValue> SchemaEntry<V> {
+    fn bind(&mut self, prefixes: &mut PrefixIndex<V>, prefix: &[u8], policy: ValidationPolicy) {
         if let Some(binding) = self
             .bindings
             .iter_mut()
@@ -92,7 +92,7 @@ impl SchemaEntry {
     }
 }
 
-impl Database {
+impl<V: SchemaValue> Database<V> {
     fn remove_binding(&mut self, name: &str, prefix: &[u8]) {
         if let Some(matches) = self.prefixes.get_mut(prefix) {
             matches.retain(|b| b.schema.name.as_ref() != name);
@@ -103,14 +103,14 @@ impl Database {
     }
 }
 
-impl SchemaRegistry {
+impl<V: SchemaValue> SchemaRegistry<V> {
     /// Yield each matching binding, shortest prefix first. Overlapping bindings
     /// on the same schema may have different policies.
     pub(crate) fn matching_schemas<'a>(
         &'a self,
         db: i32,
         key: &'a [u8],
-    ) -> impl Iterator<Item = (&'a str, &'a Schema, ValidationPolicy)> + 'a {
+    ) -> impl Iterator<Item = (&'a str, &'a Schema<V>, ValidationPolicy)> + 'a {
         self.databases
             .get(&db)
             .into_iter()
@@ -155,7 +155,7 @@ impl SchemaRegistry {
         Ok(())
     }
 
-    pub(crate) fn get(&self, db: i32, name: &str) -> Option<&SchemaEntry> {
+    pub(crate) fn get(&self, db: i32, name: &str) -> Option<&SchemaEntry<V>> {
         self.databases.get(&db)?.schemas.get(name)
     }
 
@@ -224,9 +224,16 @@ impl SchemaRegistry {
 mod tests {
     use super::{ValidationPolicy::*, *};
 
+    type SchemaRegistry = super::SchemaRegistry<ijson::IValue>;
+
     #[test]
     fn same_schema_name_in_different_databases() {
-        let mut registry = SchemaRegistry::default();
+        check_database_isolation(&ijson::IValue::NULL);
+        check_database_isolation(&serde_json::Value::Null);
+    }
+
+    fn check_database_isolation<V: SchemaValue>(null: &V) {
+        let mut registry = super::SchemaRegistry::<V>::default();
         registry
             .create(
                 0,
@@ -242,12 +249,8 @@ mod tests {
         let first = registry.get(0, "account").unwrap();
         let second = registry.get(1, "account").unwrap();
         assert_eq!(&*first.definition, b"true");
-        assert!(first.schema.compiled.validate(&ijson::IValue::NULL).is_ok());
-        assert!(second
-            .schema
-            .compiled
-            .validate(&ijson::IValue::NULL)
-            .is_err());
+        assert!(first.schema.compiled.validate(null).is_ok());
+        assert!(second.schema.compiled.validate(null).is_err());
         assert_eq!(&*first.bindings[0].prefix, b"user:");
         assert_eq!(first.bindings[0].policy, ModifiedOnly);
         assert_eq!(first.bindings[1].policy, Always);
