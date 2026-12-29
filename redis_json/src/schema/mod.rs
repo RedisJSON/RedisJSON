@@ -49,7 +49,7 @@ pub(crate) enum CheckError<'a> {
     MissingValue,
     #[error("violates {0}")]
     ParentViolation(&'static str),
-    #[error(transparent)]
+    #[error("{}", .0.masked())]
     Violation(ValidationError<'a>),
 }
 

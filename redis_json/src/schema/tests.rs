@@ -164,7 +164,7 @@ fn rejects_unsupported_rules_in_all_schema_positions() {
 }
 
 #[test]
-fn schema_errors_preserve_paths_and_library_messages() {
+fn schema_errors_preserve_paths_and_mask_instance_values() {
     let error = Schema::compile(br#"{"items":{"not":true}}"#).err().unwrap();
     assert_eq!(
         error.to_string(),
@@ -174,10 +174,7 @@ fn schema_errors_preserve_paths_and_library_messages() {
     let schema = compile(json!({"type":"string"}));
     let doc = iv(json!(42));
     let error = schema.validate(&doc).unwrap_err();
-    let CheckError::Violation(ref violation) = error else {
-        panic!("expected a validation error");
-    };
-    assert_eq!(error.to_string(), violation.to_string());
+    assert_eq!(error.to_string(), r#"value is not of type "string""#);
 }
 
 #[test]
