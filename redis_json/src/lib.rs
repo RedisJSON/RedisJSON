@@ -99,10 +99,9 @@ pub static REDIS_JSON_TYPE: RedisType = RedisType::new(
         digest: None,
 
         // Auxiliary data (v2)
-        aux_load: None,
+        aux_load: Some(schema::persistence::load::<ijson::IValue>),
         aux_save: None,
-        // TODO(MOD-22247): enable AUX_BEFORE_RDB together with aux_load. Redis rejects unreadable AUX records.
-        aux_save_triggers: 0,
+        aux_save_triggers: redis_module::raw::REDISMODULE_AUX_BEFORE_RDB as i32,
 
         free_effort: None,
         unlink: None,
