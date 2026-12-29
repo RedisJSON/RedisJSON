@@ -40,6 +40,26 @@ macro_rules! impl_schema_registry {
 impl_schema_registry!(ijson::IValue);
 impl_schema_registry!(serde_json::Value);
 
+pub(crate) unsafe extern "C" fn flush_event<V: HasSchemaRegistry>(
+    ctx: *mut raw::RedisModuleCtx,
+    _event: raw::RedisModuleEvent,
+    subevent: u64,
+    data: *mut std::ffi::c_void,
+) {
+    if subevent != raw::REDISMODULE_SUBEVENT_FLUSHDB_END {
+        return;
+    }
+    // SAFETY: Redis supplies FlushInfo v1 for the duration of this callback.
+    let db = unsafe { (*data.cast::<raw::RedisModuleFlushInfo>()).dbnum };
+    let ctx = Context::new(ctx);
+    let mut registry = V::schema_registry().lock(&ctx);
+    if db == -1 {
+        registry.databases.clear();
+    } else {
+        registry.databases.remove(&db);
+    }
+}
+
 /// Run a registry operation in the calling client's database. Release the
 /// guard before calling back into Redis or returning a command reply.
 pub(crate) fn with_registry<V: HasSchemaRegistry, T>(

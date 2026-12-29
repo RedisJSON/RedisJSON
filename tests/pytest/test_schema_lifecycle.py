@@ -108,3 +108,28 @@ def test_same_schema_name_and_key_are_independent_across_databases(env):
         env.expect('SELECT', 0).true()
     env.expect('JSON.NUMINCRBY', 'k:1', '$', 1).error().contains("Schema 'limit'")
     env.expect('JSON.GET', 'k:1').equal('5')
+
+
+def test_schema_flush_database_scope(env):
+    if env.isCluster():
+        env.skip()
+    for mode in ('SYNC', 'ASYNC'):
+        env.expect('JSON.SCHEMA.CREATE', 'blocked', 'false', 'PREFIX', 1, 'a:').ok()
+        try:
+            env.expect('SELECT', 1).true()
+            env.expect('JSON.SCHEMA.CREATE', 'blocked', 'false', 'PREFIX', 1, 'a:').ok()
+            # A database can have schemas even when it has no keys.
+            env.expect('FLUSHDB', mode).true()
+            env.expect('JSON.SCHEMA.LIST').equal([])
+            env.expect('JSON.SET', 'a:1', '$', '1').ok()
+            env.expect('JSON.SCHEMA.CREATE', 'local', 'true').ok()
+        finally:
+            env.expect('SELECT', 0).true()
+        env.expect('JSON.SET', 'a:1', '$', '1').error().contains("Schema 'blocked'")
+        env.expect('FLUSHALL', mode).true()
+        env.expect('JSON.SCHEMA.LIST').equal([])
+        try:
+            env.expect('SELECT', 1).true()
+            env.expect('JSON.SCHEMA.LIST').equal([])
+        finally:
+            env.expect('SELECT', 0).true()
