@@ -935,8 +935,8 @@ fn repeated_aliases_share_nodes_but_keep_local_parent_rules() {
 }
 
 #[test]
-fn many_references_compile_one_shared_subtree() {
-    let fields: serde_json::Map<_, _> = (0..256)
+fn at_ref_limit_references_still_share_one_subtree() {
+    let fields: serde_json::Map<_, _> = (0..128)
         .map(|i| (i.to_string(), json!({"$ref":"#/$defs/user"})))
         .collect();
     let schema = compile(json!({
@@ -944,6 +944,20 @@ fn many_references_compile_one_shared_subtree() {
         "properties":fields
     }));
     assert_eq!(schema.nodes.len(), 3);
+}
+
+#[test]
+fn rejects_ref_chain_over_limit_before_compilation() {
+    let mut defs = json!({"128":true});
+    for i in 0..128 {
+        defs[i.to_string()] = json!({"type":"object","$ref":format!("#/$defs/{}", i + 1)});
+    }
+    let schema = json!({"$defs":defs,"$ref":"#/$defs/0"});
+    assert!(matches!(
+        Schema::compile(schema.to_string().as_bytes()),
+        Err(DefinitionError::Invalid { path, reason })
+            if path == "/$ref" && reason.contains("128")
+    ));
 }
 
 #[test]

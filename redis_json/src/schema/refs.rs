@@ -13,6 +13,7 @@ use super::{
 use jsonschema::{uri, Registry};
 use std::ptr::from_ref;
 
+const MAX_SCHEMA_REFS: usize = 128;
 const BASE: &str = "urn:redisjson:schema";
 pub(super) type Lookup<'a> = dyn Fn(&Value) -> Option<&'a Value> + 'a;
 
@@ -213,6 +214,12 @@ fn check_keywords(
                 };
                 if !uri.starts_with('#') {
                     return Err(DefinitionError::UnsupportedKeyword(path.join("$ref")));
+                }
+                if sources.len() >= MAX_SCHEMA_REFS {
+                    return Err(invalid(
+                        &path,
+                        &format!("schema exceeds the limit of {MAX_SCHEMA_REFS} $ref keywords"),
+                    ));
                 }
                 sources.push(path.clone());
                 // Compiling a child or an isolated conditional changes its base URI.
