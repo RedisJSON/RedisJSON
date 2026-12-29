@@ -8,17 +8,36 @@
  */
 
 use super::{DefinitionError, Schema};
-use std::collections::HashMap;
+use radix_trie::Trie;
+use std::{collections::HashMap, sync::Arc};
 
 #[derive(Default)]
 pub(crate) struct SchemaRegistry {
-    databases: HashMap<i32, HashMap<Box<str>, SchemaEntry>>,
+    databases: HashMap<i32, Database>,
+}
+
+#[derive(Default)]
+struct Database {
+    schemas: HashMap<Arc<str>, SchemaEntry>,
+    prefixes: PrefixIndex,
+}
+
+type PrefixIndex = Trie<Vec<u8>, Vec<IndexedBinding>>;
+
+struct IndexedBinding {
+    schema: Arc<NamedSchema>,
+    policy: ValidationPolicy,
+}
+
+pub(crate) struct NamedSchema {
+    pub(crate) name: Arc<str>,
+    pub(crate) compiled: Schema,
 }
 
 pub(crate) struct SchemaEntry {
     /// Keep the original JSON so the compiled schema can be rebuilt on load.
     pub(crate) definition: Box<[u8]>,
-    pub(crate) compiled: Schema,
+    pub(crate) schema: Arc<NamedSchema>,
     pub(crate) bindings: Vec<PrefixBinding>,
 }
 
@@ -42,7 +61,7 @@ pub(crate) enum RegistryError {
 }
 
 impl SchemaEntry {
-    fn bind(&mut self, prefix: &[u8], policy: ValidationPolicy) {
+    fn bind(&mut self, prefixes: &mut PrefixIndex, prefix: &[u8], policy: ValidationPolicy) {
         if let Some(binding) = self
             .bindings
             .iter_mut()
@@ -55,10 +74,57 @@ impl SchemaEntry {
                 policy,
             });
         }
+
+        let schema = &self.schema;
+        let binding = IndexedBinding {
+            schema: Arc::clone(schema),
+            policy,
+        };
+        if let Some(matches) = prefixes.get_mut(prefix) {
+            if let Some(existing) = matches.iter_mut().find(|b| Arc::ptr_eq(&b.schema, schema)) {
+                existing.policy = policy;
+            } else {
+                matches.push(binding);
+            }
+        } else {
+            prefixes.insert(prefix.to_vec(), vec![binding]);
+        }
+    }
+}
+
+impl Database {
+    fn remove_binding(&mut self, name: &str, prefix: &[u8]) {
+        if let Some(matches) = self.prefixes.get_mut(prefix) {
+            matches.retain(|b| b.schema.name.as_ref() != name);
+            if matches.is_empty() {
+                self.prefixes.remove(prefix);
+            }
+        }
     }
 }
 
 impl SchemaRegistry {
+    /// Yield each matching binding, shortest prefix first. Overlapping bindings
+    /// on the same schema may have different policies.
+    pub(crate) fn matching_schemas<'a>(
+        &'a self,
+        db: i32,
+        key: &'a [u8],
+    ) -> impl Iterator<Item = (&'a str, &'a Schema, ValidationPolicy)> + 'a {
+        self.databases
+            .get(&db)
+            .into_iter()
+            .flat_map(move |database| database.prefixes.get_all_ancestor_values_bytes(key))
+            .flatten()
+            .map(|binding| {
+                (
+                    binding.schema.name.as_ref(),
+                    &binding.schema.compiled,
+                    binding.policy,
+                )
+            })
+    }
+
     /// Compile before publishing. For repeated prefixes the last policy wins.
     pub(crate) fn create(
         &mut self,
@@ -72,44 +138,45 @@ impl SchemaRegistry {
         }
 
         let compiled = Schema::compile(definition).map_err(RegistryError::Definition)?;
+        let name: Arc<str> = name.into();
         let mut entry = SchemaEntry {
             definition: definition.into(),
-            compiled,
+            schema: Arc::new(NamedSchema {
+                name: Arc::clone(&name),
+                compiled,
+            }),
             bindings: Vec::with_capacity(bindings.len()),
         };
+        let database = self.databases.entry(db).or_default();
         for &(prefix, policy) in bindings {
-            entry.bind(prefix, policy);
+            entry.bind(&mut database.prefixes, prefix, policy);
         }
-        self.databases
-            .entry(db)
-            .or_default()
-            .insert(name.into(), entry);
+        database.schemas.insert(name, entry);
         Ok(())
     }
 
     pub(crate) fn get(&self, db: i32, name: &str) -> Option<&SchemaEntry> {
-        self.databases.get(&db)?.get(name)
-    }
-
-    fn get_mut(&mut self, db: i32, name: &str) -> Result<&mut SchemaEntry, RegistryError> {
-        self.databases
-            .get_mut(&db)
-            .and_then(|schemas| schemas.get_mut(name))
-            .ok_or(RegistryError::NotFound)
+        self.databases.get(&db)?.schemas.get(name)
     }
 
     pub(crate) fn list(&self, db: i32) -> impl Iterator<Item = &str> {
         self.databases
             .get(&db)
             .into_iter()
-            .flat_map(|schemas| schemas.keys().map(Box::as_ref))
+            .flat_map(|database| database.schemas.keys().map(Arc::as_ref))
     }
 
     /// Deleting a schema also drops its prefix bindings.
     pub(crate) fn delete(&mut self, db: i32, name: &str) -> Result<(), RegistryError> {
-        let schemas = self.databases.get_mut(&db).ok_or(RegistryError::NotFound)?;
-        schemas.remove(name).ok_or(RegistryError::NotFound)?;
-        if schemas.is_empty() {
+        let database = self.databases.get_mut(&db).ok_or(RegistryError::NotFound)?;
+        let entry = database
+            .schemas
+            .remove(name)
+            .ok_or(RegistryError::NotFound)?;
+        for binding in entry.bindings {
+            database.remove_binding(name, &binding.prefix);
+        }
+        if database.schemas.is_empty() {
             self.databases.remove(&db);
         }
         Ok(())
@@ -122,7 +189,12 @@ impl SchemaRegistry {
         prefix: &[u8],
         policy: ValidationPolicy,
     ) -> Result<(), RegistryError> {
-        self.get_mut(db, name)?.bind(prefix, policy);
+        let database = self.databases.get_mut(&db).ok_or(RegistryError::NotFound)?;
+        database
+            .schemas
+            .get_mut(name)
+            .ok_or(RegistryError::NotFound)?
+            .bind(&mut database.prefixes, prefix, policy);
         Ok(())
     }
 
@@ -133,11 +205,17 @@ impl SchemaRegistry {
         name: &str,
         prefix: &[u8],
     ) -> Result<bool, RegistryError> {
-        let bindings = &mut self.get_mut(db, name)?.bindings;
+        let database = self.databases.get_mut(&db).ok_or(RegistryError::NotFound)?;
+        let bindings = &mut database
+            .schemas
+            .get_mut(name)
+            .ok_or(RegistryError::NotFound)?
+            .bindings;
         let Some(index) = bindings.iter().position(|b| b.prefix.as_ref() == prefix) else {
             return Ok(false);
         };
         bindings.swap_remove(index);
+        database.remove_binding(name, prefix);
         Ok(true)
     }
 }
@@ -164,8 +242,12 @@ mod tests {
         let first = registry.get(0, "account").unwrap();
         let second = registry.get(1, "account").unwrap();
         assert_eq!(&*first.definition, b"true");
-        assert!(first.compiled.validate(&ijson::IValue::NULL).is_ok());
-        assert!(second.compiled.validate(&ijson::IValue::NULL).is_err());
+        assert!(first.schema.compiled.validate(&ijson::IValue::NULL).is_ok());
+        assert!(second
+            .schema
+            .compiled
+            .validate(&ijson::IValue::NULL)
+            .is_err());
         assert_eq!(&*first.bindings[0].prefix, b"user:");
         assert_eq!(first.bindings[0].policy, ModifiedOnly);
         assert_eq!(first.bindings[1].policy, Always);
@@ -239,5 +321,84 @@ mod tests {
         let entry = registry.get(0, "account").unwrap();
         assert_eq!(entry.bindings.len(), 1);
         assert_eq!(&*entry.bindings[0].prefix, b"user:\xff");
+    }
+
+    #[test]
+    fn overlapping_prefixes_keep_each_policy_and_share_the_validator() {
+        let mut registry = SchemaRegistry::default();
+        registry
+            .create(
+                0,
+                "account",
+                b"true",
+                &[(b"user:", ModifiedOnly), (b"user:premium:", Always)],
+            )
+            .unwrap();
+        registry
+            .create(0, "other", b"false", &[(b"user:premium:extra", Always)])
+            .unwrap();
+        let mut matches = registry.matching_schemas(0, b"user:premium:42");
+        let (name, first, policy) = matches.next().unwrap();
+        assert_eq!((name, policy), ("account", ModifiedOnly));
+        let (name, second, policy) = matches.next().unwrap();
+        assert_eq!((name, policy), ("account", Always));
+        assert!(std::ptr::eq(first, second));
+        assert!(matches.next().is_none());
+        assert_eq!(registry.matching_schemas(0, b"user:prem").count(), 1);
+        assert_eq!(registry.matching_schemas(0, b"order:42").count(), 0);
+    }
+
+    #[test]
+    fn shared_prefix_tracks_policy_changes_unbind_delete_and_recreate() {
+        let mut registry = SchemaRegistry::default();
+        registry
+            .create(0, "a", b"true", &[(b"x", Always), (b"x", ModifiedOnly)])
+            .unwrap();
+        registry.create(0, "b", b"true", &[]).unwrap();
+        registry.bind(0, "b", b"x", Always).unwrap();
+        assert!(registry
+            .matching_schemas(0, b"x")
+            .map(|(n, _, p)| (n, p))
+            .eq([("a", ModifiedOnly), ("b", Always)]));
+        registry.bind(0, "a", b"x", Always).unwrap();
+        registry.unbind(0, "b", b"x").unwrap();
+        assert!(registry
+            .matching_schemas(0, b"xy")
+            .map(|(n, _, p)| (n, p))
+            .eq([("a", Always)]));
+        registry.bind(0, "b", b"x", ModifiedOnly).unwrap();
+        registry.bind(0, "a", b"xy", Always).unwrap();
+        registry.delete(0, "a").unwrap();
+        registry.create(0, "a", b"false", &[]).unwrap();
+        assert!(registry
+            .matching_schemas(0, b"xyz")
+            .map(|(n, _, p)| (n, p))
+            .eq([("b", ModifiedOnly)]));
+        registry.unbind(0, "b", b"x").unwrap();
+        assert!(registry.databases[&0]
+            .prefixes
+            .get(b"x".as_slice())
+            .is_none());
+        assert_eq!(registry.matching_schemas(0, b"xyz").count(), 0);
+    }
+
+    #[test]
+    fn binary_and_empty_prefixes_are_isolated_by_database() {
+        let mut registry = SchemaRegistry::default();
+        registry
+            .create(0, "a", b"true", &[(b"", Always), (b"\0\xff", ModifiedOnly)])
+            .unwrap();
+        registry
+            .create(1, "a", b"false", &[(b"\0\xff", Always)])
+            .unwrap();
+        assert_eq!(registry.matching_schemas(0, b"").count(), 1);
+        assert_eq!(registry.matching_schemas(0, b"\0\xff1").count(), 2);
+        assert_eq!(registry.matching_schemas(1, b"\0").count(), 0);
+        assert_eq!(registry.matching_schemas(2, b"\0\xff1").count(), 0);
+        registry.delete(0, "a").unwrap();
+        assert_eq!(registry.matching_schemas(0, b"\0\xff1").count(), 0);
+        let (_, schema, policy) = registry.matching_schemas(1, b"\0\xff1").next().unwrap();
+        assert_eq!(policy, Always);
+        assert!(schema.validate(&ijson::IValue::NULL).is_err());
     }
 }
