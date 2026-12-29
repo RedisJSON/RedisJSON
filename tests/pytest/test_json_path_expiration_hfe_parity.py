@@ -2,20 +2,23 @@
 
 The feature aims to behave like hash field expiration, so wherever a hash equivalent exists these
 tests run it next to the JSON command and expect the same result. They cover the examples in the
-feature spec, atomic slot migration, and nested documents, which hashes do not have and which are
-checked against a small model instead.
+feature spec, commands on expired members, transactions, atomic slot migration, failover, and nested
+documents, which hashes do not have and which are checked against a small model instead.
 """
 
 import json
 import random
 from time import sleep, time
 
+from redis.exceptions import ResponseError
 from RLTest import Env
 
 from common import TimeLimit
 
 
 FUTURE = 4102444800000
+# Expired members are removed only when a command touches their key.
+LAZY_ONLY = 'json-active-expire-time-percent 0'
 
 
 def _env(**kwargs):
@@ -489,3 +492,361 @@ def test_random_nested_deadlines_match_model():
             env.expect('DEBUG', 'LOADAOF').ok()
             if not check(primary, model, 'AOF reload', history):
                 return
+
+
+# --- Members that are due but not removed yet ---------------------------------------------------
+
+
+# Every member of this document falls due except `keep`.
+DUE_MEMBERS = {'s': 'text', 'a': [1, 2], 'num': 5, 'b': True, 'o': {'x': 1}}
+READS = [
+    ('JSON.GET', '$'), ('JSON.GET', '.'), ('JSON.GET', '$.s', '$.keep'), ('JSON.GET', '$.*'), ('JSON.GET', '$..x'),
+    ('JSON.GET', '.s'), ('JSON.TYPE', '$.s'), ('JSON.TYPE', '.s'), ('JSON.TYPE', '$.*'),
+    ('JSON.STRLEN', '$.s'), ('JSON.STRLEN', '.s'), ('JSON.ARRLEN', '$.a'), ('JSON.ARRLEN', '.a'),
+    ('JSON.ARRINDEX', '$.a', '2'), ('JSON.ARRINDEX', '.a', '2'), ('JSON.OBJKEYS', '$'), ('JSON.OBJKEYS', '$.o'),
+    ('JSON.OBJLEN', '$.o'), ('JSON.RESP', '$'), ('JSON.RESP', '.s'), ('JSON.COUNT', '$.*'), ('JSON.PATH', '$.*'),
+]
+WRITES = [
+    ('JSON.SET', '$.num', '7', 'XX'), ('JSON.SET', '$.num', '7', 'NX'), ('JSON.SET', '$.o.x', '7'),
+    ('JSON.NUMINCRBY', '$.num', '1'), ('JSON.NUMINCRBY', '.num', '1'), ('JSON.NUMMULTBY', '$.num', '2'),
+    ('JSON.NUMPOWBY', '$.num', '2'), ('JSON.STRAPPEND', '$.s', '"!"'), ('JSON.STRAPPEND', '.s', '"!"'),
+    ('JSON.TOGGLE', '$.b'), ('JSON.TOGGLE', '.b'), ('JSON.ARRAPPEND', '$.a', '3'), ('JSON.ARRINSERT', '$.a', 0, '3'),
+    ('JSON.ARRPOP', '$.a'), ('JSON.ARRTRIM', '$.a', 0, 0), ('JSON.CLEAR', '$.o'), ('JSON.CLEAR', '$.*'),
+    ('JSON.MERGE', '$.o', '{"y":2}'), ('JSON.MERGE', '$', '{"o":{"y":2}}'), ('JSON.DEL', '$.o'), ('JSON.FORGET', '$.*'),
+]
+
+
+def _reply(connection, key, command):
+    try:
+        reply = connection.execute_command(command[0], key, *command[1:])
+    except ResponseError as error:
+        return f'error: {error}'.replace(key, 'KEY')
+    # A JSON.GET of several paths returns them in no fixed order.
+    return json.loads(reply) if command[0] == 'JSON.GET' and reply else reply
+
+
+def _prepare_due_and_twin(env, connection, commands):
+    """One document per command whose members are due, and a twin that never had those members."""
+    names = [f'"{name}"' for name in DUE_MEMBERS]
+    for i in range(len(commands)):
+        connection.execute_command('JSON.SET', f'twin:{i}', '$', '{"keep":1}')
+        connection.execute_command('JSON.SET', f'due:{i}', '$', json.dumps({**DUE_MEMBERS, 'keep': 1}))
+        reply = connection.execute_command('JSON.PEXPIRE', f'due:{i}', 20, 'PATHS', len(names),
+                                           *[f'$[{name}]' for name in names])
+        env.assertEqual(reply, [1] * len(names))
+    sleep(0.1)
+
+
+def test_single_key_commands_treat_due_members_as_missing():
+    env = _env(moduleArgs=LAZY_ONLY)
+    connection = env.getClusterConnectionIfNeeded()
+    commands = READS + WRITES
+    _prepare_due_and_twin(env, connection, commands)
+    for i, command in enumerate(commands):
+        env.assertEqual(_reply(connection, f'due:{i}', command), _reply(connection, f'twin:{i}', command),
+                        message=command)
+        env.assertEqual(connection.execute_command('JSON.GET', f'due:{i}'),
+                        connection.execute_command('JSON.GET', f'twin:{i}'), message=f'after {command}')
+
+
+def test_replica_reads_treat_due_members_as_missing():
+    env = _env(moduleArgs=LAZY_ONLY)
+    if not env.useSlaves or env.isCluster():
+        env.skip()
+    replica = env.getSlaveConnection()
+    # The length counts hidden members, like HLEN.
+    reads = [command for command in READS if command[0] != 'JSON.OBJLEN']
+    _prepare_due_and_twin(env, env.getConnection(), reads)
+    env.expect('WAIT', 1, 30000).equal(1)
+    for i, command in enumerate(reads):
+        # All members are still stored, so the replica hides them by itself.
+        env.assertEqual(replica.execute_command('JSON.OBJLEN', f'due:{i}', '.'), len(DUE_MEMBERS) + 1)
+        env.assertEqual(_reply(replica, f'due:{i}', command), _reply(replica, f'twin:{i}', command), message=command)
+
+
+# --- Transactions, functions, client-side caching and key TTL -----------------------------------
+
+
+def _set_pair(connection, ttl=None):
+    """The same two members in a document and in a hash. `ttl` is for the member `a`, in ms."""
+    connection.delete('{p}j', '{p}h')
+    connection.execute_command('JSON.SET', '{p}j', '$', '{"a":1,"keep":1}')
+    connection.execute_command('HSET', '{p}h', 'a', 1, 'keep', 1)
+    if ttl is not None:
+        connection.execute_command('JSON.PEXPIRE', '{p}j', ttl, 'PATHS', 1, '$.a')
+        connection.execute_command('HPEXPIRE', '{p}h', ttl, 'FIELDS', 1, 'a')
+
+
+def _wait_until_removed(connection):
+    """Waits for the background removal of `a`, with commands that do not remove it themselves."""
+    def stored_sizes():
+        return [connection.debug_object(key)['serializedlength'] for key in ('{p}j', '{p}h')]
+
+    before = stored_sizes()
+    with TimeLimit(30):
+        while any(now == then for now, then in zip(stored_sizes(), before)):
+            sleep(0.01)
+
+
+def test_watch_sees_member_expiry_like_hash():
+    env = _env()
+    if env.isCluster():
+        env.skip()
+    connection = env.getConnection()
+    changes = {
+        'background expiry': (1000, lambda: _wait_until_removed(connection)),
+        'new deadline': (None, lambda: (connection.execute_command('JSON.EXPIRE', '{p}j', 100, 'PATHS', 1, '$.a'),
+                                        connection.execute_command('HEXPIRE', '{p}h', 100, 'FIELDS', 1, 'a'))),
+        'persist': (FUTURE // 1000, lambda: (connection.execute_command('JSON.PERSIST', '{p}j', 'PATHS', 1, '$.a'),
+                                             connection.execute_command('HPERSIST', '{p}h', 'FIELDS', 1, 'a'))),
+        'nothing': (None, lambda: None),
+    }
+    for name, (ttl, change) in changes.items():
+        _set_pair(connection, ttl)
+        replies = {}
+        with connection.client() as on_json, connection.client() as on_hash:
+            for key, client in (('{p}j', on_json), ('{p}h', on_hash)):
+                client.execute_command('WATCH', key)
+            change()
+            for key, client in (('{p}j', on_json), ('{p}h', on_hash)):
+                client.execute_command('MULTI')
+                client.execute_command('ECHO', 'ran')
+                replies[key] = client.execute_command('EXEC')
+        env.assertEqual(replies['{p}j'], replies['{p}h'], message=name)
+        env.assertEqual(replies['{p}j'], ['ran'] if name == 'nothing' else None, message=name)
+
+
+def test_transaction_keeps_one_view_of_a_member_like_hash():
+    env = _env(moduleArgs=LAZY_ONLY)
+    if env.isCluster():
+        env.skip()
+    connection = env.getConnection()
+
+    def read_twice(pause):
+        with connection.client() as client:
+            client.execute_command('MULTI')
+            for step in range(2):
+                client.execute_command('JSON.GET', '{p}j', '$.a')
+                client.execute_command('HGET', '{p}h', 'a')
+                if step == 0:
+                    client.execute_command('DEBUG', 'SLEEP', pause)
+            first_json, first_hash, _, second_json, second_hash = client.execute_command('EXEC')
+        return (first_json, second_json), (first_hash, second_hash)
+
+    # The deadline passes between the two reads. Both see the time at which EXEC started.
+    _set_pair(connection, 1000)
+    env.assertEqual(read_twice(1.2), (('[1]', '[1]'), ('1', '1')))
+    env.assertEqual(read_twice(0), (('[]', '[]'), (None, None)))
+
+
+def test_functions_hide_due_members_like_hash():
+    env = _env(moduleArgs=LAZY_ONLY)
+    if env.isCluster():
+        env.skip()
+    connection = env.getConnection()
+    connection.execute_command('FUNCTION', 'LOAD', 'REPLACE', """#!lua name=jpe
+        local function read(keys)
+            return {redis.call('JSON.GET', keys[1], '$.a'), redis.call('HGET', keys[2], 'a'),
+                    redis.call('JSON.TTL', keys[1], 'PATHS', 1, '$.a')[1],
+                    redis.call('HTTL', keys[2], 'FIELDS', 1, 'a')[1]}
+        end
+        redis.register_function{function_name='jpe_read', callback=read, flags={'no-writes'}}
+    """)
+    for call in ('FCALL', 'FCALL_RO'):
+        _set_pair(connection)
+        env.assertEqual(connection.execute_command(call, 'jpe_read', 2, '{p}j', '{p}h'), ['[1]', '1', -1, -1],
+                        message=call)
+        _set_pair(connection, 20)
+        sleep(0.1)
+        env.assertEqual(connection.execute_command(call, 'jpe_read', 2, '{p}j', '{p}h'), ['[]', None, -2, -2],
+                        message=call)
+
+
+def test_client_tracking_reports_member_expiry_like_hash():
+    env = _env()
+    if env.isCluster():
+        env.skip()
+    connection = env.getConnection()
+    _set_pair(connection, 1000)
+    invalidations = connection.pubsub(ignore_subscribe_messages=True)
+    invalidations.subscribe('__redis__:invalidate')
+    invalidations.get_message(timeout=1)
+    listener, = connection.client_list(_type='pubsub')
+    with connection.client() as reader:
+        reader.execute_command('CLIENT', 'TRACKING', 'ON', 'REDIRECT', listener['id'])
+        # Only the member that stays is read: the client caches the key.
+        env.assertEqual(reader.execute_command('JSON.GET', '{p}j', '$.keep'), '[1]')
+        env.assertEqual(reader.execute_command('HGET', '{p}h', 'keep'), '1')
+        reported = []
+        with TimeLimit(30):
+            while len(reported) < 2:
+                message = invalidations.get_message(timeout=0.1)
+                if message:
+                    reported += message['data']
+        env.assertEqual(sorted(reported), ['{p}h', '{p}j'])
+        reader.execute_command('CLIENT', 'TRACKING', 'OFF')
+    invalidations.close()
+
+
+def test_key_ttl_and_member_ttl_are_independent_like_hash():
+    env = _env()
+    connection = env.getClusterConnectionIfNeeded()
+
+    def both(command, *args):
+        return [connection.execute_command(command, key, *args) for key in ('{p}j', '{p}h')]
+
+    def member_ttls():
+        return [connection.execute_command('JSON.PEXPIRETIME', '{p}j', 'PATHS', 1, '$.a'),
+                connection.execute_command('HPEXPIRETIME', '{p}h', 'FIELDS', 1, 'a')]
+
+    # The member expires first. The key keeps its TTL.
+    _set_pair(connection, 50)
+    both('PEXPIREAT', FUTURE)
+    sleep(0.1)
+    env.assertEqual(connection.execute_command('JSON.GET', '{p}j'), '{"keep":1}')
+    env.assertEqual(connection.execute_command('HGETALL', '{p}h'), {'keep': '1'})
+    env.assertEqual(both('PEXPIRETIME'), [FUTURE, FUTURE])
+
+    # Cancelling one leaves the other.
+    _set_pair(connection)
+    connection.execute_command('JSON.PEXPIREAT', '{p}j', FUTURE + 1, 'PATHS', 1, '$.a')
+    connection.execute_command('HPEXPIREAT', '{p}h', FUTURE + 1, 'FIELDS', 1, 'a')
+    both('PEXPIREAT', FUTURE)
+    env.assertEqual(member_ttls(), [[FUTURE + 1], [FUTURE + 1]])
+    env.assertEqual([int(reply) for reply in both('PERSIST')], [1, 1])
+    env.assertEqual(member_ttls(), [[FUTURE + 1], [FUTURE + 1]])
+    both('PEXPIREAT', FUTURE)
+    connection.execute_command('JSON.PERSIST', '{p}j', 'PATHS', 1, '$.a')
+    connection.execute_command('HPERSIST', '{p}h', 'FIELDS', 1, 'a')
+    env.assertEqual(both('PEXPIRETIME'), [FUTURE, FUTURE])
+
+    # The key expires first. A new key with the same name starts without member deadlines.
+    connection.execute_command('JSON.PEXPIREAT', '{p}j', FUTURE + 1, 'PATHS', 1, '$.a')
+    connection.execute_command('HPEXPIREAT', '{p}h', FUTURE + 1, 'FIELDS', 1, 'a')
+    both('PEXPIRE', 20)
+    sleep(0.1)
+    env.assertEqual([connection.exists(key) for key in ('{p}j', '{p}h')], [0, 0])
+    connection.execute_command('JSON.SET', '{p}j', '$', '{"a":1,"keep":1}')
+    connection.execute_command('HSET', '{p}h', 'a', 1, 'keep', 1)
+    env.assertEqual(member_ttls(), [[-1], [-1]])
+
+
+# --- Unusual member names -----------------------------------------------------------------------
+
+
+# A replica receives an expiry as JSON.DEL with the member's path, so each name must survive quoting.
+UNUSUAL_NAMES = ['', ' ', '$', '*', '.', '..a', '0', '-1', "'", '"', '\\', "\\'", '\\\\', "a']['b", 'a"]["b',
+                 '[?(@.a)]', 'line\nbreak', 'tab\t', '\x01', 'é', 'e\u0301', '😀', '\\u0041', 'x' * 5000]
+
+
+def _quoted_path(path):
+    return '$' + ''.join('["%s"]' % name.replace('\\', '\\\\').replace('"', '\\"') for name in path)
+
+
+def test_expiry_of_unusual_names_deletes_only_that_member():
+    env = _env()
+    primary = env.getClusterConnectionIfNeeded()
+    replica = env.getSlaveConnection() if env.useSlaves and not env.isCluster() else None
+    # One document holds every name, so deleting the wrong member shows. The nested copies check
+    # that every segment is quoted, not only the last.
+    holders = [('n',), ("it's", '"quoted"', '\\')]
+    document = {'n': dict.fromkeys(UNUSUAL_NAMES, 1), "it's": {'"quoted"': {'\\': dict.fromkeys(UNUSUAL_NAMES, 1)}}}
+    env.expect('JSON.SET', 'doc', '$', json.dumps(document)).ok()
+    for i, name in enumerate(UNUSUAL_NAMES):
+        for holder in holders:
+            path = _quoted_path(holder + (name,))
+            # Both ways to delete: at once for a deadline in the past, otherwise when it expires.
+            past = i % 2
+            command = 'JSON.PEXPIREAT' if past else 'JSON.PEXPIRE'
+            env.expect(command, 'doc', 1, 'PATHS', 1, path).equal([2 if past else 1])
+            node = document
+            for segment in holder:
+                node = node[segment]
+            del node[name]
+        sleep(0.01)
+        env.assertEqual(json.loads(primary.execute_command('JSON.GET', 'doc')), document, message=repr(name[:20]))
+        if replica:
+            env.assertEqual(primary.execute_command('WAIT', 1, 30000), 1)
+            env.assertEqual(json.loads(replica.execute_command('JSON.GET', 'doc')), document, message=repr(name[:20]))
+            # The length counts what is stored, so the member is deleted there and not only hidden.
+            for holder in holders:
+                env.assertEqual(replica.execute_command('JSON.OBJLEN', 'doc', _quoted_path(holder)),
+                                [len(UNUSUAL_NAMES) - i - 1], message=repr(name[:20]))
+    if env.useAof and not env.isCluster():
+        env.expect('DEBUG', 'LOADAOF').ok()
+        env.assertEqual(json.loads(primary.execute_command('JSON.GET', 'doc')), document)
+
+
+# --- Failover -----------------------------------------------------------------------------------
+
+
+FAILOVER_PAIRS = 200
+
+
+def _wait_for_failover(connection):
+    with TimeLimit(30):
+        while connection.info('replication')['master_failover_state'] != 'no-failover':
+            sleep(0.01)
+
+
+def _wait_for_link(replica):
+    with TimeLimit(30):
+        while replica.info('replication').get('master_link_status') != 'up':
+            sleep(0.01)
+
+
+def test_members_falling_due_during_failover_expire_like_hash():
+    env = _env()
+    if not env.useSlaves or env.isCluster():
+        env.skip()
+    old, new = env.getConnection(), env.getSlaveConnection()
+    env.expect('SET', 'synced', 1).equal(True)
+    env.expect('WAIT', 1, 30000).equal(1)
+    # A third falls due before, during and after the failover, a third keeps its deadline, and the
+    # last third holds one member, so its expiry removes the key.
+    start = _now_ms()
+    with old.pipeline(transaction=False) as pipe:
+        for i in range(FAILOVER_PAIRS):
+            single = i % 3 == 2
+            deadline = FUTURE + i if i % 3 == 1 else start + 500 + i * 20
+            pipe.execute_command('JSON.SET', f'j:{i}', '$', '{"n":1}' if single else '{"n":1,"keep":1}')
+            pipe.execute_command('HSET', f'h:{i}', 'n', 1, *([] if single else ['keep', 1]))
+            pipe.execute_command('JSON.PEXPIREAT', f'j:{i}', deadline, 'PATHS', 1, '$.n')
+            pipe.execute_command('HPEXPIREAT', f'h:{i}', deadline, 'FIELDS', 1, 'n')
+        pipe.execute()
+    last_deadline = start + 500 + FAILOVER_PAIRS * 20
+    sleep(max(0, start + 1000 - _now_ms()) / 1000)
+    try:
+        old.execute_command('FAILOVER')
+        _wait_for_failover(old)
+        _wait_for_link(old)
+        env.assertEqual(new.info('replication')['role'], 'master')
+        env.assertLess(_now_ms(), last_deadline, message='the failover took too long for any member to outlast it')
+
+        # Nothing reads the members, so the new primary must have scheduled the deadlines it received as a replica.
+        singles = [f'{kind}:{i}' for i in range(2, FAILOVER_PAIRS, 3) for kind in 'jh']
+        with TimeLimit(60):
+            while new.exists(*singles):
+                sleep(0.05)
+        env.assertEqual(new.execute_command('WAIT', 1, 30000), 1)
+        for name, connection in (('new primary', new), ('old primary', old)):
+            for i in range(FAILOVER_PAIRS):
+                document = connection.execute_command('JSON.GET', f'j:{i}')
+                fields = connection.execute_command('HGETALL', f'h:{i}')
+                expected = [{'keep': 1}, {'n': 1, 'keep': 1}, None][i % 3]
+                env.assertEqual(json.loads(document) if document else None, expected, message=f'{name} j:{i}')
+                env.assertEqual({field: int(value) for field, value in fields.items()}, expected or {},
+                                message=f'{name} h:{i}')
+                env.assertEqual(connection.execute_command('JSON.PEXPIRETIME', f'j:{i}', 'PATHS', 1, '$.n'),
+                                connection.execute_command('HPEXPIRETIME', f'h:{i}', 'FIELDS', 1, 'n') or [-2],
+                                message=f'{name} {i}')
+                if expected:
+                    # On the old primary, now a replica, the length counts what is stored.
+                    env.assertEqual(connection.execute_command('JSON.OBJLEN', f'j:{i}', '.'), len(expected),
+                                    message=f'{name} j:{i}')
+    finally:
+        if new.info('replication')['role'] == 'master':
+            _wait_for_link(old)
+            new.execute_command('FAILOVER')
+            _wait_for_failover(new)
+            _wait_for_link(new)
