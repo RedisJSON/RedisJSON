@@ -18,17 +18,20 @@ use jsonschema::{
 };
 use serde_json::{Number, Value};
 
-// The validator also needs temporary string nodes for property names.
-pub(crate) trait SchemaValue: SelectValue + for<'s> From<&'s str> + 'static {}
-impl<V: SelectValue + for<'s> From<&'s str> + 'static> SchemaValue for V {}
+pub(crate) trait SchemaValue: SelectValue + 'static {}
+impl<V: SelectValue + 'static> SchemaValue for V {}
 
 pub(super) struct Model<V>(std::marker::PhantomData<fn() -> V>);
 
 // Packed arrays yield owned numbers. All containers and strings borrow the document.
 #[derive(Clone)]
-pub(super) struct NodeRef<'a, V: SelectValue>(ValueRef<'a, V>, Option<Edit<'a, V>>);
+pub(super) enum NodeRef<'a, V: SelectValue> {
+    Value(ValueRef<'a, V>, Option<Edit<'a, V>>),
+    // The validator can inspect a property name without creating a backend value.
+    PropertyName(&'a str),
+}
 
-struct Edit<'a, V> {
+pub(super) struct Edit<'a, V> {
     path: &'a [PTrackerElement],
     change: Change,
     value: Option<&'a V>,
@@ -63,40 +66,51 @@ impl<'a, V: SchemaValue> ObjectRef<'a, V> {
                     return if rest.is_empty() {
                         edit.value.map(view)
                     } else {
-                        Some(NodeRef(original, Some(Edit { path: rest, ..edit })))
+                        Some(NodeRef::Value(original, Some(Edit { path: rest, ..edit })))
                     };
                 }
             }
         }
-        Some(NodeRef(original, None))
+        Some(NodeRef::Value(original, None))
     }
 }
 
 pub(super) fn view<V: SchemaValue>(v: &V) -> NodeRef<'_, V> {
-    NodeRef(ValueRef::Borrowed(v), None)
+    NodeRef::Value(ValueRef::Borrowed(v), None)
 }
 
 impl<'a, V: SchemaValue> NodeRef<'a, V> {
+    fn value(&self) -> Option<&V> {
+        match self {
+            Self::Value(v, _) => Some(v),
+            Self::PropertyName(_) => None,
+        }
+    }
+
     pub(super) fn with_edit(
         mut self,
         path: &'a [PTrackerElement],
         change: Change,
         value: Option<&'a V>,
     ) -> Self {
-        self.1 = Some(Edit {
-            path,
-            change,
-            value,
-        });
+        if let Self::Value(_, edit) = &mut self {
+            *edit = Some(Edit {
+                path,
+                change,
+                value,
+            });
+        }
         self
     }
 
     pub(super) fn child(&self, step: &PTrackerElement) -> Option<Self> {
         match step {
             PTrackerElement::Key(name) => self.as_object()?.get(name),
-            PTrackerElement::Index(index) => {
-                self.as_array()?.0.get_index(*index).map(|v| Self(v, None))
-            }
+            PTrackerElement::Index(index) => self
+                .as_array()?
+                .0
+                .get_index(*index)
+                .map(|v| Self::Value(v, None)),
         }
     }
 }
@@ -104,15 +118,14 @@ impl<'a, V: SchemaValue> NodeRef<'a, V> {
 impl<V: SchemaValue> Json for Model<V> {
     type Node<'a> = NodeRef<'a, V>;
     type PreparedKey = String;
-    type StringBuffer = V;
+    type StringBuffer = ();
     const ACYCLIC: bool = true;
     fn prepare_key(k: &str) -> String {
         k.to_owned()
     }
 
-    fn with_string_node<T>(b: &mut V, s: &str, f: impl FnOnce(NodeRef<'_, V>) -> T) -> T {
-        *b = V::from(s);
-        f(view(b))
+    fn with_string_node<T>(_: &mut (), s: &str, f: impl FnOnce(NodeRef<'_, V>) -> T) -> T {
+        f(NodeRef::PropertyName(s))
     }
 }
 
@@ -121,32 +134,36 @@ impl<'a, V: SchemaValue> Node<'a, Model<V>> for NodeRef<'a, V> {
     type Array = ArrayRef<'a, V>;
     type Number = Number;
     fn as_object(&self) -> Option<Self::Object> {
-        match self.0 {
-            ValueRef::Borrowed(v) if v.get_type() == Kind::Object => Some(ObjectRef(v, self.1)),
+        match self {
+            Self::Value(ValueRef::Borrowed(v), edit) if v.get_type() == Kind::Object => {
+                Some(ObjectRef(v, *edit))
+            }
             _ => None,
         }
     }
 
     fn as_array(&self) -> Option<Self::Array> {
-        match self.0 {
-            ValueRef::Borrowed(v) if v.is_array() => Some(ArrayRef(v)),
+        match self {
+            Self::Value(ValueRef::Borrowed(v), _) if v.is_array() => Some(ArrayRef(v)),
             _ => None,
         }
     }
 
     fn as_string(&self) -> Option<Cow<'a, str>> {
-        match self.0 {
-            ValueRef::Borrowed(v) => v.as_str().map(Cow::Borrowed),
+        match self {
+            Self::PropertyName(name) => Some(Cow::Borrowed(*name)),
+            Self::Value(ValueRef::Borrowed(v), _) => v.as_str().map(Cow::Borrowed),
             _ => None,
         }
     }
 
     fn as_number(&self) -> Option<Number> {
-        match self.0.get_type() {
-            Kind::Long => self.0.get_long().map(Number::from),
+        let v = self.value()?;
+        match v.get_type() {
+            Kind::Long => v.get_long().map(Number::from),
             // Double also includes u64 values above i64::MAX. Preserve the
             // backend's numeric representation without converting through f64.
-            Kind::Double => match serde_json::to_value(&*self.0).ok()? {
+            Kind::Double => match serde_json::to_value(v).ok()? {
                 Value::Number(n) => Some(n),
                 _ => None,
             },
@@ -155,15 +172,15 @@ impl<'a, V: SchemaValue> Node<'a, Model<V>> for NodeRef<'a, V> {
     }
 
     fn as_boolean(&self) -> Option<bool> {
-        self.0.get_bool()
+        self.value()?.get_bool()
     }
 
     fn is_null(&self) -> bool {
-        self.0.get_type() == Kind::Null
+        self.json_type() == JsonType::Null
     }
 
     fn json_type(&self) -> JsonType {
-        match self.0.get_type() {
+        match self.value().map_or(Kind::String, SelectValue::get_type) {
             Kind::Null => JsonType::Null,
             Kind::Bool => JsonType::Boolean,
             Kind::Object => JsonType::Object,
@@ -174,18 +191,21 @@ impl<'a, V: SchemaValue> Node<'a, Model<V>> for NodeRef<'a, V> {
     }
 
     fn identity(&self) -> Option<NodeIdentity> {
-        if self.1.is_some() {
-            return None;
-        }
-        match self.0 {
-            ValueRef::Borrowed(v) => Some(NodeIdentity::new(std::ptr::from_ref(v) as usize)),
+        match self {
+            Self::Value(ValueRef::Borrowed(v), None) => {
+                Some(NodeIdentity::new(std::ptr::from_ref(*v) as usize))
+            }
             _ => None,
         }
     }
 
     // Materialized only when required by the library, e.g. for literal comparisons.
     fn to_value(&self) -> Cow<'a, Value> {
-        if self.1.is_some() {
+        let (v, edit) = match self {
+            Self::PropertyName(name) => return Cow::Owned(Value::from(*name)),
+            Self::Value(v, edit) => (v, edit),
+        };
+        if edit.is_some() {
             if let Some(object) = self.as_object() {
                 return Cow::Owned(Value::Object(
                     object
@@ -195,7 +215,7 @@ impl<'a, V: SchemaValue> Node<'a, Model<V>> for NodeRef<'a, V> {
                 ));
             }
         }
-        Cow::Owned(serde_json::to_value(&*self.0).expect("SelectValue represents JSON"))
+        Cow::Owned(serde_json::to_value(v).expect("SelectValue represents JSON"))
     }
 }
 
@@ -249,7 +269,7 @@ impl<'a, V: SchemaValue> Array<'a, Model<V>> for ArrayRef<'a, V> {
             self.0
                 .values()
                 .expect("array node")
-                .map(|v| NodeRef(v, None)),
+                .map(|v| NodeRef::Value(v, None)),
         )
     }
 }

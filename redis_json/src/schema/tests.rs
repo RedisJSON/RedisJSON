@@ -30,6 +30,25 @@ fn adapter_conforms_to_json_model() {
 }
 
 #[test]
+fn property_names_borrow_the_input_without_backend_conversion() {
+    use jsonschema::json::{Json, Node};
+    use std::borrow::Cow;
+
+    fn check<V: json_path::select_value::SelectValue + 'static>(name: &str) {
+        Model::<V>::with_string_node(&mut (), name, |node| {
+            let Some(Cow::Borrowed(text)) = node.as_string() else {
+                panic!("expected a borrowed property name");
+            };
+            assert!(std::ptr::eq(text, name));
+            assert_eq!(node.to_value().as_ref(), &json!(name));
+        });
+    }
+
+    check::<IValue>("age");
+    check::<Value>("שם");
+}
+
+#[test]
 fn both_backends_preserve_unsigned_numbers_and_project_edits() {
     use jsonschema::json::Node;
 
