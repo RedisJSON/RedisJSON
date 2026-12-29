@@ -5,11 +5,14 @@ tests run it next to the JSON command and expect the same result. They cover the
 feature spec, commands on expired members, transactions, atomic slot migration, failover, and nested
 documents, which hashes do not have and which are checked against a small model instead. They also
 cover the module's own setting for background removal, and the error on a Redis without the feature.
+
+A test that calls `_skip_until_fixed` expects the hash result, which JSON does not give yet.
 """
 
 import json
 import random
 from time import sleep, time
+from unittest import SkipTest
 
 from redis.exceptions import ResponseError
 from RLTest import Env
@@ -27,6 +30,11 @@ def _env(**kwargs):
     env = Env(decodeResponses=True, **kwargs)
     env.skipOnVersionSmaller('8.6')
     return env
+
+
+def _skip_until_fixed(ticket):
+    """For a test of a known bug. Remove the call together with the fix."""
+    raise SkipTest(ticket)
 
 
 # --- Spec walkthrough ---------------------------------------------------------------------------
@@ -731,6 +739,164 @@ def test_key_ttl_and_member_ttl_are_independent_like_hash():
     connection.execute_command('JSON.SET', '{p}j', '$', '{"a":1,"keep":1}')
     connection.execute_command('HSET', '{p}h', 'a', 1, 'keep', 1)
     env.assertEqual(member_ttls(), [[-1], [-1]])
+
+
+# --- JSON.MGET and JSON.MSET on members that are due but not removed yet -------------------------
+
+
+def _prepare_documents(connection, prefix, due):
+    """Three documents in one slot. If `due`, some members have expired. If not, they never existed."""
+    connection.execute_command('JSON.SET', f'{prefix}:live', '$', '{"s":"live","keep":1}')
+    some = {**DUE_MEMBERS, 'keep': 1} if due else {'keep': 1}
+    connection.execute_command('JSON.SET', f'{prefix}:some', '$', json.dumps(some))
+    if due:
+        connection.execute_command('JSON.SET', f'{prefix}:all', '$', json.dumps(DUE_MEMBERS))
+        for name in ('some', 'all'):
+            connection.execute_command('JSON.PEXPIRE', f'{prefix}:{name}', 20, 'PATHS', len(DUE_MEMBERS),
+                                       *[f'$.{member}' for member in DUE_MEMBERS])
+
+
+def _wait_for_first_sync(env):
+    """After it, the replica runs each command itself instead of loading the result as a snapshot."""
+    if env.useSlaves and not env.isCluster():
+        env.expect('SET', 'synced', 1).equal(True)
+        env.expect('WAIT', 1, 30000).equal(1)
+
+
+def _multi_key_reply(connection, *command):
+    try:
+        return connection.execute_command(*command)
+    except ResponseError as error:
+        return f'error: {error}'
+
+
+def _documents(connection, prefix):
+    """What each document holds, and the deadlines of the members that fell due."""
+    keys = [f'{prefix}:{name}' for name in ('live', 'some', 'all')]
+    return [(connection.execute_command('JSON.GET', key),
+             connection.execute_command('JSON.PEXPIRETIME', key, 'PATHS', len(DUE_MEMBERS),
+                                        *[f'$.{member}' for member in DUE_MEMBERS])) for key in keys]
+
+
+def test_mget_treats_due_members_as_missing():
+    _skip_until_fixed('MOD-22452')
+    env = _env(moduleArgs=LAZY_ONLY)
+    connection = env.getClusterConnectionIfNeeded()
+    _set_pair(connection, 20)
+    paths = ['$', '.', '$.s', '.s', '$.*', '$..x', '$.keep']
+    for i in range(len(paths)):
+        _prepare_documents(connection, f'{{due{i}}}', due=True)
+        _prepare_documents(connection, f'{{twin{i}}}', due=False)
+    sleep(0.1)
+    env.assertEqual(connection.execute_command('HMGET', '{p}h', 'a', 'keep'), [None, '1'])
+    env.assertEqual(connection.execute_command('JSON.MGET', '{p}j', '$.a'), ['[]'])
+    for i, path in enumerate(paths):
+        # Every key counts, not only the first, and a key may repeat.
+        due, twin = [_multi_key_reply(connection, 'JSON.MGET', *[f'{{{kind}{i}}}:{name}' for name in
+                                      ('live', 'some', 'all', 'missing', 'some')], path) for kind in ('due', 'twin')]
+        env.assertEqual(due, twin, message=path)
+        env.assertEqual(_documents(connection, f'{{due{i}}}'), _documents(connection, f'{{twin{i}}}'), message=path)
+
+
+def test_mset_on_due_members_keeps_the_new_values():
+    _skip_until_fixed('MOD-22452')
+    env = _env(moduleArgs=LAZY_ONLY)
+    connection = env.getClusterConnectionIfNeeded()
+    _wait_for_first_sync(env)
+    _set_pair(connection, 20)
+    writes = [
+        [('some', '$.s', '"new"')],
+        [('some', '$', '{"s":"new"}')],
+        [('all', '$', '{"s":"new"}')],
+        # The due member is not in the first key.
+        [('live', '$.keep', '2'), ('some', '$.num', '7'), ('all', '$', '{"o":{"x":7}}')],
+        [('some', '$.num', '7'), ('some', '$.s', '"new"')],
+        # What the path needs has expired: the parent, and then the key, which fails the whole command.
+        [('some', '$.o.x', '7')],
+        [('live', '$.keep', '2'), ('all', '$.s', '"new"')],
+    ]
+    for i in range(len(writes)):
+        _prepare_documents(connection, f'{{due{i}}}', due=True)
+        _prepare_documents(connection, f'{{twin{i}}}', due=False)
+    sleep(0.1)
+    connection.execute_command('HSET', '{p}h', 'a', 2)
+    env.assertEqual(connection.execute_command('JSON.MSET', '{p}j', '$.a', 2), 'OK')
+    env.assertEqual(connection.execute_command('HGETALL', '{p}h'), {'a': '2', 'keep': '1'})
+    env.assertEqual(json.loads(connection.execute_command('JSON.GET', '{p}j')), {'a': 2, 'keep': 1})
+    env.assertEqual(connection.execute_command('HPEXPIRETIME', '{p}h', 'FIELDS', 1, 'a'), [-1])
+    env.assertEqual(connection.execute_command('JSON.PEXPIRETIME', '{p}j', 'PATHS', 1, '$.a'), [-1])
+
+    def check(where, connection):
+        for i, write in enumerate(writes):
+            env.assertEqual(_documents(connection, f'{{due{i}}}'), _documents(connection, f'{{twin{i}}}'),
+                            message=f'{where}: {write}')
+
+    for i, write in enumerate(writes):
+        due, twin = [_multi_key_reply(connection, 'JSON.MSET', *[arg for name, path, value in write for arg in
+                                      (f'{{{kind}{i}}}:{name}', path, value)]) for kind in ('due', 'twin')]
+        env.assertEqual(due, twin, message=write)
+    check('primary', connection)
+    if env.isCluster():
+        return
+    # The old members must be deleted before the write there too.
+    if env.useSlaves:
+        env.expect('WAIT', 1, 30000).equal(1)
+        check('replica', env.getSlaveConnection())
+    if env.useAof:
+        env.expect('DEBUG', 'LOADAOF').ok()
+        check('AOF reload', connection)
+
+
+# --- Members that are removed and created again -------------------------------------------------
+
+
+# The member with a deadline, the command that removes it, and the command that creates it again.
+# JSON.DEL is covered by the nested documents above.
+RECREATED = [
+    ('$.a', ('JSON.MERGE', '$', '{"a":null}'), ('JSON.SET', '$.a', '2')),
+    ('$.a', ('JSON.MERGE', '$', '{"a":null}'), ('JSON.MERGE', '$', '{"a":2}')),
+    ('$.o.x', ('JSON.MERGE', '$.o', '{"x":null}'), ('JSON.SET', '$.o.x', '2')),
+    ('$.o.x', ('JSON.MERGE', '$', '{"o":null}'), ('JSON.SET', '$.o', '{"x":2}')),
+    ('$.a', ('JSON.CLEAR', '$'), ('JSON.SET', '$.a', '2')),
+    ('$.o.x', ('JSON.CLEAR', '$.o'), ('JSON.SET', '$.o.x', '2')),
+    ('$.o.x', ('JSON.CLEAR', '$.*'), ('JSON.SET', '$.o.x', '2')),
+]
+
+
+def test_recreated_members_start_without_a_deadline_like_hash():
+    _skip_until_fixed('MOD-22454')
+    env = _env()
+    connection = env.getClusterConnectionIfNeeded()
+    _wait_for_first_sync(env)
+    connection.execute_command('HSET', 'h', 'a', 1, 'keep', 'text')
+    connection.execute_command('HPEXPIREAT', 'h', FUTURE, 'FIELDS', 2, 'a', 'keep')
+    connection.execute_command('HDEL', 'h', 'a')
+    connection.execute_command('HSET', 'h', 'a', 2)
+    env.assertEqual(connection.execute_command('HPEXPIRETIME', 'h', 'FIELDS', 2, 'a', 'keep'), [-1, FUTURE])
+
+    def check(where, connection):
+        for i, (path, remove, create) in enumerate(RECREATED):
+            # A member that stayed keeps its deadline. JSON.CLEAR leaves the text alone unless it clears the root.
+            kept = -2 if remove == ('JSON.CLEAR', '$') else FUTURE
+            env.assertEqual(connection.execute_command('JSON.GET', f'doc:{i}', path), '[2]')
+            env.assertEqual(connection.execute_command('JSON.PEXPIRETIME', f'doc:{i}', 'PATHS', 2, path, '$.keep'),
+                            [-1, kept], message=f'{where}: {remove}, {create}')
+
+    for i, (path, remove, create) in enumerate(RECREATED):
+        connection.execute_command('JSON.SET', f'doc:{i}', '$', '{"a":1,"o":{"x":1},"keep":"text"}')
+        reply = connection.execute_command('JSON.PEXPIREAT', f'doc:{i}', FUTURE, 'PATHS', 2, path, '$.keep')
+        env.assertEqual(reply, [1, 1])
+        for command in (remove, create):
+            connection.execute_command(command[0], f'doc:{i}', *command[1:])
+    check('primary', connection)
+    if env.isCluster():
+        return
+    if env.useSlaves:
+        env.expect('WAIT', 1, 30000).equal(1)
+        check('replica', env.getSlaveConnection())
+    if env.useAof:
+        env.expect('DEBUG', 'LOADAOF').ok()
+        check('AOF reload', connection)
 
 
 # --- Unusual member names -----------------------------------------------------------------------
