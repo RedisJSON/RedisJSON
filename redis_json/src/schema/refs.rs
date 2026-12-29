@@ -117,7 +117,7 @@ impl<'a> NodeIndex<'a> {
 
 impl<V: super::SchemaValue> Schema<V> {
     pub(crate) fn compile(input: &[u8]) -> Result<Self, DefinitionError> {
-        let mut schema: Value = serde_json::from_slice(input).map_err(DefinitionError::Json)?;
+        let mut schema: Value = serde_json::from_slice(input)?;
         let mut index = NodeIndex::default();
         let mut sources = Vec::new();
         let mut locations = Vec::new();

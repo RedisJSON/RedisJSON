@@ -29,20 +29,35 @@ use value::{view, Model, SchemaValue};
 
 const DIALECT: &str = "https://json-schema.org/draft/2020-12/schema";
 
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
 pub(crate) enum DefinitionError {
-    Json(serde_json::Error),
+    #[error("Invalid schema JSON: {0}")]
+    Json(#[from] serde_json::Error),
+    #[error("Unsupported schema keyword at #{0}")]
     UnsupportedKeyword(Location),
+    #[error("Unsupported schema dialect at #{0}")]
     UnsupportedDialect(Location),
+    #[error("Invalid schema at #{path}: {reason}")]
     Invalid { path: String, reason: String },
 }
 
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
 pub(crate) enum CheckError<'a> {
+    #[error("path not covered by schema")]
     UnknownSchemaPath,
+    #[error("missing value")]
     MissingValue,
+    #[error("violates {0}")]
     ParentViolation(&'static str),
+    #[error(transparent)]
     Violation(ValidationError<'a>),
+}
+
+// thiserror's #[from] requires a 'static source, but violations borrow the document.
+impl<'a> From<ValidationError<'a>> for CheckError<'a> {
+    fn from(error: ValidationError<'a>) -> Self {
+        Self::Violation(error)
+    }
 }
 
 /// Child and reference edges are indices, so recursive schemas have no ownership cycles.
@@ -286,10 +301,8 @@ impl<V: SchemaValue> Schema<V> {
     }
 
     pub(crate) fn validate<'a>(&self, document: &'a V) -> Result<(), CheckError<'a>> {
-        self.root()
-            .validator
-            .validate(view(document))
-            .map_err(CheckError::Violation)
+        self.root().validator.validate(view(document))?;
+        Ok(())
     }
 
     /// Only affected ancestor rules read the document. For resolved object paths,
@@ -330,9 +343,7 @@ impl<V: SchemaValue> Schema<V> {
                 for segment in &path[depth..index] {
                     parent = parent.child(segment).ok_or(CheckError::MissingValue)?;
                 }
-                rule.validator
-                    .validate(parent.clone())
-                    .map_err(CheckError::Violation)?;
+                rule.validator.validate(parent.clone())?;
                 cursor = Some((index, parent));
             }
             if index + 1 == path.len() {
@@ -357,8 +368,8 @@ impl<V: SchemaValue> Schema<V> {
                 return Ok(());
             }
             node.validator
-                .validate(view(value.ok_or(CheckError::MissingValue)?))
-                .map_err(CheckError::Violation)
+                .validate(view(value.ok_or(CheckError::MissingValue)?))?;
+            Ok(())
         };
 
         // Plain references are already direct edges. Only a $ref with sibling

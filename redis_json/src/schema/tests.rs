@@ -145,6 +145,23 @@ fn rejects_unsupported_rules_in_all_schema_positions() {
 }
 
 #[test]
+fn schema_errors_preserve_paths_and_library_messages() {
+    let error = Schema::compile(br#"{"items":{"not":true}}"#).err().unwrap();
+    assert_eq!(
+        error.to_string(),
+        "Unsupported schema keyword at #/items/not"
+    );
+
+    let schema = compile(json!({"type":"string"}));
+    let doc = iv(json!(42));
+    let error = schema.validate(&doc).unwrap_err();
+    let CheckError::Violation(ref violation) = error else {
+        panic!("expected a validation error");
+    };
+    assert_eq!(error.to_string(), violation.to_string());
+}
+
+#[test]
 fn rejects_invalid_definitions() {
     assert!(matches!(Schema::compile(b"{"),Err(DefinitionError::Json(e)) if e.is_eof()));
     assert!(
