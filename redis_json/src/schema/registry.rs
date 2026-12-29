@@ -46,25 +46,43 @@ struct Database<V: SchemaValue> {
 }
 
 #[derive(Default)]
-pub(crate) struct SchemaRegistry<V: SchemaValue> {
+pub struct SchemaRegistry<V: SchemaValue> {
     databases: HashMap<i32, Database<V>>,
 }
 
-lazy_static! {
-    static ref REGISTRY: RedisGILGuard<SchemaRegistry<ijson::IValue>> = RedisGILGuard::default();
+/// Managers using the same JSON representation share one registry.
+pub trait HasSchemaRegistry: SchemaValue {
+    fn schema_registry() -> &'static RedisGILGuard<SchemaRegistry<Self>>;
 }
+
+macro_rules! impl_schema_registry {
+    ($value:ty) => {
+        impl HasSchemaRegistry for $value {
+            fn schema_registry() -> &'static RedisGILGuard<SchemaRegistry<Self>> {
+                lazy_static! {
+                    static ref REGISTRY: RedisGILGuard<SchemaRegistry<$value>> =
+                        RedisGILGuard::default();
+                }
+                &REGISTRY
+            }
+        }
+    };
+}
+
+impl_schema_registry!(ijson::IValue);
+impl_schema_registry!(serde_json::Value);
 
 /// Run a registry operation in the calling client's database. Release the
 /// guard before calling back into Redis or returning a command reply.
-pub(crate) fn with_registry<T>(
+pub(crate) fn with_registry<V: HasSchemaRegistry, T>(
     ctx: &Context,
-    op: impl FnOnce(&mut SchemaRegistry<ijson::IValue>, i32) -> T,
+    op: impl FnOnce(&mut SchemaRegistry<V>, i32) -> T,
 ) -> T {
     // SAFETY: Redis initializes this API before invoking commands and the
     // command context remains valid throughout the call.
     let db =
         unsafe { raw::RedisModule_GetSelectedDb.expect("the module API is initialized")(ctx.ctx) };
-    op(&mut REGISTRY.lock(ctx), db)
+    op(&mut V::schema_registry().lock(ctx), db)
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -431,20 +449,25 @@ mod tests {
             raw::RedisModule_GetSelectedDb = Some(selected_db);
             previous
         };
-        let created = with_registry(&ctx, |registry, db| {
+        let created = with_registry::<ijson::IValue, _>(&ctx, |registry, db| {
             registry.create(db, "account", b"true", &[])
         });
-        let found = with_registry(&ctx, |registry, db| {
+        let other = with_registry::<serde_json::Value, _>(&ctx, |registry, db| {
+            registry.get(db, "account").is_some()
+        });
+        let found = with_registry::<ijson::IValue, _>(&ctx, |registry, db| {
             (
                 db,
                 registry.get(7, "account").is_some(),
                 registry.get(0, "account").is_none(),
             )
         });
-        let removed = with_registry(&ctx, |registry, db| registry.delete(db, "account"));
+        let removed =
+            with_registry::<ijson::IValue, _>(&ctx, |registry, db| registry.delete(db, "account"));
         // SAFETY: Restore the original hook before checking the results.
         unsafe { raw::RedisModule_GetSelectedDb = previous };
         created.unwrap();
+        assert!(!other);
         assert_eq!(found, (7, true, true));
         removed.unwrap();
     }

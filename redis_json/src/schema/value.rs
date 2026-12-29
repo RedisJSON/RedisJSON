@@ -19,7 +19,7 @@ use jsonschema::{
 };
 use serde_json::{Number, Value};
 
-pub(crate) trait SchemaValue: SelectValue + 'static {}
+pub trait SchemaValue: SelectValue + 'static {}
 impl<V: SelectValue + 'static> SchemaValue for V {}
 
 pub(super) struct Model<V>(std::marker::PhantomData<fn() -> V>);

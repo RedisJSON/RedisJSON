@@ -7,6 +7,7 @@
  * GNU Affero General Public License v3 (AGPLv3).
  */
 
+pub use crate::schema::{HasSchemaRegistry, SchemaRegistry};
 pub use ijson::FloatType;
 use json_path::json_path::WriteStep;
 use json_path::select_value::SelectValue;
