@@ -17,7 +17,6 @@ pub use registry::{HasSchemaRegistry, SchemaRegistry};
 mod tests;
 mod value;
 
-use ijson::IValue;
 use json_path::json_path::PTrackerElement;
 use std::{collections::HashMap, sync::Arc};
 
@@ -28,7 +27,8 @@ use refs::{Lookup, NodeIndex};
 use registry::{NamedSchema, ValidationPolicy};
 use serde_json::Value;
 use smallvec::{smallvec, SmallVec};
-use value::{view, Model, SchemaValue};
+pub(crate) use value::SchemaValue;
+use value::{view, Model};
 
 const DIALECT: &str = "https://json-schema.org/draft/2020-12/schema";
 
@@ -151,7 +151,7 @@ impl Dependencies {
 }
 
 /// One final outcome per resolved path. Paths and values stay owned by the writer.
-pub(crate) struct Edit<'a, V = IValue> {
+pub(crate) struct Edit<'a, V> {
     pub path: &'a [PTrackerElement],
     pub change: Change<'a, V>,
 }
@@ -163,7 +163,7 @@ impl<V> Clone for Edit<'_, V> {
     }
 }
 
-pub(crate) enum Change<'a, V = IValue> {
+pub(crate) enum Change<'a, V> {
     Replace(&'a V),
     Insert { value: &'a V, final_len: usize },
     Remove { final_len: usize },
@@ -172,7 +172,7 @@ pub(crate) enum Change<'a, V = IValue> {
 
 /// Two retained ranges of the original array with borrowed operands between
 /// them. Repeated matches can append the same operands more than once.
-pub(crate) struct ArrayDelta<'a, V = IValue> {
+pub(crate) struct ArrayDelta<'a, V> {
     pub before: std::ops::Range<usize>,
     pub values: &'a [V],
     pub repeats: usize,
@@ -529,14 +529,14 @@ impl<V: SchemaValue> Schema<V> {
 
 /// Ordered bindings for a single destination. One matching schema fits inline.
 #[derive(Default)]
-pub(crate) struct Rules(SmallVec<[(Arc<NamedSchema<IValue>>, ValidationPolicy); 1]>);
+pub(crate) struct Rules<V: SchemaValue>(SmallVec<[(Arc<NamedSchema<V>>, ValidationPolicy); 1]>);
 
-impl Rules {
+impl<V: SchemaValue> Rules<V> {
     pub(crate) fn is_empty(&self) -> bool {
         self.0.is_empty()
     }
 
-    pub(crate) fn validate_document(&self, document: &IValue) -> RedisResult<()> {
+    pub(crate) fn validate_document(&self, document: &V) -> RedisResult<()> {
         for (i, (schema, _)) in self.0.iter().enumerate() {
             if self.0[..i]
                 .iter()
@@ -555,8 +555,8 @@ impl Rules {
     /// Sort only the borrowed edits, preserving the writer's mutation and reply order.
     pub(crate) fn validate<'a>(
         &self,
-        document: &IValue,
-        edits: impl IntoIterator<Item = Edit<'a>>,
+        document: &V,
+        edits: impl IntoIterator<Item = Edit<'a, V>>,
     ) -> RedisResult<()> {
         if self.is_empty() {
             return Ok(());
@@ -566,7 +566,7 @@ impl Rules {
         self.validate_sorted(document, &sorted)
     }
 
-    pub(crate) fn validate_sorted(&self, document: &IValue, edits: &[Edit<'_>]) -> RedisResult<()> {
+    pub(crate) fn validate_sorted(&self, document: &V, edits: &[Edit<'_, V>]) -> RedisResult<()> {
         if edits.is_empty() {
             return Ok(());
         }
@@ -611,9 +611,9 @@ fn violation(name: &str, path: &str, error: impl std::fmt::Display) -> RedisErro
     RedisError::String(format!("ERR Schema '{name}' failed at {path}: {error}"))
 }
 
-fn check_result(
+fn check_result<V: SchemaValue>(
     name: &str,
-    document: &IValue,
+    document: &V,
     path: &[PTrackerElement],
     result: Result<(), CheckError<'_>>,
 ) -> RedisResult<()> {

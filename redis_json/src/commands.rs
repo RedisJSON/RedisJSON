@@ -18,7 +18,7 @@ use crate::formatter::ReplyFormatOptions;
 use crate::key_value::KeyValue;
 use crate::manager::{
     compile_readonly, err_invalid_path, err_invalid_path_or, err_projection_readonly, Manager,
-    NumOp, ReadHolder, UpdateInfo, WriteHolder, ERR_RECURSION_LIMIT_EXCEEDED,
+    NumOp, ReadHolder, UpdateInfo, WriteHolder, WriteValue, ERR_RECURSION_LIMIT_EXCEEDED,
 };
 use crate::redisjson::{Format, Path, ReplyFormat, SetOptions, JSON_ROOT_PATH};
 pub use crate::schema::commands::{
@@ -36,7 +36,7 @@ use std::collections::{BTreeSet, HashSet};
 use std::ops::ControlFlow;
 use std::str::FromStr;
 
-use crate::schema::Rules;
+use crate::schema::{HasSchemaRegistry, Rules};
 use crate::write_plan::WritePlan;
 use json_path::json_path::{PTracker, PTrackerElement, WriteStep};
 use json_path::{
@@ -516,7 +516,7 @@ fn reply_copy_map(ctx: &Context, replies: Vec<(String, RedisValue)>) -> RedisRes
     Ok(RedisValue::NoReply)
 }
 
-pub fn json_copy_command_impl<M: Manager<V = ijson::IValue>>(
+pub fn json_copy_command_impl<M: Manager<V: HasSchemaRegistry>>(
     manager: M,
     ctx: &Context,
     args: Vec<RedisString>,
@@ -571,7 +571,7 @@ pub fn json_copy_command_impl<M: Manager<V = ijson::IValue>>(
             selected.path_tracker.unwrap().to_string_path(),
         )
     };
-    let rules = Rules::for_key(ctx, destination_key.as_slice());
+    let rules = Rules::<M::V>::for_key(ctx, destination_key.as_slice());
     let mut destination = manager.open_key_write(ctx, destination_key)?;
     let (replies, any_written) = match destination.get_value()? {
         None if option == SetOptions::AlreadyExists => return reply_copy_map(ctx, Vec::new()),
@@ -741,7 +741,7 @@ macro_rules! json_set_command {
         $item
     };
 }
-pub fn json_set_command_impl<M: Manager<V = ijson::IValue>>(
+pub fn json_set_command_impl<M: Manager<V: HasSchemaRegistry>>(
     manager: M,
     ctx: &Context,
     args: Vec<RedisString>,
@@ -781,7 +781,7 @@ pub fn json_set_command_impl<M: Manager<V = ijson::IValue>>(
         };
     }
 
-    let rules = Rules::for_key(ctx, key.as_slice());
+    let rules = Rules::<M::V>::for_key(ctx, key.as_slice());
     let mut redis_key = manager.open_key_write(ctx, key)?;
     let current = redis_key.get_value()?;
 
@@ -928,7 +928,7 @@ macro_rules! json_merge_command {
     };
 }
 
-pub fn json_merge_command_impl<M: Manager<V = ijson::IValue>>(
+pub fn json_merge_command_impl<M: Manager<V: WriteValue>>(
     manager: M,
     ctx: &Context,
     args: Vec<RedisString>,
@@ -950,7 +950,7 @@ pub fn json_merge_command_impl<M: Manager<V = ijson::IValue>>(
         };
     }
 
-    let rules = Rules::for_key(ctx, key.as_slice());
+    let rules = Rules::<M::V>::for_key(ctx, key.as_slice());
     let mut redis_key = manager.open_key_write(ctx, key)?;
     let current = redis_key.get_value()?;
 
@@ -1136,7 +1136,7 @@ fn validate_mset_path<V: SelectValue>(doc: &V, mut query: Query) -> RedisResult<
     Ok(())
 }
 
-pub fn json_mset_command_impl<M: Manager<V = ijson::IValue, O = ijson::IValue>>(
+pub fn json_mset_command_impl<M: Manager<V = V, O = V>, V: WriteValue>(
     manager: M,
     ctx: &Context,
     args: Vec<RedisString>,
@@ -1150,7 +1150,7 @@ pub fn json_mset_command_impl<M: Manager<V = ijson::IValue, O = ijson::IValue>>(
 
     // Parse the arguments, validate the keys and the paths
     let mut parsed: Vec<MsetTriplet> = Vec::new();
-    let mut checks = std::collections::HashMap::<_, (Rules, smallvec::SmallVec<[_; 1]>)>::new();
+    let mut checks = std::collections::HashMap::<_, (Rules<V>, smallvec::SmallVec<[_; 1]>)>::new();
     let mut seen_keys = HashSet::new();
     while let Ok(key) = args.next_arg() {
         let mut redis_key = manager.open_key_write(ctx, key.clone())?;
@@ -1204,7 +1204,7 @@ pub fn json_mset_command_impl<M: Manager<V = ijson::IValue, O = ijson::IValue>>(
         if let Some((_, changes)) = checks.get_mut(&key) {
             changes.push(change);
         } else {
-            let rules = Rules::for_key(ctx, key.as_slice());
+            let rules = Rules::<M::V>::for_key(ctx, key.as_slice());
             if !rules.is_empty() {
                 checks.insert(key.clone(), (rules, smallvec::smallvec![change]));
             }
@@ -1237,7 +1237,7 @@ pub fn json_mset_command_impl<M: Manager<V = ijson::IValue, O = ijson::IValue>>(
                     value,
                 )?;
             }
-            plan.validate(&rules, original.unwrap_or(&ijson::IValue::NULL))?;
+            plan.validate(&rules, original.unwrap_or(&V::default()))?;
         }
     }
 
@@ -1684,7 +1684,7 @@ macro_rules! json_del_command {
     };
 }
 
-pub fn json_del_command_impl<M: Manager<V = ijson::IValue>>(
+pub fn json_del_command_impl<M: Manager<V: HasSchemaRegistry>>(
     manager: M,
     ctx: &Context,
     args: Vec<RedisString>,
@@ -1697,7 +1697,7 @@ pub fn json_del_command_impl<M: Manager<V = ijson::IValue>>(
         Some(s) => Path::new(s.try_as_str()?),
     };
 
-    let rules = Rules::for_key(ctx, key.as_slice());
+    let rules = Rules::<M::V>::for_key(ctx, key.as_slice());
     let mut redis_key = manager.open_key_write(ctx, key)?;
     let deleted = if let Some(doc) = redis_key.get_value()? {
         if path != JSON_ROOT_PATH {
@@ -1905,7 +1905,7 @@ fn json_type_legacy<M: Manager>(redis_key: &M::ReadHolder, path: &str) -> RedisR
     Ok(value)
 }
 
-fn json_num_op<M: Manager<V = ijson::IValue, O = ijson::IValue>>(
+fn json_num_op<M: Manager<V = V, O = V>, V: WriteValue>(
     manager: M,
     ctx: &Context,
     args: Vec<RedisString>,
@@ -1918,7 +1918,7 @@ fn json_num_op<M: Manager<V = ijson::IValue, O = ijson::IValue>>(
     let path = Path::new(args.next_str()?);
     let number = args.next_str()?;
 
-    let rules = Rules::for_key(ctx, key.as_slice());
+    let rules = Rules::<M::V>::for_key(ctx, key.as_slice());
     let mut redis_key = manager.open_key_write(ctx, key)?;
     // Only NUMINCRBY has an identity to seed a created leaf with, so
     // MULTBY and POWBY keep their reply for a path that does not exist.
@@ -1942,9 +1942,14 @@ fn json_num_op<M: Manager<V = ijson::IValue, O = ijson::IValue>>(
             &manager,
             doc,
             query,
-            create.then(|| ijson::IValue::from(0)),
-            ijson::IValue::is_number,
-            crate::ivalue_manager::NumOperand::operation(number, op),
+            create.then(|| V::from(0)),
+            |v| {
+                matches!(
+                    v.get_type(),
+                    SelectValueType::Long | SelectValueType::Double
+                )
+            },
+            V::num_operation(number, op),
         )?;
         plan.validate(&rules, doc)?;
         let results = plan.apply(&manager, &mut redis_key, ctx, cmd)?;
@@ -2014,10 +2019,7 @@ fn num_op_reply(ctx: &Context, results: Vec<Option<Number>>) -> RedisResult {
     } else {
         // Convert to RESP2 format return as one JSON array
         let values = to_json_value::<Number>(results, Value::Null);
-        Ok(
-            KeyValue::<ijson::IValue>::serialize_object(&values, &ReplyFormatOptions::default())?
-                .into(),
-        )
+        Ok(KeyValue::<Value>::serialize_object(&values, &ReplyFormatOptions::default())?.into())
     }
 }
 
@@ -2142,7 +2144,7 @@ macro_rules! json_numincrby_command {
     };
 }
 
-pub fn json_num_incrby_command_impl<M: Manager<V = ijson::IValue, O = ijson::IValue>>(
+pub fn json_num_incrby_command_impl<M: Manager<V = V, O = V>, V: WriteValue>(
     manager: M,
     ctx: &Context,
     args: Vec<RedisString>,
@@ -2193,7 +2195,7 @@ macro_rules! json_nummultby_command {
     };
 }
 
-pub fn json_num_multby_command_impl<M: Manager<V = ijson::IValue, O = ijson::IValue>>(
+pub fn json_num_multby_command_impl<M: Manager<V = V, O = V>, V: WriteValue>(
     manager: M,
     ctx: &Context,
     args: Vec<RedisString>,
@@ -2244,7 +2246,7 @@ macro_rules! json_numpowby_command {
     };
 }
 
-pub fn json_num_powby_command_impl<M: Manager<V = ijson::IValue, O = ijson::IValue>>(
+pub fn json_num_powby_command_impl<M: Manager<V = V, O = V>, V: WriteValue>(
     manager: M,
     ctx: &Context,
     args: Vec<RedisString>,
@@ -2291,7 +2293,7 @@ macro_rules! json_toggle_command {
     };
 }
 
-pub fn json_bool_toggle_command_impl<M: Manager<V = ijson::IValue, O = ijson::IValue>>(
+pub fn json_bool_toggle_command_impl<M: Manager<V = V, O = V>, V: WriteValue>(
     manager: M,
     ctx: &Context,
     args: Vec<RedisString>,
@@ -2299,7 +2301,7 @@ pub fn json_bool_toggle_command_impl<M: Manager<V = ijson::IValue, O = ijson::IV
     let mut args = args.into_iter().skip(1);
     let key = args.next_arg()?;
     let path = Path::new(args.next_str()?);
-    let rules = Rules::for_key(ctx, key.as_slice());
+    let rules = Rules::<M::V>::for_key(ctx, key.as_slice());
     let mut redis_key = manager.open_key_write(ctx, key)?;
 
     let doc = redis_key
@@ -2329,8 +2331,8 @@ pub fn json_bool_toggle_command_impl<M: Manager<V = ijson::IValue, O = ijson::IV
             doc,
             query,
             None,
-            ijson::IValue::is_bool,
-            crate::ivalue_manager::bool_toggle_at,
+            |v| v.get_type() == SelectValueType::Bool,
+            V::toggle,
         )?;
         plan.validate(&rules, doc)?;
         let results = plan.apply(&manager, &mut redis_key, ctx, "json.toggle")?;
@@ -2443,7 +2445,7 @@ macro_rules! json_strappend_command {
     };
 }
 
-pub fn json_str_append_command_impl<M: Manager<V = ijson::IValue, O = ijson::IValue>>(
+pub fn json_str_append_command_impl<M: Manager<V = V, O = V>, V: WriteValue>(
     manager: M,
     ctx: &Context,
     args: Vec<RedisString>,
@@ -2465,7 +2467,7 @@ pub fn json_str_append_command_impl<M: Manager<V = ijson::IValue, O = ijson::IVa
         json = path_or_json;
     }
 
-    let rules = Rules::for_key(ctx, key.as_slice());
+    let rules = Rules::<M::V>::for_key(ctx, key.as_slice());
     let mut redis_key = manager.open_key_write(ctx, key)?;
     let doc = redis_key
         .get_value()?
@@ -2487,9 +2489,9 @@ pub fn json_str_append_command_impl<M: Manager<V = ijson::IValue, O = ijson::IVa
             &manager,
             doc,
             query,
-            Some(ijson::IValue::from("")),
-            ijson::IValue::is_string,
-            crate::ivalue_manager::str_append_operation(json),
+            Some(V::from("")),
+            |v| v.get_type() == SelectValueType::String,
+            V::str_append_operation(json),
         )?;
         plan.validate(&rules, doc)?;
         let results = plan.apply(&manager, &mut redis_key, ctx, "json.strappend")?;
@@ -2752,7 +2754,7 @@ macro_rules! json_arrappend_command {
     };
 }
 
-pub fn json_arr_append_command_impl<M: Manager<V = ijson::IValue, O = ijson::IValue>>(
+pub fn json_arr_append_command_impl<M: Manager<V = V, O = V>, V: WriteValue>(
     manager: M,
     ctx: &Context,
     args: Vec<RedisString>,
@@ -2772,7 +2774,7 @@ pub fn json_arr_append_command_impl<M: Manager<V = ijson::IValue, O = ijson::IVa
             Ok(acc)
         })?;
 
-    let rules = Rules::for_key(ctx, key.as_slice());
+    let rules = Rules::<M::V>::for_key(ctx, key.as_slice());
     let mut redis_key = manager.open_key_write(ctx, key)?;
     let finish = |manager, key: &mut M::WriteHolder, results| {
         finish_multi_write(
@@ -3045,7 +3047,7 @@ macro_rules! json_arrinsert_command {
     };
 }
 
-pub fn json_arr_insert_command_impl<M: Manager<V = ijson::IValue, O = ijson::IValue>>(
+pub fn json_arr_insert_command_impl<M: Manager<V = V, O = V>, V: WriteValue>(
     manager: M,
     ctx: &Context,
     args: Vec<RedisString>,
@@ -3064,7 +3066,7 @@ pub fn json_arr_insert_command_impl<M: Manager<V = ijson::IValue, O = ijson::IVa
             acc.push(manager.from_str(json, Format::JSON, true, None)?);
             Ok(acc)
         })?;
-    let rules = Rules::for_key(ctx, key.as_slice());
+    let rules = Rules::<M::V>::for_key(ctx, key.as_slice());
     let mut redis_key = manager.open_key_write(ctx, key)?;
     if !rules.is_empty() {
         let doc = redis_key
@@ -3411,7 +3413,7 @@ macro_rules! json_arrpop_command {
     };
 }
 
-pub fn json_arr_pop_command_impl<M: Manager<V = ijson::IValue, O = ijson::IValue>>(
+pub fn json_arr_pop_command_impl<M: Manager<V = V, O = V>, V: WriteValue>(
     manager: M,
     ctx: &Context,
     args: Vec<RedisString>,
@@ -3460,7 +3462,7 @@ pub fn json_arr_pop_command_impl<M: Manager<V = ijson::IValue, O = ijson::IValue
     };
     //args.done()?;
 
-    let rules = Rules::for_key(ctx, key.as_slice());
+    let rules = Rules::<M::V>::for_key(ctx, key.as_slice());
     let mut redis_key = manager.open_key_write(ctx, key)?;
     if path.is_legacy() {
         if format_options.format != ReplyFormat::STRINGS {
@@ -3483,52 +3485,51 @@ pub fn json_arr_pop_command_impl<M: Manager<V = ijson::IValue, O = ijson::IValue
     )
 }
 
-fn json_arr_pop_impl<M: Manager<V = ijson::IValue, O = ijson::IValue>>(
+fn json_arr_pop_impl<M: Manager<V = V, O = V>, V: WriteValue>(
     manager: M,
     redis_key: &mut M::WriteHolder,
     ctx: &Context,
     path: &Path,
     index: i64,
     format_options: &ReplyFormatOptions,
-    rules: &Rules,
+    rules: &Rules<V>,
 ) -> RedisResult {
-    let finish =
-        |manager: M, redis_key: &mut M::WriteHolder, popped: Vec<Option<Option<ijson::IValue>>>| {
-            if path.is_legacy() {
-                let last = popped
-                    .into_iter()
-                    .flatten()
-                    .last()
-                    .ok_or_else(|| err_invalid_path_or("not an array"))?;
-                let reply = last.map_or(Ok(RedisValue::Null), |v| {
-                    serde_json::to_string(&v).map(Into::into)
-                })?;
-                redis_key.notify_keyspace_event(ctx, "json.arrpop")?;
-                manager.apply_changes(ctx);
-                return Ok(reply);
-            }
-            let mut need_notify = false;
-            let res = popped
+    let finish = |manager: M, redis_key: &mut M::WriteHolder, popped: Vec<Option<Option<V>>>| {
+        if path.is_legacy() {
+            let last = popped
                 .into_iter()
-                .map(|p| match p.flatten() {
-                    None => Ok(RedisValue::Null),
-                    Some(v) => {
-                        let v = &v;
-                        need_notify = true;
-                        if format_options.is_resp3_reply() {
-                            Ok(KeyValue::value_to_resp3(v, format_options))
-                        } else {
-                            Ok(serde_json::to_string(v)?.into())
-                        }
+                .flatten()
+                .last()
+                .ok_or_else(|| err_invalid_path_or("not an array"))?;
+            let reply = last.map_or(Ok(RedisValue::Null), |v| {
+                serde_json::to_string(&v).map(Into::into)
+            })?;
+            redis_key.notify_keyspace_event(ctx, "json.arrpop")?;
+            manager.apply_changes(ctx);
+            return Ok(reply);
+        }
+        let mut need_notify = false;
+        let res = popped
+            .into_iter()
+            .map(|p| match p.flatten() {
+                None => Ok(RedisValue::Null),
+                Some(v) => {
+                    let v = &v;
+                    need_notify = true;
+                    if format_options.is_resp3_reply() {
+                        Ok(KeyValue::value_to_resp3(v, format_options))
+                    } else {
+                        Ok(serde_json::to_string(v)?.into())
                     }
-                })
-                .collect::<RedisResult<Vec<_>>>()?;
-            if need_notify {
-                redis_key.notify_keyspace_event(ctx, "json.arrpop")?;
-                manager.apply_changes(ctx);
-            }
-            Ok(res.into())
-        };
+                }
+            })
+            .collect::<RedisResult<Vec<_>>>()?;
+        if need_notify {
+            redis_key.notify_keyspace_event(ctx, "json.arrpop")?;
+            manager.apply_changes(ctx);
+        }
+        Ok(res.into())
+    };
 
     let doc = redis_key
         .get_value()?
@@ -3654,7 +3655,7 @@ macro_rules! json_arrtrim_command {
         $item
     };
 }
-pub fn json_arr_trim_command_impl<M: Manager<V = ijson::IValue, O = ijson::IValue>>(
+pub fn json_arr_trim_command_impl<M: Manager<V = V, O = V>, V: WriteValue>(
     manager: M,
     ctx: &Context,
     args: Vec<RedisString>,
@@ -3666,7 +3667,7 @@ pub fn json_arr_trim_command_impl<M: Manager<V = ijson::IValue, O = ijson::IValu
     let start = args.next_i64()?;
     let stop = args.next_i64()?;
 
-    let rules = Rules::for_key(ctx, key.as_slice());
+    let rules = Rules::<M::V>::for_key(ctx, key.as_slice());
     let mut redis_key = manager.open_key_write(ctx, key)?;
     if !rules.is_empty() {
         let doc = redis_key
@@ -4010,7 +4011,7 @@ macro_rules! json_clear_command {
     };
 }
 
-pub fn json_clear_command_impl<M: Manager<V = ijson::IValue>>(
+pub fn json_clear_command_impl<M: Manager<V: WriteValue>>(
     manager: M,
     ctx: &Context,
     args: Vec<RedisString>,
@@ -4025,7 +4026,7 @@ pub fn json_clear_command_impl<M: Manager<V = ijson::IValue>>(
     let path = parse_optional_path(args.next())?;
     let path = path.get_path();
 
-    let rules = Rules::for_key(ctx, key.as_slice());
+    let rules = Rules::<M::V>::for_key(ctx, key.as_slice());
     let mut redis_key = manager.open_key_write(ctx, key)?;
 
     let doc = redis_key

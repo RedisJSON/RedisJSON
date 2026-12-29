@@ -9,10 +9,11 @@
 
 use crate::manager::{
     err_bson_trailing_bytes, err_invalid_path, err_json, err_recursion_limit_exceeded, Manager,
-    NumOp, ReadHolder, WriteHolder,
+    NumOp, ReadHolder, WriteHolder, WriteValue,
 };
 use crate::number::number_op_result;
 use crate::redisjson::normalize_arr_start_index;
+use crate::write_plan::packed;
 use crate::Format;
 use crate::REDIS_JSON_TYPE;
 use bson::{from_document, Document};
@@ -20,14 +21,17 @@ use ijson::array::{ArrayTag, IArray, TryExtend};
 use ijson::{
     DestructuredMut, FPHAConfig, FloatType, INumber, IObject, IString, IValue, IValueDeserSeed,
 };
-use json_path::json_path::{abs_index, range_indexes, WriteStep};
-use json_path::select_value::{SelectValue, MAX_DEPTH};
+use json_path::json_path::{
+    abs_index, range_indexes, PTracker, PTrackerElement, UserPathTracker, WriteStep,
+};
+use json_path::select_value::{SelectValue, ValueRef, MAX_DEPTH};
 use redis_module::key::{verify_type, KeyFlags, RedisKey, RedisKeyWritable};
 use redis_module::raw::{self as rawmod, RedisModuleKey, Status};
 use redis_module::RedisError;
 use redis_module::{Context, NotifyEvent, RedisResult, RedisString};
 use serde::Serialize;
 use serde_json::Number;
+use smallvec::SmallVec;
 use std::io::Cursor;
 use std::marker::PhantomData;
 use std::mem::size_of;
@@ -897,6 +901,130 @@ impl<'a> IValueKeyHolderWrite<'a> {
             self.key.set_value(&REDIS_JSON_TYPE, RedisJSON { data })?
         }
         Ok(true)
+    }
+}
+
+impl WriteValue for IValue {
+    type Slot<'a> = PathValue<'a, 'a>;
+    fn slot(&mut self) -> Self::Slot<'_> {
+        PathValue::IValue(self)
+    }
+    fn empty_object() -> Self {
+        IObject::new().into()
+    }
+    fn empty_array() -> Self {
+        IArray::new().into()
+    }
+    fn fields(&self) -> Option<impl Iterator<Item = (&str, &Self)>> {
+        self.as_object()
+            .map(|object| object.iter().map(|(key, v)| (key.as_str(), v)))
+    }
+    fn can_merge(&self, patch: &Self, depth: usize) -> bool {
+        can_merge(self, patch, depth)
+    }
+    fn merge(&mut self, patch: Self) {
+        merge(self, patch)
+    }
+    fn merge_at(&mut self, path: Vec<String>, patch: &Self, depth: usize) -> bool {
+        match follow_path(path, self) {
+            Some((PathValue::IValue(node), _)) => {
+                if node.can_merge(patch, depth) {
+                    node.merge(patch.clone());
+                }
+            }
+            Some(_) => return false,
+            None => {}
+        }
+        true
+    }
+    fn toggle(value: Self::Slot<'_>) -> RedisResult<bool> {
+        bool_toggle_at(value)
+    }
+    fn num_operation(
+        number: &str,
+        op: NumOp,
+    ) -> impl FnMut(Self::Slot<'_>) -> RedisResult<Number> + '_ {
+        NumOperand::operation(number, op)
+    }
+    fn str_append_operation(json: &str) -> impl FnMut(Self::Slot<'_>) -> RedisResult<usize> + '_ {
+        str_append_operation(json)
+    }
+    fn insert_values(
+        &mut self,
+        level: usize,
+        values: &[Self],
+        index: Option<i64>,
+        depth: usize,
+    ) -> RedisResult<usize> {
+        match index {
+            Some(i) => arr_insert_at(self.slot(), level, values, i, depth),
+            None => arr_append_at(self.slot(), level, values.iter().cloned(), depth),
+        }
+    }
+    fn pop_value(&mut self, index: i64) -> RedisResult<Option<Self>> {
+        arr_pop_at(self.slot(), index)
+    }
+    fn trim_values(&mut self, start: i64, stop: i64) -> RedisResult<usize> {
+        arr_trim_at(self.slot(), start, stop)
+    }
+    fn prepare_packed<T>(
+        &self,
+        matches: &mut [(PTracker, usize, ValueRef<'_, Self>)],
+        apply: &mut impl FnMut(Self::Slot<'_>) -> RedisResult<T>,
+        replies: &mut [Option<T>],
+        replacements: &mut SmallVec<[(PTracker, Self); 4]>,
+        promotions: &mut Vec<(usize, Self)>,
+    ) -> RedisResult<()> {
+        packed::prepare(self, matches, apply, replies, replacements, promotions)
+    }
+    fn promote(&mut self, path: &[PTrackerElement], value: Self) -> RedisResult<()> {
+        packed::promote(self, path, value)
+    }
+    fn store(&mut self, path: &[PTrackerElement], value: Self) -> RedisResult<()> {
+        packed::store(self, path, value)
+    }
+    /// Apply a nested assignment to a detached value, preserving legacy add vs replace.
+    fn assign_below(
+        &mut self,
+        path: &[PTrackerElement],
+        add: bool,
+        value: IValue,
+    ) -> RedisResult<()> {
+        let mut path = PTracker {
+            elements: path.to_vec(),
+        }
+        .to_string_path();
+        let field = path.pop().expect("non-root assignment");
+        let Some((PathValue::IValue(parent), _)) = follow_path(path, self) else {
+            return Ok(());
+        };
+        if let Some(obj) = parent.as_object_mut() {
+            if obj.contains_key(field.as_str()) != add {
+                obj.insert(field, value)?;
+            }
+        } else if !add {
+            if let (Some(array), Ok(index)) = (parent.as_array_mut(), field.parse::<usize>()) {
+                if let Some(slot) = array.get_mut(index) {
+                    *slot = value;
+                } else if array.remove(index).is_some() {
+                    // Packed numbers have no addressable IValue slot.
+                    array.insert(index, value)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn node_mut(&mut self, path: &[PTrackerElement]) -> RedisResult<&mut Self> {
+        path.iter().try_fold(self, |node, step| {
+            match step {
+                PTrackerElement::Key(name) => node
+                    .as_object_mut()
+                    .and_then(|obj| obj.get_mut(name.as_str())),
+                PTrackerElement::Index(i) => node.as_array_mut().and_then(|arr| arr.get_mut(*i)),
+            }
+            .ok_or_else(crate::manager::err_bad_object)
+        })
     }
 }
 

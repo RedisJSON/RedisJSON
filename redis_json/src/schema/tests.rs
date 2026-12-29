@@ -48,6 +48,41 @@ fn adapter_conforms_to_json_model() {
 }
 
 #[test]
+fn set_and_delete_plans_enforce_rules_for_both_backends() {
+    use crate::auto_create::{PreparedSet, SetTarget};
+    use crate::manager::compile_readonly;
+    use crate::write_plan::prepare_delete;
+    use json_path::json_path::PTracker;
+
+    fn check<V: SchemaValue>(doc: V, invalid: V) {
+        let schema = Arc::new(NamedSchema {
+            name: "profile".into(),
+            compiled: super::Schema::<V>::compile(
+                br#"{"required":["age"],"properties":{"age":{"minimum":0}}}"#,
+            )
+            .unwrap(),
+        });
+        let set = PreparedSet::<V, _> {
+            updates: vec![SetTarget::Replace(PTracker {
+                elements: vec![Key("age".into())],
+            })],
+            additions: Ok(vec![]),
+            has_existing_targets: true,
+        };
+        let delete = prepare_delete(&doc, compile_readonly("$.age").unwrap());
+        for policy in [ValidationPolicy::Always, ValidationPolicy::ModifiedOnly] {
+            let rules = Rules(smallvec![(schema.clone(), policy)]);
+            rules.validate_document(&doc).unwrap();
+            assert!(set.validate(&rules, &doc, &invalid).is_err());
+            assert!(delete.validate(&rules, &doc).is_err());
+        }
+    }
+
+    check(json!({"age":1}), json!(-1));
+    check(iv(json!({"age":1})), iv(json!(-1)));
+}
+
+#[test]
 fn both_backends_preserve_unsigned_numbers_and_project_edits() {
     use jsonschema::json::Node;
 
@@ -1208,7 +1243,7 @@ fn matching_rules_check_the_same_proposed_object_in_order() {
     }
 }
 
-fn append<'a>(len: usize, values: &'a [IValue], repeats: usize) -> ArrayDelta<'a> {
+fn append<'a>(len: usize, values: &'a [IValue], repeats: usize) -> ArrayDelta<'a, IValue> {
     ArrayDelta {
         before: 0..len,
         values,
@@ -1280,7 +1315,7 @@ fn projected_arrays_keep_nested_appends_distinct_from_replacements() {
     );
 }
 
-fn array_rules(schema: Value, policy: ValidationPolicy) -> Rules {
+fn array_rules(schema: Value, policy: ValidationPolicy) -> Rules<IValue> {
     Rules(smallvec![(
         Arc::new(NamedSchema {
             name: "limit".into(),
