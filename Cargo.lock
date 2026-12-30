@@ -1320,6 +1320,7 @@ dependencies = [
  "ctor",
  "half",
  "ijson",
+ "indexmap",
  "itertools",
  "json_path",
  "jsonschema",

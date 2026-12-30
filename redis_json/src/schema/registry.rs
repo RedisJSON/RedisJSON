@@ -8,6 +8,7 @@
  */
 
 use super::{DefinitionError, Schema, SchemaValue};
+use indexmap::IndexMap;
 use radix_trie::Trie;
 use std::{collections::HashMap, rc::Rc};
 
@@ -16,11 +17,6 @@ pub(crate) enum ValidationPolicy {
     #[default]
     ModifiedOnly,
     Always,
-}
-
-pub(crate) struct PrefixBinding {
-    pub(crate) prefix: Box<[u8]>,
-    pub(crate) policy: ValidationPolicy,
 }
 
 pub(crate) struct NamedSchema<V: SchemaValue> {
@@ -32,7 +28,7 @@ pub(crate) struct SchemaEntry<V: SchemaValue> {
     /// Keep the original JSON so the compiled schema can be rebuilt on load.
     pub(crate) definition: Box<[u8]>,
     pub(crate) schema: Rc<NamedSchema<V>>,
-    pub(crate) bindings: Vec<PrefixBinding>,
+    pub(crate) bindings: IndexMap<Box<[u8]>, ValidationPolicy>,
 }
 
 struct IndexedBinding<V: SchemaValue> {
@@ -62,17 +58,10 @@ pub(crate) enum RegistryError {
 
 impl<V: SchemaValue> SchemaEntry<V> {
     fn bind(&mut self, prefixes: &mut PrefixIndex<V>, prefix: &[u8], policy: ValidationPolicy) {
-        if let Some(binding) = self
-            .bindings
-            .iter_mut()
-            .find(|b| b.prefix.as_ref() == prefix)
-        {
-            binding.policy = policy;
+        if let Some(current) = self.bindings.get_mut(prefix) {
+            *current = policy;
         } else {
-            self.bindings.push(PrefixBinding {
-                prefix: prefix.into(),
-                policy,
-            });
+            self.bindings.insert(prefix.into(), policy);
         }
 
         let schema = &self.schema;
@@ -145,7 +134,7 @@ impl<V: SchemaValue> SchemaRegistry<V> {
                 name: name.clone(),
                 compiled,
             }),
-            bindings: Vec::with_capacity(bindings.len()),
+            bindings: IndexMap::with_capacity(bindings.len()),
         };
         let database = self.databases.entry(db).or_default();
         for &(prefix, policy) in bindings {
@@ -173,8 +162,8 @@ impl<V: SchemaValue> SchemaRegistry<V> {
             .schemas
             .remove(name)
             .ok_or(RegistryError::NotFound)?;
-        for binding in entry.bindings {
-            database.remove_binding(name, &binding.prefix);
+        for prefix in entry.bindings.keys() {
+            database.remove_binding(name, prefix);
         }
         if database.schemas.is_empty() {
             self.databases.remove(&db);
@@ -211,10 +200,9 @@ impl<V: SchemaValue> SchemaRegistry<V> {
             .get_mut(name)
             .ok_or(RegistryError::NotFound)?
             .bindings;
-        let Some(index) = bindings.iter().position(|b| b.prefix.as_ref() == prefix) else {
+        if bindings.swap_remove(prefix).is_none() {
             return Ok(false);
-        };
-        bindings.swap_remove(index);
+        }
         database.remove_binding(name, prefix);
         Ok(true)
     }
@@ -251,10 +239,10 @@ mod tests {
         assert_eq!(&*first.definition, b"true");
         assert!(first.schema.compiled.validate(null).is_ok());
         assert!(second.schema.compiled.validate(null).is_err());
-        assert_eq!(&*first.bindings[0].prefix, b"user:");
-        assert_eq!(first.bindings[0].policy, ModifiedOnly);
-        assert_eq!(first.bindings[1].policy, Always);
-        assert_eq!(second.bindings[0].policy, Always);
+        assert_eq!(first.bindings.get_index(0).unwrap().0.as_ref(), b"user:");
+        assert_eq!(first.bindings[0], ModifiedOnly);
+        assert_eq!(first.bindings[1], Always);
+        assert_eq!(second.bindings[0], Always);
 
         registry.delete(0, "account").unwrap();
         assert!(registry.list(0).next().is_none());
@@ -311,19 +299,22 @@ mod tests {
             .unwrap();
         let entry = registry.get(0, "account").unwrap();
         assert_eq!(entry.bindings.len(), 1);
-        assert_eq!(entry.bindings[0].policy, ModifiedOnly);
+        assert_eq!(entry.bindings[0], ModifiedOnly);
         registry.bind(0, "account", b"user:", Always).unwrap();
         registry
             .bind(0, "account", b"user:\xff", ModifiedOnly)
             .unwrap();
         let entry = registry.get(0, "account").unwrap();
         assert_eq!(entry.bindings.len(), 2);
-        assert_eq!(entry.bindings[0].policy, Always);
+        assert_eq!(entry.bindings[0], Always);
         assert!(registry.unbind(0, "account", b"user:").unwrap());
         assert!(!registry.unbind(0, "account", b"user:").unwrap());
         let entry = registry.get(0, "account").unwrap();
         assert_eq!(entry.bindings.len(), 1);
-        assert_eq!(&*entry.bindings[0].prefix, b"user:\xff");
+        assert_eq!(
+            entry.bindings.get(b"user:\xff".as_slice()),
+            Some(&ModifiedOnly)
+        );
     }
 
     #[test]
