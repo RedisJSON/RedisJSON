@@ -356,6 +356,21 @@ def test_schema_set_recursive_ref(env):
         env.expect('JSON.GET', key, '$..age').equal('[21,21]')
 
 
+def test_schema_set_conditional_is_scoped_to_each_parent(env):
+    schema = """{"items":{
+        "if":{"required":["strict"]},
+        "then":{"properties":{"items":{"items":{"properties":{"v":{"maximum":1}}}}}}
+    }}"""
+    env.expect('JSON.SCHEMA.CREATE', 'rule', schema, 'PREFIX', 1, 'doc:').ok()
+    doc = '[{"items":[{"v":0},{"v":0}]},{"strict":true,"items":[{"v":0},{"v":0}]}]'
+    env.expect('JSON.SET', 'doc:1', '$', doc).ok()
+    path = '$[*].items[*].v'
+    env.expect('JSON.SET', 'doc:1', path, '1').ok()
+    env.expect('JSON.GET', 'doc:1', path).equal('[1,1,1,1]')
+    # The second parent has the same schema but selects a different branch.
+    _reject_set(env, 'doc:1', path, '2', "$[1]['items'][0]['v']")
+
+
 def test_schema_set_conditional_switches_branches(env):
     schema = '''{"if":{"properties":{"country":{"const":"US"}}},
         "then":{"required":["zip"]},"else":{"required":["city"]}}'''

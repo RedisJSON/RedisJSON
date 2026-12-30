@@ -727,6 +727,34 @@ fn conditional_validator_checks_only_the_selected_branch() {
 }
 
 #[test]
+fn shared_conditional_runs_once_but_every_leaf_is_checked() {
+    let schema = compile(json!({
+        "properties":{"items":{"items":{"properties":{"v":{"minimum":0}}}}},
+        "if":{"required":["kind"]},
+        "then":{"properties":{"items":{"items":{"properties":{"v":{"type":"integer"}}}}}}
+    }));
+    let doc = iv(json!({"kind":"a","items":[{"v":0},{"v":0},{"v":0}]}));
+    let paths = [0, 1, 2].map(|i| [Key("items".into()), Index(i), Key("v".into())]);
+    let values = [iv(json!(1)), iv(json!(2)), iv(json!(-1))];
+    let edits = [0, 1, 2].map(|i| Edit {
+        path: &paths[i],
+        change: Change::Replace(&values[i]),
+    });
+
+    // Only the first edit needs the document to evaluate the root conditional.
+    assert!(matches!(
+        schema.validate_edit(None, &edits, 0),
+        Err(CheckError::MissingValue)
+    ));
+    schema.validate_edit(Some(&doc), &edits, 0).unwrap();
+    schema.validate_edit(None, &edits, 1).unwrap();
+    assert!(matches!(
+        schema.validate_edit(None, &edits, 2),
+        Err(CheckError::Violation(e, _)) if e.kind().keyword() == "minimum"
+    ));
+}
+
+#[test]
 fn only_dependent_fields_need_the_original_document() {
     let schema = compile(json!({
         "properties":{"name":{"minLength":2},"country":true},
