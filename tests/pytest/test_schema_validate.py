@@ -50,3 +50,23 @@ def test_schema_validate_database_isolation(env):
         env.expect('JSON.SCHEMA.VALIDATE', 'user:1').equal([])
     finally:
         env.expect('SELECT', 0).true()
+
+
+def test_schema_validate_masks_root_document(env):
+    env.expect('JSON.SET', 'doc:1', '$', '{"private":"sensitive data"}').ok()
+    env.expect('JSON.SCHEMA.CREATE', 'items', '{"type":"array"}', 'PREFIX', 1, 'doc:').ok()
+    env.expect('JSON.SCHEMA.VALIDATE', 'doc:1').equal([
+        ['items', '$', 'value is not of type "array"']
+    ])
+
+
+def test_schema_validate_limits_message_only(env):
+    field = 'field' * 110
+    schema = {'properties': {field: {'enum': ['😀' * 300]}}}
+    env.expect('JSON.SET', 'doc:1', '$', json.dumps({field: 'secret'})).ok()
+    env.expect('JSON.SCHEMA.CREATE', 'rule', json.dumps(schema), 'PREFIX', 1, 'doc:').ok()
+    [(name, path, message)] = env.cmd('JSON.SCHEMA.VALIDATE', 'doc:1')
+    env.assertEqual([name, path], ['rule', f"$['{field}']"])
+    env.assertTrue(message.startswith('value is not one of "😀'))
+    env.assertTrue(message.endswith('...'))
+    env.assertTrue(len(message.encode('utf-8')) <= 512)

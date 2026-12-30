@@ -418,7 +418,7 @@ pub fn json_schema_validate_command_impl<M: Manager<V: HasSchemaRegistry>>(
                 violations.push(RedisValue::Array(vec![
                     RedisValue::BulkString(name.to_owned()),
                     RedisValue::BulkString(path),
-                    RedisValue::BulkString(error.to_string()),
+                    RedisValue::BulkString(super::validation_message(error.masked())),
                 ]));
             }
         }
