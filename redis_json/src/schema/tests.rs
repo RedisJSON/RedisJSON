@@ -40,12 +40,36 @@ fn property_names_borrow_the_input_without_backend_conversion() {
                 panic!("expected a borrowed property name");
             };
             assert!(std::ptr::eq(text, name));
+            assert!(node.equals_value(&json!(name)));
             assert_eq!(node.to_value().as_ref(), &json!(name));
         });
     }
 
     check::<IValue>("age");
     check::<Value>("שם");
+}
+
+#[test]
+fn literal_equality_preserves_numeric_precision_and_container_semantics() {
+    use jsonschema::json::Node;
+
+    fn check<V: SchemaValue>(doc: &V) {
+        let node = view(doc);
+        assert!(node.equals_value(&json!({"id": u64::MAX, "a": [1.0, 2, 3]})));
+        for different in [
+            json!({"a": [1, 2, 3], "id": u64::MAX - 1}),
+            json!({"a": [1, 3, 2], "id": u64::MAX}),
+            json!({"a": [1, 2], "id": u64::MAX}),
+            json!({"a": [1, 2, 3]}),
+            json!({"a": [1, 2, 3], "other": u64::MAX}),
+        ] {
+            assert!(!node.equals_value(&different));
+        }
+    }
+
+    let doc = json!({"a": [1, 2, 3], "id": u64::MAX});
+    check(&doc);
+    check(&iv(doc));
 }
 
 #[test]
@@ -738,6 +762,8 @@ fn nested_insert_and_remove_project_members_and_length_only_on_the_parent() {
         assert_eq!(object.len(), len);
         assert_eq!(object.members().count(), len);
         assert_eq!(address.child(&path[1]).is_some(), value.is_some());
+        assert!(root.equals_value(expected));
+        assert!(!root.equals_value(original));
         assert_eq!(root.to_value().as_ref(), expected);
         assert_eq!(view(&doc).to_value().as_ref(), original);
     }

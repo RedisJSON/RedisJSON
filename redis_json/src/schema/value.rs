@@ -13,7 +13,7 @@ use std::borrow::Cow;
 use json_path::json_path::PTrackerElement;
 use json_path::select_value::{SelectValue, SelectValueType as Kind, ValueRef};
 use jsonschema::{
-    json::{Array, Json, Node, NodeIdentity, Object},
+    json::{cmp, Array, Json, Node, NodeIdentity, Object},
     JsonType,
 };
 use serde_json::{Number, Value};
@@ -199,7 +199,34 @@ impl<'a, V: SchemaValue> Node<'a, Model<V>> for NodeRef<'a, V> {
         }
     }
 
-    // Materialized only when required by the library, e.g. for literal comparisons.
+    // Walk the literal so we can look up children without boxing the view's iterators.
+    fn equals_value(&self, expected: &Value) -> bool {
+        match expected {
+            Value::Null => self.is_null(),
+            Value::Bool(b) => self.as_boolean() == Some(*b),
+            Value::String(s) => self.as_string().as_deref() == Some(s.as_str()),
+            Value::Number(n) => self
+                .as_number()
+                .is_some_and(|actual| cmp::equal_numbers(&actual, n)),
+            Value::Array(items) => self.as_array().is_some_and(|array| {
+                array.len() == items.len()
+                    && items.iter().enumerate().all(|(i, expected)| {
+                        array
+                            .0
+                            .get_index(i)
+                            .is_some_and(|v| Self::Value(v, None).equals_value(expected))
+                    })
+            }),
+            Value::Object(fields) => self.as_object().is_some_and(|object| {
+                object.len() == fields.len()
+                    && fields.iter().all(|(key, expected)| {
+                        object.get(key).is_some_and(|v| v.equals_value(expected))
+                    })
+            }),
+        }
+    }
+
+    // Materialized only when required by the library, e.g. for error reporting.
     fn to_value(&self) -> Cow<'a, Value> {
         let (v, edit) = match self {
             Self::PropertyName(name) => return Cow::Owned(Value::from(*name)),
