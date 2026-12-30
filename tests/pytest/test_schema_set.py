@@ -550,3 +550,11 @@ def test_schema_set_each_matching_schema_can_reject(env):
         env.expect('JSON.GET', key).equal('{}')
     env.expect('JSON.SET', key, '$.x', '5', 'NX').ok()
     env.expect('JSON.SET', 'item:regular:1', '$', '{"x":6}').ok()
+
+
+def test_schema_set_limits_entire_error(env):
+    name = 'schema' * 90
+    env.expect('JSON.SCHEMA.CREATE', name, '{"minimum":1}', 'PREFIX', 1, 'doc:').ok()
+    env.expect('JSON.SET', 'doc:1', '$', '0').error().contains(
+        ("Schema '" + name)[:505] + '...')
+    env.expect('EXISTS', 'doc:1').equal(0)

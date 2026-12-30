@@ -636,7 +636,9 @@ impl<V: SchemaValue> Rules<V> {
 }
 
 fn violation(name: &str, path: &str, error: impl std::fmt::Display) -> RedisError {
-    RedisError::String(format!("ERR Schema '{name}' failed at {path}: {error}"))
+    RedisError::String(validation_message(format_args!(
+        "ERR Schema '{name}' failed at {path}: {error}"
+    )))
 }
 
 fn check_result<V: SchemaValue>(
