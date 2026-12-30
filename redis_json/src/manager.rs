@@ -25,6 +25,8 @@ use redis_module::{Context, RedisResult, RedisString};
 
 use crate::Format;
 
+pub type SchemaRegistryGuard<V> = redis_module::RedisGILGuard<SchemaRegistry<V>>;
+
 pub struct SetUpdateInfo<P = Vec<String>> {
     pub path: P,
 }

@@ -8,7 +8,6 @@
  */
 
 use super::{DefinitionError, Schema, SchemaValue};
-use lazy_static::lazy_static;
 use radix_trie::Trie;
 use redis_module::{raw, Context, RedisGILGuard};
 use std::{collections::HashMap, rc::Rc};
@@ -55,14 +54,15 @@ pub trait HasSchemaRegistry: SchemaValue {
     fn schema_registry() -> &'static RedisGILGuard<SchemaRegistry<Self>>;
 }
 
+/// Give a manager's local JSON value type its own shared schema registry.
+#[macro_export]
 macro_rules! impl_schema_registry {
     ($value:ty) => {
-        impl HasSchemaRegistry for $value {
-            fn schema_registry() -> &'static RedisGILGuard<SchemaRegistry<Self>> {
-                lazy_static! {
-                    static ref REGISTRY: RedisGILGuard<SchemaRegistry<$value>> =
-                        RedisGILGuard::default();
-                }
+        impl $crate::manager::HasSchemaRegistry for $value {
+            fn schema_registry() -> &'static $crate::manager::SchemaRegistryGuard<Self> {
+                static REGISTRY: ::std::sync::LazyLock<
+                    $crate::manager::SchemaRegistryGuard<$value>,
+                > = ::std::sync::LazyLock::new(::std::default::Default::default);
                 &REGISTRY
             }
         }
@@ -70,6 +70,7 @@ macro_rules! impl_schema_registry {
 }
 
 impl_schema_registry!(ijson::IValue);
+#[cfg(test)]
 impl_schema_registry!(serde_json::Value);
 
 /// Run a registry operation in the calling client's database. Release the
