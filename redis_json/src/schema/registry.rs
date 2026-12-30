@@ -24,7 +24,7 @@ pub(crate) struct PrefixBinding {
 }
 
 pub(crate) struct NamedSchema<V: SchemaValue> {
-    pub(crate) name: Arc<str>,
+    pub(crate) name: Box<str>,
     pub(crate) compiled: Schema<V>,
 }
 
@@ -44,7 +44,7 @@ type PrefixIndex<V> = Trie<Vec<u8>, Vec<IndexedBinding<V>>>;
 
 #[derive(Default)]
 struct Database<V: SchemaValue> {
-    schemas: HashMap<Arc<str>, SchemaEntry<V>>,
+    schemas: HashMap<Box<str>, SchemaEntry<V>>,
     prefixes: PrefixIndex<V>,
 }
 
@@ -138,11 +138,11 @@ impl<V: SchemaValue> SchemaRegistry<V> {
         }
 
         let compiled = Schema::compile(definition).map_err(RegistryError::Definition)?;
-        let name: Arc<str> = name.into();
+        let name: Box<str> = name.into();
         let mut entry = SchemaEntry {
             definition: definition.into(),
             schema: Arc::new(NamedSchema {
-                name: Arc::clone(&name),
+                name: name.clone(),
                 compiled,
             }),
             bindings: Vec::with_capacity(bindings.len()),
@@ -163,7 +163,7 @@ impl<V: SchemaValue> SchemaRegistry<V> {
         self.databases
             .get(&db)
             .into_iter()
-            .flat_map(|database| database.schemas.keys().map(Arc::as_ref))
+            .flat_map(|database| database.schemas.keys().map(Box::as_ref))
     }
 
     /// Deleting a schema also drops its prefix bindings.
