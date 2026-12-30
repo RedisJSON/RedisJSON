@@ -39,7 +39,7 @@ jobs:
       TAG_OR_BRANCH: ${{ steps.set-env.outputs.TAG }}${{ steps.set-env.outputs.BRANCH }}
     steps:
       - name: Checkout
-        uses: actions/checkout@v5
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
       - name: Configure Tracebit canary credentials
         if: github.repository == 'RedisJSON/RedisJSON'
         uses: tracebit-com/tracebit-community-action@b149c6c24dbd25df59fe3c81419a96757a06a2e8 # v1.4.0
@@ -79,7 +79,7 @@ jobs:
         shell: bash -l -eo pipefail {0}
     steps:
       - name: Checkout
-        uses: actions/checkout@v5
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           submodules: 'recursive'
       - name: Configure Tracebit canary credentials
@@ -92,7 +92,7 @@ jobs:
           profile-region: us-east-1
           async: true
       - name: Deps checkout
-        uses: actions/checkout@v5
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           path: setup
           sparse-checkout-cone-mode: false
@@ -104,7 +104,7 @@ jobs:
         working-directory: setup/.install
         run: ./install_script.sh
       - name: Full checkout
-        uses: actions/checkout@v5
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           submodules: recursive
       - name: Setup common
@@ -121,7 +121,7 @@ jobs:
             pip install -r tests/pytest/requirements.txt
           echo ::endgroup::
       - name: Get Redis
-        uses: actions/checkout@v5
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           repository: redis/redis
           ref: ${{ needs.setup-environment.outputs.redis-ref }}

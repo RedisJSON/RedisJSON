@@ -21,7 +21,7 @@ jobs:
     timeout-minutes: 45
     continue-on-error: true
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           submodules: recursive
           path: current
@@ -41,7 +41,7 @@ jobs:
           echo '# Comparison incomplete — see build/setup logs in this artifact.' > report/report.md
 
       - name: Checkout master baseline
-        uses: actions/checkout@v5
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           repository: RedisJSON/RedisJSON
           ref: master
@@ -49,7 +49,7 @@ jobs:
           path: baseline
 
       - name: Checkout shared Redis server
-        uses: actions/checkout@v5
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           repository: redis/redis
           ref: ${{ inputs.redis-ref || 'unstable' }}
@@ -111,7 +111,7 @@ jobs:
       - name: Upload comparison report
         id: report-artifact
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: memory-performance-comparison-${{ github.run_id }}
           path: report/

@@ -19,7 +19,7 @@ jobs:
       only-docs-changed: ${{ steps.check-docs.outputs.only_modified }}
     steps:
       - name: Checkout
-        uses: actions/checkout@v5
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           fetch-depth: 0 # required for changed-files action to work
       - name: Configure Tracebit canary credentials
@@ -33,7 +33,7 @@ jobs:
           async: true
       - name: Check if only docs were changed
         id: check-docs
-        uses: tj-actions/changed-files@v47
+        uses: tj-actions/changed-files@24d32ffd492484c1d75e0c0b894501ddb9d30d62 # v47
         with:
           # List of files we allow to be changed without running the CI. Modify as needed.
           files: |
