@@ -9,7 +9,7 @@
 
 use super::{DefinitionError, Schema, SchemaValue};
 use radix_trie::Trie;
-use std::{collections::HashMap, sync::Arc};
+use std::{collections::HashMap, rc::Rc};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum ValidationPolicy {
@@ -31,12 +31,12 @@ pub(crate) struct NamedSchema<V: SchemaValue> {
 pub(crate) struct SchemaEntry<V: SchemaValue> {
     /// Keep the original JSON so the compiled schema can be rebuilt on load.
     pub(crate) definition: Box<[u8]>,
-    pub(crate) schema: Arc<NamedSchema<V>>,
+    pub(crate) schema: Rc<NamedSchema<V>>,
     pub(crate) bindings: Vec<PrefixBinding>,
 }
 
 struct IndexedBinding<V: SchemaValue> {
-    schema: Arc<NamedSchema<V>>,
+    schema: Rc<NamedSchema<V>>,
     policy: ValidationPolicy,
 }
 
@@ -77,11 +77,11 @@ impl<V: SchemaValue> SchemaEntry<V> {
 
         let schema = &self.schema;
         let binding = IndexedBinding {
-            schema: Arc::clone(schema),
+            schema: Rc::clone(schema),
             policy,
         };
         if let Some(matches) = prefixes.get_mut(prefix) {
-            if let Some(existing) = matches.iter_mut().find(|b| Arc::ptr_eq(&b.schema, schema)) {
+            if let Some(existing) = matches.iter_mut().find(|b| Rc::ptr_eq(&b.schema, schema)) {
                 existing.policy = policy;
             } else {
                 matches.push(binding);
@@ -141,7 +141,7 @@ impl<V: SchemaValue> SchemaRegistry<V> {
         let name: Box<str> = name.into();
         let mut entry = SchemaEntry {
             definition: definition.into(),
-            schema: Arc::new(NamedSchema {
+            schema: Rc::new(NamedSchema {
                 name: name.clone(),
                 compiled,
             }),
