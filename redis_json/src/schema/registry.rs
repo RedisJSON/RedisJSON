@@ -11,22 +11,16 @@ use super::{DefinitionError, Schema, SchemaValue};
 use radix_trie::Trie;
 use std::{collections::HashMap, sync::Arc};
 
-#[derive(Default)]
-pub(crate) struct SchemaRegistry<V: SchemaValue> {
-    databases: HashMap<i32, Database<V>>,
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum ValidationPolicy {
+    #[default]
+    ModifiedOnly,
+    Always,
 }
 
-#[derive(Default)]
-struct Database<V: SchemaValue> {
-    schemas: HashMap<Arc<str>, SchemaEntry<V>>,
-    prefixes: PrefixIndex<V>,
-}
-
-type PrefixIndex<V> = Trie<Vec<u8>, Vec<IndexedBinding<V>>>;
-
-struct IndexedBinding<V: SchemaValue> {
-    schema: Arc<NamedSchema<V>>,
-    policy: ValidationPolicy,
+pub(crate) struct PrefixBinding {
+    pub(crate) prefix: Box<[u8]>,
+    pub(crate) policy: ValidationPolicy,
 }
 
 pub(crate) struct NamedSchema<V: SchemaValue> {
@@ -41,16 +35,22 @@ pub(crate) struct SchemaEntry<V: SchemaValue> {
     pub(crate) bindings: Vec<PrefixBinding>,
 }
 
-pub(crate) struct PrefixBinding {
-    pub(crate) prefix: Box<[u8]>,
-    pub(crate) policy: ValidationPolicy,
+struct IndexedBinding<V: SchemaValue> {
+    schema: Arc<NamedSchema<V>>,
+    policy: ValidationPolicy,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) enum ValidationPolicy {
-    #[default]
-    ModifiedOnly,
-    Always,
+type PrefixIndex<V> = Trie<Vec<u8>, Vec<IndexedBinding<V>>>;
+
+#[derive(Default)]
+struct Database<V: SchemaValue> {
+    schemas: HashMap<Arc<str>, SchemaEntry<V>>,
+    prefixes: PrefixIndex<V>,
+}
+
+#[derive(Default)]
+pub(crate) struct SchemaRegistry<V: SchemaValue> {
+    databases: HashMap<i32, Database<V>>,
 }
 
 #[derive(Debug)]
