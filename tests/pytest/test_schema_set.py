@@ -10,7 +10,7 @@ def test_schema_set_new_document(env):
 
     env.expect('JSON.SET', 'user:1', '$', '{"age":15}', 'XX').equal(None)
     env.expect('JSON.SET', 'user:1', '$', '{"age":15}', 'NX').error().contains(
-        "Schema 'adult' failed at $['age']: 15 is less than the minimum of 18")
+        "Schema 'adult' failed at $['age']: value is less than the minimum of 18")
     env.expect('EXISTS', 'user:1').equal(0)
     env.expect('JSON.SET', 'user:1', '$', '{"age":18}', 'NX').ok()
     env.expect('JSON.SET', 'user:vip:1', '$', '{"age":18}').error().contains("Schema 'vip' failed at $:")

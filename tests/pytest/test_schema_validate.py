@@ -21,6 +21,17 @@ def test_schema_validate_all_matching_schemas(env):
     env.expect('JSON.SCHEMA.VALIDATE', key).equal([])
 
 
+def test_schema_validate_masks_document_values(env):
+    env.expect('JSON.SET', 'doc:1', '$', '{"age":12}').ok()
+    schema = '{"properties":{"age":{"minimum":18}}}'
+    env.expect('JSON.SCHEMA.CREATE', 'adult', schema, 'PREFIX', 1, 'doc:').ok()
+    env.expect('JSON.SCHEMA.VALIDATE', 'doc:1').equal([
+        ['adult', "$['age']", 'value is less than the minimum of 18']
+    ])
+    env.expect('JSON.SET', 'doc:1', '$.age', '13').error().contains(
+        "Schema 'adult' failed at $['age']: value is less than the minimum of 18")
+
+
 def test_schema_validate_paths(env):
     schema = '{"properties":{"0":{"properties":{"a/b~":{"items":{"minimum":1}}}}}}'
     env.expect('JSON.SET', 'doc:1', '$', '{"0":{"a/b~":[1,0]}}').ok()

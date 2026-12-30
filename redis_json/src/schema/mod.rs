@@ -574,7 +574,7 @@ impl<V: SchemaValue> Rules<V> {
             }
             schema.compiled.validate(document).map_err(|error| {
                 let path = view(document).error_path(&[], error.instance_path().as_str());
-                violation(&schema.name, &path, error)
+                violation(&schema.name, &path, error.masked())
             })?;
         }
         Ok(())
@@ -647,7 +647,7 @@ fn check_result<V: SchemaValue>(
 ) -> RedisResult<()> {
     match result {
         Ok(()) | Err(CheckError::UnknownSchemaPath) => Ok(()),
-        Err(CheckError::Violation(error, path)) => Err(violation(name, &path, error)),
+        Err(CheckError::Violation(error, path)) => Err(violation(name, &path, error.masked())),
         Err(CheckError::ParentViolation(keyword)) => {
             let parent = view(document).error_path(&path[..path.len().saturating_sub(1)], "");
             Err(violation(name, &parent, keyword))
