@@ -12,6 +12,12 @@ _WRITES = [
     ('COPY', 1, (), {'v': 2}),
     ('DEL', 1, (), {}),
     ('FORGET', 1, (), {}),
+    ('CLEAR', [1, 2], (), {'v': []}),
+    ('TOGGLE', True, (), {'v': False}),
+    ('STRAPPEND', 'a', ('"b"',), {'v': 'ab'}),
+    ('NUMINCRBY', 2, (3,), {'v': 5}),
+    ('NUMMULTBY', 2, (3,), {'v': 6}),
+    ('NUMPOWBY', 2, (3,), {'v': 8}),
 ]
 
 

@@ -91,3 +91,20 @@ def test_schema_survives_document_delete_and_type_change(env):
     env.expect('DEL', 'doc:1').equal(1)
     env.expect('JSON.SET', 'doc:1', '$', '0').error().contains("Schema 'n'")
     env.expect('EXISTS', 'doc:1').equal(0)
+
+
+def test_same_schema_name_and_key_are_independent_across_databases(env):
+    env.skipOnCluster()
+    env.expect('JSON.SCHEMA.CREATE', 'limit', '{"maximum":5}', 'PREFIX', 1, 'k:').ok()
+    env.expect('JSON.SET', 'k:1', '$', '5').ok()
+    try:
+        env.expect('SELECT', 1).true()
+        env.expect('JSON.SCHEMA.CREATE', 'limit', '{"minimum":6}', 'PREFIX', 1, 'k:').ok()
+        env.expect('JSON.SET', 'k:1', '$', '5').error().contains("Schema 'limit'")
+        env.expect('JSON.SET', 'k:1', '$', '6').ok()
+        env.expect('JSON.SCHEMA.DEL', 'limit').ok()
+        env.expect('JSON.SET', 'k:1', '$', '4').ok()
+    finally:
+        env.expect('SELECT', 0).true()
+    env.expect('JSON.NUMINCRBY', 'k:1', '$', 1).error().contains("Schema 'limit'")
+    env.expect('JSON.GET', 'k:1').equal('5')

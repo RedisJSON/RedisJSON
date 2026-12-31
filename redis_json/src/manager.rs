@@ -9,11 +9,12 @@
 
 pub use crate::schema::{HasSchemaRegistry, SchemaRegistry};
 pub use ijson::FloatType;
-use json_path::json_path::WriteStep;
-use json_path::select_value::SelectValue;
+use json_path::json_path::{PTracker, PTrackerElement, WriteStep};
+use json_path::select_value::{SelectValue, ValueRef};
 use json_path::{compile, json_path::Query};
 use redis_module::key::KeyFlags;
 use serde_json::Number;
+use smallvec::SmallVec;
 use std::borrow::Borrow;
 
 use redis_module::raw::RedisModuleKey;
@@ -44,6 +45,32 @@ pub enum NumOp {
     Incr,
     Mult,
     Pow,
+}
+
+/// Storage operations needed to project and apply edits without serializing the document.
+pub trait WriteValue: HasSchemaRegistry + From<i32> + From<f64> {
+    /// A mutable scalar, which may be a slot in a packed numeric array.
+    type Slot<'a>;
+    fn slot(&mut self) -> Self::Slot<'_>;
+    fn empty_object() -> Self;
+    fn empty_array() -> Self;
+    fn node_mut(&mut self, path: &[PTrackerElement]) -> RedisResult<&mut Self>;
+    fn toggle(value: Self::Slot<'_>) -> RedisResult<bool>;
+    fn num_operation(
+        number: &str,
+        op: NumOp,
+    ) -> impl FnMut(Self::Slot<'_>) -> RedisResult<Number> + '_;
+    fn str_append_operation(json: &str) -> impl FnMut(Self::Slot<'_>) -> RedisResult<usize> + '_;
+    fn prepare_packed<T>(
+        &self,
+        matches: &mut [(PTracker, usize, ValueRef<'_, Self>)],
+        apply: &mut impl FnMut(Self::Slot<'_>) -> RedisResult<T>,
+        replies: &mut [Option<T>],
+        replacements: &mut SmallVec<[(PTracker, Self); 4]>,
+        promotions: &mut Vec<(usize, Self)>,
+    ) -> RedisResult<()>;
+    fn promote(&mut self, path: &[PTrackerElement], value: Self) -> RedisResult<()>;
+    fn store(&mut self, path: &[PTrackerElement], value: Self) -> RedisResult<()>;
 }
 
 pub trait ReadHolder<V: SelectValue> {

@@ -9,10 +9,11 @@
 
 use crate::manager::{
     err_bson_trailing_bytes, err_invalid_path, err_json, err_recursion_limit_exceeded, Manager,
-    NumOp, ReadHolder, WriteHolder,
+    NumOp, ReadHolder, WriteHolder, WriteValue,
 };
 use crate::number::number_op_result;
 use crate::redisjson::normalize_arr_start_index;
+use crate::write_plan::packed;
 use crate::Format;
 use crate::REDIS_JSON_TYPE;
 use bson::{from_document, Document};
@@ -20,14 +21,15 @@ use ijson::array::{ArrayTag, IArray, TryExtend};
 use ijson::{
     DestructuredMut, FPHAConfig, FloatType, INumber, IObject, IString, IValue, IValueDeserSeed,
 };
-use json_path::json_path::{abs_index, range_indexes, WriteStep};
-use json_path::select_value::{SelectValue, MAX_DEPTH};
+use json_path::json_path::{abs_index, range_indexes, PTracker, PTrackerElement, WriteStep};
+use json_path::select_value::{SelectValue, ValueRef, MAX_DEPTH};
 use redis_module::key::{verify_type, KeyFlags, RedisKey, RedisKeyWritable};
 use redis_module::raw::{self as rawmod, RedisModuleKey, Status};
 use redis_module::RedisError;
 use redis_module::{Context, NotifyEvent, RedisResult, RedisString};
 use serde::Serialize;
 use serde_json::Number;
+use smallvec::SmallVec;
 use std::io::Cursor;
 use std::marker::PhantomData;
 use std::mem::size_of;
@@ -75,7 +77,7 @@ pub enum PathValue<'a, 'b: 'a> {
 }
 
 impl<'a, 'b: 'a> PathValue<'a, 'b> {
-    fn get_from_array(array: &'b mut IArray, index: usize) -> Option<Self> {
+    pub(crate) fn get_from_array(array: &'b mut IArray, index: usize) -> Option<Self> {
         if index >= array.len() as usize {
             return None;
         }
@@ -98,7 +100,10 @@ impl<'a, 'b: 'a> PathValue<'a, 'b> {
     }
 }
 
-fn follow_path(path: Vec<String>, root: &mut IValue) -> Option<(PathValue<'_, '_>, usize)> {
+pub(crate) fn follow_path(
+    path: Vec<String>,
+    root: &mut IValue,
+) -> Option<(PathValue<'_, '_>, usize)> {
     path.into_iter().try_fold(
         (PathValue::IValue(root), 0_usize),
         |(target, depth), token| {
@@ -448,7 +453,7 @@ fn arr_trim_walk(
 }
 
 /// TOGGLE on one boolean: its new value.
-fn bool_toggle_at(v: PathValue<'_, '_>) -> RedisResult<bool> {
+pub(crate) fn bool_toggle_at(v: PathValue<'_, '_>) -> RedisResult<bool> {
     let PathValue::IValue(v) = v else {
         return Err(crate::manager::err_bad_object());
     };
@@ -655,6 +660,20 @@ fn str_append_operand(val: &str) -> RedisResult<String> {
     }
 }
 
+/// Decode the suffix once, only if the path matches a string.
+pub(crate) fn str_append_operation(
+    json: &str,
+) -> impl FnMut(PathValue<'_, '_>) -> RedisResult<usize> + '_ {
+    let mut operand = None;
+    move |target| {
+        let suffix = match &operand {
+            Some(value) => value,
+            None => operand.insert(str_append_operand(json)?),
+        };
+        str_append_at(target, suffix)
+    }
+}
+
 enum NumOpResult {
     INumber(INumber),
     U64(u64),
@@ -663,19 +682,48 @@ enum NumOpResult {
 }
 
 /// A decoded NUMINCRBY / NUMMULTBY / NUMPOWBY operand.
-struct NumOperand {
+pub(crate) struct NumOperand {
     value: serde_json::Value,
     as_f64: f64,
 }
 
 impl NumOperand {
-    fn parse(num: &str) -> RedisResult<Self> {
+    pub(crate) fn parse(num: &str) -> RedisResult<Self> {
         let value = serde_json::from_str(num)?;
         let serde_json::Value::Number(n) = &value else {
             return Err(RedisError::Str("bad input number"));
         };
         let as_f64 = n.as_f64().ok_or(crate::manager::err_not_a_number())?;
         Ok(Self { value, as_f64 })
+    }
+
+    pub(crate) fn apply(&self, target: PathValue<'_, '_>, op: NumOp) -> RedisResult<Number> {
+        match op {
+            NumOp::Incr => num_op_at(target, self, i128::checked_add, |a, b| a + b),
+            NumOp::Mult => num_op_at(target, self, i128::checked_mul, |a, b| a * b),
+            NumOp::Pow => num_op_at(
+                target,
+                self,
+                |a, b| a.checked_pow(u32::try_from(b).ok()?),
+                f64::powf,
+            ),
+        }?
+        .into_number()
+    }
+
+    pub(crate) fn operation(
+        num: &str,
+        op: NumOp,
+    ) -> impl FnMut(PathValue<'_, '_>) -> RedisResult<Number> + '_ {
+        // Preserve the existing no-match behavior for invalid operands.
+        let mut operand = None;
+        move |target| {
+            let parsed = match &operand {
+                Some(o) => o,
+                None => operand.insert(Self::parse(num)?),
+            };
+            parsed.apply(target, op)
+        }
     }
 }
 
@@ -844,20 +892,9 @@ impl<'a> IValueKeyHolderWrite<'a> {
         update(paths, root, op_fun)
     }
 
-    fn do_num_op<F1, F2>(
-        &mut self,
-        path: Vec<String>,
-        num: &str,
-        op_int: F1,
-        op_float: F2,
-    ) -> RedisResult<Number>
-    where
-        F1: Fn(i128, i128) -> Option<i128>,
-        F2: Fn(f64, f64) -> f64,
-    {
+    fn do_num_op(&mut self, path: Vec<String>, num: &str, op: NumOp) -> RedisResult<Number> {
         let operand = NumOperand::parse(num)?;
-        let n = self.do_op(path, |v, _depth| num_op_at(v, &operand, op_int, op_float))?;
-        n.into_number()
+        self.do_op(path, |target, _| operand.apply(target, op))
     }
 
     fn get_json_holder(&mut self) -> RedisResult<()> {
@@ -875,6 +912,58 @@ impl<'a> IValueKeyHolderWrite<'a> {
             self.key.set_value(&REDIS_JSON_TYPE, RedisJSON { data })?
         }
         Ok(true)
+    }
+}
+
+impl WriteValue for IValue {
+    type Slot<'a> = PathValue<'a, 'a>;
+    fn slot(&mut self) -> Self::Slot<'_> {
+        PathValue::IValue(self)
+    }
+    fn empty_object() -> Self {
+        IObject::new().into()
+    }
+    fn empty_array() -> Self {
+        IArray::new().into()
+    }
+    fn toggle(value: Self::Slot<'_>) -> RedisResult<bool> {
+        bool_toggle_at(value)
+    }
+    fn num_operation(
+        number: &str,
+        op: NumOp,
+    ) -> impl FnMut(Self::Slot<'_>) -> RedisResult<Number> + '_ {
+        NumOperand::operation(number, op)
+    }
+    fn str_append_operation(json: &str) -> impl FnMut(Self::Slot<'_>) -> RedisResult<usize> + '_ {
+        str_append_operation(json)
+    }
+    fn prepare_packed<T>(
+        &self,
+        matches: &mut [(PTracker, usize, ValueRef<'_, Self>)],
+        apply: &mut impl FnMut(Self::Slot<'_>) -> RedisResult<T>,
+        replies: &mut [Option<T>],
+        replacements: &mut SmallVec<[(PTracker, Self); 4]>,
+        promotions: &mut Vec<(usize, Self)>,
+    ) -> RedisResult<()> {
+        packed::prepare(self, matches, apply, replies, replacements, promotions)
+    }
+    fn promote(&mut self, path: &[PTrackerElement], value: Self) -> RedisResult<()> {
+        packed::promote(self, path, value)
+    }
+    fn store(&mut self, path: &[PTrackerElement], value: Self) -> RedisResult<()> {
+        packed::store(self, path, value)
+    }
+    fn node_mut(&mut self, path: &[PTrackerElement]) -> RedisResult<&mut Self> {
+        path.iter().try_fold(self, |node, step| {
+            match step {
+                PTrackerElement::Key(name) => node
+                    .as_object_mut()
+                    .and_then(|obj| obj.get_mut(name.as_str())),
+                PTrackerElement::Index(i) => node.as_array_mut().and_then(|arr| arr.get_mut(*i)),
+            }
+            .ok_or_else(crate::manager::err_bad_object)
+        })
     }
 }
 
@@ -991,20 +1080,15 @@ impl<'a> WriteHolder<IValue, IValue> for IValueKeyHolderWrite<'a> {
     }
 
     fn incr_by(&mut self, path: Vec<String>, num: &str) -> RedisResult<Number> {
-        self.do_num_op(path, num, i128::checked_add, |f1, f2| f1 + f2)
+        self.do_num_op(path, num, NumOp::Incr)
     }
 
     fn mult_by(&mut self, path: Vec<String>, num: &str) -> RedisResult<Number> {
-        self.do_num_op(path, num, i128::checked_mul, |f1, f2| f1 * f2)
+        self.do_num_op(path, num, NumOp::Mult)
     }
 
     fn pow_by(&mut self, path: Vec<String>, num: &str) -> RedisResult<Number> {
-        self.do_num_op(
-            path,
-            num,
-            |i1, i2| i1.checked_pow(u32::try_from(i2).ok()?),
-            f64::powf,
-        )
+        self.do_num_op(path, num, NumOp::Pow)
     }
 
     fn bool_toggle(&mut self, path: Vec<String>) -> RedisResult<bool> {
@@ -1066,7 +1150,7 @@ impl<'a> WriteHolder<IValue, IValue> for IValueKeyHolderWrite<'a> {
         val: &str,
     ) -> RedisResult<Option<Vec<Option<usize>>>> {
         let root = self.get_value()?.ok_or(RedisError::nonexistent_key())?;
-        let mut operand = None;
+        let mut append = str_append_operation(val);
         for_each_match(root, steps, |v, _depth| {
             let PathValue::IValue(target) = &v else {
                 return Ok(None);
@@ -1074,11 +1158,7 @@ impl<'a> WriteHolder<IValue, IValue> for IValueKeyHolderWrite<'a> {
             if !target.is_string() {
                 return Ok(None);
             }
-            let s = match &operand {
-                Some(s) => s,
-                None => operand.insert(str_append_operand(val)?),
-            };
-            str_append_at(v, s).map(Some)
+            append(v).map(Some)
         })
         .map(Some)
     }
@@ -1108,45 +1188,14 @@ impl<'a> WriteHolder<IValue, IValue> for IValueKeyHolderWrite<'a> {
         num: &str,
         op: NumOp,
     ) -> RedisResult<Option<Vec<Option<Number>>>> {
-        fn run<F1, F2>(
-            root: &mut IValue,
-            steps: &[WriteStep<'_>],
-            num: &str,
-            op_int: F1,
-            op_float: F2,
-        ) -> RedisResult<Vec<Option<Number>>>
-        where
-            F1: Fn(i128, i128) -> Option<i128>,
-            F2: Fn(f64, f64) -> f64,
-        {
-            let mut operand = None;
-            for_each_match(root, steps, |v, _depth| {
-                if let PathValue::IValue(target) = &v {
-                    if !target.is_number() {
-                        return Ok(None);
-                    }
-                }
-                let operand = match &operand {
-                    Some(operand) => operand,
-                    None => operand.insert(NumOperand::parse(num)?),
-                };
-                num_op_at(v, operand, &op_int, &op_float)?
-                    .into_number()
-                    .map(Some)
-            })
-        }
         let root = self.get_value()?.ok_or(RedisError::nonexistent_key())?;
-        match op {
-            NumOp::Incr => run(root, steps, num, i128::checked_add, |f1, f2| f1 + f2),
-            NumOp::Mult => run(root, steps, num, i128::checked_mul, |f1, f2| f1 * f2),
-            NumOp::Pow => run(
-                root,
-                steps,
-                num,
-                |i1, i2| i1.checked_pow(u32::try_from(i2).ok()?),
-                f64::powf,
-            ),
-        }
+        let mut apply = NumOperand::operation(num, op);
+        for_each_match(root, steps, |v, _| {
+            if matches!(&v,PathValue::IValue(target) if !target.is_number()) {
+                return Ok(None);
+            }
+            apply(v).map(Some)
+        })
         .map(Some)
     }
 
