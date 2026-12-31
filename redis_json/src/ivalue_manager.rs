@@ -38,8 +38,6 @@ use std::ptr::null;
 
 use crate::redisjson::RedisJSON;
 
-use crate::array_index::ArrayIndex;
-
 pub struct IValueKeyHolderWrite<'a> {
     key: RedisKeyWritable,
     key_name: RedisString,
@@ -468,7 +466,7 @@ pub(crate) fn bool_toggle_at(v: PathValue<'_, '_>) -> RedisResult<bool> {
 }
 
 /// ARRINSERT on one array: its new length.
-fn arr_insert_at(
+pub(crate) fn arr_insert_at(
     v: PathValue<'_, '_>,
     depth: usize,
     args: &[IValue],
@@ -509,7 +507,7 @@ fn arr_insert_at(
 }
 
 /// ARRPOP on one array: the element removed (none for an empty array).
-fn arr_pop_at(v: PathValue<'_, '_>, index: i64) -> RedisResult<Option<IValue>> {
+pub(crate) fn arr_pop_at(v: PathValue<'_, '_>, index: i64) -> RedisResult<Option<IValue>> {
     let PathValue::IValue(v) = v else {
         return Err(crate::manager::err_bad_object());
     };
@@ -527,24 +525,13 @@ fn arr_pop_at(v: PathValue<'_, '_>, index: i64) -> RedisResult<Option<IValue>> {
 }
 
 /// ARRTRIM on one array: its new length.
-fn arr_trim_at(v: PathValue<'_, '_>, start: i64, stop: i64) -> RedisResult<usize> {
+pub(crate) fn arr_trim_at(v: PathValue<'_, '_>, start: i64, stop: i64) -> RedisResult<usize> {
     let PathValue::IValue(v) = v else {
         return Err(crate::manager::err_bad_object());
     };
     v.as_array_mut()
         .map(|array| {
-            let len = array.len() as i64;
-            let stop = stop.normalize(len);
-            let start = if start < 0 || start < len {
-                start.normalize(len)
-            } else {
-                stop + 1 //  start >=0 && start >= len
-            };
-            let range = if start > stop || len == 0 {
-                0..0 // Return an empty array
-            } else {
-                start..(stop + 1)
-            };
+            let range = crate::array_index::trim_range(start, stop, array.len() as usize);
 
             use ijson::array::ArraySliceMut::*;
             match array.as_mut_slice() {
@@ -632,7 +619,7 @@ fn str_append_at(v: PathValue<'_, '_>, s: &str) -> RedisResult<usize> {
 }
 
 /// ARRAPPEND on one array.
-fn arr_append_at(
+pub(crate) fn arr_append_at(
     v: PathValue<'_, '_>,
     depth: usize,
     args: impl IntoIterator<Item = IValue>,
@@ -937,6 +924,24 @@ impl WriteValue for IValue {
     }
     fn str_append_operation(json: &str) -> impl FnMut(Self::Slot<'_>) -> RedisResult<usize> + '_ {
         str_append_operation(json)
+    }
+    fn insert_values(
+        &mut self,
+        level: usize,
+        values: &[Self],
+        index: Option<i64>,
+        depth: usize,
+    ) -> RedisResult<usize> {
+        match index {
+            Some(i) => arr_insert_at(self.slot(), level, values, i, depth),
+            None => arr_append_at(self.slot(), level, values.iter().cloned(), depth),
+        }
+    }
+    fn pop_value(&mut self, index: i64) -> RedisResult<Option<Self>> {
+        arr_pop_at(self.slot(), index)
+    }
+    fn trim_values(&mut self, start: i64, stop: i64) -> RedisResult<usize> {
+        arr_trim_at(self.slot(), start, stop)
     }
     fn prepare_packed<T>(
         &self,

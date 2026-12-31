@@ -83,6 +83,24 @@ def test_schema_validate_limits_message_only(env):
     env.assertTrue(len(message.encode('utf-8')) <= 512)
 
 
+def test_validate_reports_remaining_errors_after_each_repair(env):
+    key = 'doc:1'
+    env.expect('JSON.SET', key, '$', '{"scores":[-1,2,-3],"name":""}').ok()
+    env.expect('EXPIRE', key, 600).true()
+    deadline = env.cmd('PEXPIRETIME', key)
+    schema = '{"properties":{"scores":{"items":{"minimum":0}},"name":{"minLength":1}}}'
+    env.expect('JSON.SCHEMA.CREATE', 'rules', schema, 'PREFIX', 1, 'doc:').ok()
+    errors = env.cmd('JSON.SCHEMA.VALIDATE', key)
+    env.assertEqual(sorted(e[1] for e in errors), ["$['name']", "$['scores'][0]", "$['scores'][2]"])
+    env.expect('JSON.ARRPOP', key, '$.scores', 0).equal(['-1'])
+    env.expect('JSON.STRAPPEND', key, '$.name', '"A"').equal([1])
+    errors = env.cmd('JSON.SCHEMA.VALIDATE', key)
+    env.assertEqual([e[1] for e in errors], ["$['scores'][1]"])
+    env.expect('JSON.NUMINCRBY', key, '$.scores[1]', 3).equal('[0]')
+    env.expect('JSON.SCHEMA.VALIDATE', key).equal([])
+    env.expect('PEXPIRETIME', key).equal(deadline)
+
+
 def test_validate_repeated_prefixes_do_not_multiply_violations(env):
     key = 'a:b:c:1'
     env.expect('JSON.SET', key, '$', '-1').ok()
