@@ -17,7 +17,7 @@ jobs:
       candidate: ${{ steps.refs.outputs.candidate }}
       skip: ${{ steps.refs.outputs.skip }}
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           persist-credentials: false
       - name: Configure Tracebit canary credentials
@@ -42,7 +42,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 360
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           path: benchmark-driver
           persist-credentials: false
@@ -57,7 +57,7 @@ jobs:
           profile-region: us-east-1
           async: true
       - name: Check out pinned candidate
-        uses: actions/checkout@v5
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           ref: ${{ needs.resolve.outputs.candidate }}
           path: benchmark-master
@@ -65,14 +65,14 @@ jobs:
           persist-credentials: false
 
       - name: Check out pinned baseline
-        uses: actions/checkout@v5
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           ref: ${{ needs.resolve.outputs.baseline }}
           path: benchmark-baseline
           submodules: recursive
           persist-credentials: false
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: '3.11'
 
@@ -116,7 +116,7 @@ jobs:
           python benchmark-driver/tests/benchmarks/benchmark_jobs.py plan --aws --bundle nightly-bundle --shards 5
           tar -czf nightly-bundle.tar.gz nightly-bundle
 
-      - uses: actions/upload-artifact@v6
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
           name: nightly-benchmark-build-${{ github.run_id }}
           path: nightly-bundle.tar.gz
@@ -136,7 +136,7 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
       - name: Configure Tracebit canary credentials
         if: github.repository == 'RedisJSON/RedisJSON'
         uses: tracebit-com/tracebit-community-action@b149c6c24dbd25df59fe3c81419a96757a06a2e8 # v1.4.0

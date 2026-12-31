@@ -15,7 +15,7 @@ jobs:
       matrix:
         shard: [0, 1, 2, 3, 4]
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           submodules: recursive
           persist-credentials: false
@@ -28,21 +28,21 @@ jobs:
           profile: administrator
           profile-region: us-east-1
           async: true
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: '3.11'
       - name: Install benchmark tools
         run: |
           python -m pip install -r tests/benchmarks/requirements.txt
           VERSION=0.14.8 ./deps/readies/bin/getterraform
-      - uses: actions/download-artifact@v7
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
         with:
           name: nightly-benchmark-build-${{ github.run_id }}
       - name: Unpack shared builds
         run: tar -xzf nightly-bundle.tar.gz
 
       - name: Configure AWS credentials
-        uses: aws-actions/configure-aws-credentials@v6
+        uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6
         with:
           aws-access-key-id: ${{ secrets.PERFORMANCE_EC2_ACCESS_KEY }}
           aws-secret-access-key: ${{ secrets.PERFORMANCE_EC2_SECRET_KEY }}
@@ -84,7 +84,7 @@ jobs:
           mkdir -p nightly-results/shard-${{ matrix.shard }}
           tar --exclude='*/datasets' --exclude='*/dump.rdb' \
             -czf shard-${{ matrix.shard }}.tar.gz -C nightly-results shard-${{ matrix.shard }}
-      - uses: actions/upload-artifact@v6
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         if: always()
         with:
           name: nightly-initial-shard-${{ matrix.shard }}-${{ github.run_id }}
@@ -100,7 +100,7 @@ jobs:
     if: ${{ !cancelled() }}
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           persist-credentials: false
       - name: Configure Tracebit canary credentials
@@ -112,14 +112,14 @@ jobs:
           profile: administrator
           profile-region: us-east-1
           async: true
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: '3.11'
       - run: python -m pip install -r tests/benchmarks/requirements.txt
-      - uses: actions/download-artifact@v7
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
         with:
           name: nightly-benchmark-build-${{ github.run_id }}
-      - uses: actions/download-artifact@v7
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
         continue-on-error: true # Merge reports missing shards as failures.
         with:
           pattern: nightly-initial-shard-*-${{ github.run_id }}
@@ -157,7 +157,7 @@ jobs:
           if [ -f nightly-benchmark-results/summary.md ]; then
             cat nightly-benchmark-results/summary.md >> "$GITHUB_STEP_SUMMARY"
           fi
-      - uses: actions/upload-artifact@v6
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         if: always()
         with:
           name: nightly-initial-benchmarks-${{ github.run_id }}

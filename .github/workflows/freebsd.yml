@@ -8,7 +8,7 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
-    - uses: actions/checkout@v5
+    - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
     - name: Configure Tracebit canary credentials
       if: github.repository == 'RedisJSON/RedisJSON'
       uses: tracebit-com/tracebit-community-action@b149c6c24dbd25df59fe3c81419a96757a06a2e8 # v1.4.0
@@ -19,7 +19,7 @@ jobs:
         profile-region: us-east-1
         async: true
     - name: build
-      uses: vmactions/freebsd-vm@v1
+      uses: vmactions/freebsd-vm@6039daf7922cbb2e6f15e364505b13e777a06c45 # v1
       with:
         usesh: true
         sync: rsync
