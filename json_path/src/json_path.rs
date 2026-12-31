@@ -1762,7 +1762,7 @@ impl UserPathTrackerGenerator for DummyTrackerGenerator {
 }
 
 #[allow(dead_code)]
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum PTrackerElement {
     Key(String),
     Index(usize),
