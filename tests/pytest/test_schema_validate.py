@@ -21,10 +21,21 @@ def test_schema_validate_all_matching_schemas(env):
     env.expect('JSON.SCHEMA.VALIDATE', key).equal([])
 
 
+def test_schema_validate_masks_document_values(env):
+    env.expect('JSON.SET', 'doc:1', '$', '{"age":12}').ok()
+    schema = '{"properties":{"age":{"minimum":18}}}'
+    env.expect('JSON.SCHEMA.CREATE', 'adult', schema, 'PREFIX', 1, 'doc:').ok()
+    env.expect('JSON.SCHEMA.VALIDATE', 'doc:1').equal([
+        ['adult', "$['age']", 'value is less than the minimum of 18']
+    ])
+    env.expect('JSON.SET', 'doc:1', '$.age', '13').error().contains(
+        "Schema 'adult' failed at $['age']: value is less than the minimum of 18")
+
+
 def test_schema_validate_paths(env):
     schema = '{"properties":{"0":{"properties":{"a/b~":{"items":{"minimum":1}}}}}}'
-    env.expect('JSON.SCHEMA.CREATE', 'nested', schema, 'PREFIX', 1, 'doc:', 'POLICY', 'ALWAYS').ok()
     env.expect('JSON.SET', 'doc:1', '$', '{"0":{"a/b~":[1,0]}}').ok()
+    env.expect('JSON.SCHEMA.CREATE', 'nested', schema, 'PREFIX', 1, 'doc:', 'POLICY', 'ALWAYS').ok()
     errors = env.cmd('JSON.SCHEMA.VALIDATE', 'doc:1')
     paths = json.loads(env.cmd('JSON.PATH', 'doc:1', '$["0"]["a/b~"][1]'))
     env.assertEqual([row[1] for row in errors], paths)
@@ -41,8 +52,8 @@ def test_schema_validate_errors(env):
 
 def test_schema_validate_database_isolation(env):
     env.skipOnCluster()
-    env.expect('JSON.SCHEMA.CREATE', 'local', 'false', 'PREFIX', 1, 'user:').ok()
     env.expect('JSON.SET', 'user:1', '$', 'null').ok()
+    env.expect('JSON.SCHEMA.CREATE', 'local', 'false', 'PREFIX', 1, 'user:').ok()
     env.assertEqual(len(env.cmd('JSON.SCHEMA.VALIDATE', 'user:1')), 1)
     try:
         env.expect('SELECT', 1).true()
@@ -70,3 +81,16 @@ def test_schema_validate_limits_message_only(env):
     env.assertTrue(message.startswith('value is not one of "😀'))
     env.assertTrue(message.endswith('...'))
     env.assertTrue(len(message.encode('utf-8')) <= 512)
+
+
+def test_validate_repeated_prefixes_do_not_multiply_violations(env):
+    key = 'a:b:c:1'
+    env.expect('JSON.SET', key, '$', '-1').ok()
+    for name in ('one', 'two'):
+        env.expect('JSON.SCHEMA.CREATE', name, '{"minimum":0}', 'PREFIX', 3, 'a:', 'a:b:', 'a:b:c:').ok()
+        env.expect('JSON.SCHEMA.BIND', name, 'PREFIX', 1, 'a:b:', 'POLICY', 'ALWAYS').ok()
+    errors = env.cmd('JSON.SCHEMA.VALIDATE', key)
+    env.assertEqual(sorted(e[:2] for e in errors), [['one', '$'], ['two', '$']])
+    env.expect('JSON.SCHEMA.DEL', 'one').ok()
+    env.expect('JSON.SCHEMA.UNBIND', 'two', 'PREFIX', 2, 'a:b:', 'a:b:c:').equal(2)
+    env.assertEqual([e[:2] for e in env.cmd('JSON.SCHEMA.VALIDATE', key)], [['two', '$']])

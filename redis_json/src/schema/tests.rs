@@ -104,6 +104,41 @@ fn literal_equality_preserves_numeric_precision_and_container_semantics() {
 }
 
 #[test]
+fn set_and_delete_plans_enforce_rules_for_both_backends() {
+    use crate::auto_create::{PreparedSet, SetTarget};
+    use crate::manager::compile_readonly;
+    use crate::write_plan::prepare_delete;
+    use json_path::json_path::PTracker;
+
+    fn check<V: SchemaValue>(doc: V, invalid: V) {
+        let schema = Rc::new(NamedSchema {
+            name: "profile".into(),
+            compiled: super::Schema::<V>::compile(
+                br#"{"required":["age"],"properties":{"age":{"minimum":0}}}"#,
+            )
+            .unwrap(),
+        });
+        let set = PreparedSet::<V, _> {
+            updates: vec![SetTarget::Replace(PTracker {
+                elements: vec![Key("age".into())],
+            })],
+            additions: Ok(vec![]),
+            has_existing_targets: true,
+        };
+        let delete = prepare_delete(&doc, compile_readonly("$.age").unwrap());
+        for policy in [ValidationPolicy::Always, ValidationPolicy::ModifiedOnly] {
+            let rules = Rules(smallvec![(schema.clone(), policy)]);
+            rules.validate_document(&doc).unwrap();
+            assert!(set.validate(&rules, &doc, &invalid).is_err());
+            assert!(delete.validate(&rules, &doc).is_err());
+        }
+    }
+
+    check(json!({"age":1}), json!(-1));
+    check(iv(json!({"age":1})), iv(json!(-1)));
+}
+
+#[test]
 fn both_backends_preserve_unsigned_numbers_and_project_edits() {
     use jsonschema::json::Node;
 
