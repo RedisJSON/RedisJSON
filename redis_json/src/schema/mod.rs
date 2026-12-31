@@ -7,11 +7,10 @@
  * GNU Affero General Public License v3 (AGPLv3).
  */
 
-// MOD-13942: Only tests use the engine until the schema commands are wired up.
-#![cfg_attr(not(test), expect(dead_code))]
+// The write commands start consuming Rules in the next layer.
+#![expect(dead_code)]
 
-//! Compiled Draft 2020-12 checks for RedisJSON values. Policy and path selection
-//! belong to the caller, which knows the proposed edit and its document path.
+//! Compiled Draft 2020-12 checks for RedisJSON documents and prepared writes.
 
 pub(crate) mod commands;
 mod refs;
@@ -21,14 +20,18 @@ pub use registry::{HasSchemaRegistry, SchemaRegistry};
 mod tests;
 mod value;
 
-use std::{collections::HashMap, sync::Arc};
-
 use json_path::json_path::PTrackerElement;
+use std::{collections::HashMap, rc::Rc, sync::Arc};
+
 use jsonschema::{paths::Location, Draft, Retrieve, ValidationError, ValidationOptions, Validator};
+
+use redis_module::{RedisError, RedisResult};
 use refs::{Lookup, NodeIndex};
+use registry::{NamedSchema, ValidationPolicy};
 use serde_json::Value;
 use smallvec::{smallvec, SmallVec};
-use value::{view, Model, SchemaValue};
+pub(crate) use value::SchemaValue;
+use value::{view, Model};
 
 const DIALECT: &str = "https://json-schema.org/draft/2020-12/schema";
 
@@ -81,14 +84,7 @@ pub(crate) enum CheckError<'a> {
     #[error("violates {0}")]
     ParentViolation(&'static str),
     #[error("{}", .0.masked())]
-    Violation(ValidationError<'a>),
-}
-
-// thiserror's #[from] requires a 'static source, but violations borrow the document.
-impl<'a> From<ValidationError<'a>> for CheckError<'a> {
-    fn from(error: ValidationError<'a>) -> Self {
-        Self::Violation(error)
-    }
+    Violation(ValidationError<'a>, String),
 }
 
 /// Child and reference edges are indices, so recursive schemas have no ownership cycles.
@@ -184,12 +180,31 @@ impl Dependencies {
     }
 }
 
-/// The final length is the parent container's size after the proposed change.
-#[derive(Clone, Copy)]
-pub(crate) enum Change {
-    Replace,
-    Insert { final_len: usize },
+/// One final outcome per resolved path. Paths and values stay owned by the writer.
+pub(crate) struct Edit<'a, V> {
+    pub path: &'a [PTrackerElement],
+    pub change: Change<'a, V>,
+}
+
+impl<V> Copy for Edit<'_, V> {}
+impl<V> Clone for Edit<'_, V> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+pub(crate) enum Change<'a, V> {
+    Replace(&'a V),
+    Insert { value: &'a V, final_len: usize },
     Remove { final_len: usize },
+}
+
+// Changes only borrow operands, even when V itself isn't Copy.
+impl<V> Copy for Change<'_, V> {}
+impl<V> Clone for Change<'_, V> {
+    fn clone(&self) -> Self {
+        *self
+    }
 }
 
 struct LocalRules {
@@ -241,12 +256,18 @@ impl LocalRules {
 
 impl<V: SchemaValue> SchemaNode<V> {
     /// Return the first structural keyword violated by an edit to a direct child.
-    fn parent_violation(&self, child: &PTrackerElement, change: Change) -> Option<&'static str> {
+    fn parent_violation(
+        &self,
+        child: &PTrackerElement,
+        change: Change<'_, V>,
+    ) -> Option<&'static str> {
         use PTrackerElement::{Index, Key};
 
         let rules = self.local_rules.as_deref()?;
         match (child, change) {
-            (Key(_), Change::Insert { final_len }) if final_len as u64 > rules.max_properties => {
+            (Key(_), Change::Insert { final_len, .. })
+                if final_len as u64 > rules.max_properties =>
+            {
                 Some("maxProperties")
             }
             (Key(name), Change::Remove { .. })
@@ -257,7 +278,7 @@ impl<V: SchemaValue> SchemaNode<V> {
             (Key(_), Change::Remove { final_len }) if (final_len as u64) < rules.min_properties => {
                 Some("minProperties")
             }
-            (Index(_), Change::Insert { final_len }) if final_len as u64 > rules.max_items => {
+            (Index(_), Change::Insert { final_len, .. }) if final_len as u64 > rules.max_items => {
                 Some("maxItems")
             }
             (Index(_), Change::Remove { final_len }) if (final_len as u64) < rules.min_items => {
@@ -331,20 +352,22 @@ impl<V: SchemaValue> Schema<V> {
         &self.nodes[0]
     }
 
-    pub(crate) fn validate<'a>(&self, document: &'a V) -> Result<(), CheckError<'a>> {
-        self.root().validator.validate(view(document))?;
-        Ok(())
+    pub(crate) fn validate<'a>(&self, document: &'a V) -> Result<(), ValidationError<'a>> {
+        self.root().validator.validate(view(document))
     }
 
-    /// Only affected ancestor rules read the document. For resolved object paths,
-    /// pass the original document. Array paths still require the post-edit document.
-    pub(crate) fn validate_at<'a>(
+    fn validate_edit<'a>(
         &self,
-        path: &'a [PTrackerElement],
-        change: Change,
-        value: Option<&'a V>,
         document: Option<&'a V>,
+        edits: &'a [Edit<'a, V>],
+        position: usize,
     ) -> Result<(), CheckError<'a>> {
+        let Edit { path, change } = edits[position];
+        let root = || {
+            document
+                .map(|v| view(v).with_updates(edits))
+                .ok_or(CheckError::MissingValue)
+        };
         let mut cursor = None;
         let mut descend = |node: &SchemaNode<V>, index: usize| {
             let step = &path[index];
@@ -353,28 +376,30 @@ impl<V: SchemaValue> Schema<V> {
                 .iter()
                 .filter(|rule| rule.dependencies.affected_by(step))
             {
+                // All edits under this parent are adjacent. A rule already checked
+                // for a previous affected child saw the same final state.
+                if edits[..position]
+                    .iter()
+                    .rev()
+                    .take_while(|prior| prior.path.starts_with(&path[..index]))
+                    .any(|prior| {
+                        prior
+                            .path
+                            .get(index)
+                            .is_some_and(|s| rule.dependencies.affected_by(s))
+                    })
+                {
+                    continue;
+                }
                 // Resume at the last checked ancestor instead of walking from the root again.
                 let (depth, mut parent) = match cursor.take() {
                     Some(previous) => previous,
-                    None => {
-                        let mut root = view(document.ok_or(CheckError::MissingValue)?);
-                        if path
-                            .iter()
-                            .all(|step| matches!(step, PTrackerElement::Key(_)))
-                        {
-                            let proposed = match change {
-                                Change::Remove { .. } => None,
-                                _ => Some(value.ok_or(CheckError::MissingValue)?),
-                            };
-                            root = root.with_edit(path, change, proposed);
-                        }
-                        (0, root)
-                    }
+                    None => (0, root()?),
                 };
                 for segment in &path[depth..index] {
                     parent = parent.child(segment).ok_or(CheckError::MissingValue)?;
                 }
-                rule.validator.validate(parent.clone())?;
+                parent.validate(&rule.validator, &path[..index])?;
                 cursor = Some((index, parent));
             }
             if index + 1 == path.len() {
@@ -395,12 +420,11 @@ impl<V: SchemaValue> Schema<V> {
             })
         };
         let finish = |node: &SchemaNode<V>| {
-            if matches!(change, Change::Remove { .. }) {
-                return Ok(());
-            }
-            node.validator
-                .validate(view(value.ok_or(CheckError::MissingValue)?))?;
-            Ok(())
+            let target = match change {
+                Change::Remove { .. } => return Ok(()),
+                Change::Replace(v) | Change::Insert { value: v, .. } => view(v),
+            };
+            target.validate(&node.validator, path)
         };
 
         // Plain references are already direct edges. Only a $ref with sibling
@@ -424,7 +448,7 @@ impl<V: SchemaValue> Schema<V> {
         &self,
         start: NodeId,
         steps: std::ops::Range<usize>,
-        change: Change,
+        change: Change<'_, V>,
         mut descend: impl FnMut(&SchemaNode<V>, usize) -> Result<Option<NodeId>, CheckError<'a>>,
         finish: impl Fn(&SchemaNode<V>) -> Result<(), CheckError<'a>>,
     ) -> Result<(), CheckError<'a>> {
@@ -467,5 +491,100 @@ impl<V: SchemaValue> Schema<V> {
         document: &'a V,
     ) -> impl Iterator<Item = ValidationError<'a>> + 'a {
         self.root().validator.iter_errors(view(document))
+    }
+}
+
+/// Ordered bindings for a single destination. One matching schema fits inline.
+#[derive(Default)]
+pub(crate) struct Rules<V: SchemaValue>(SmallVec<[(Rc<NamedSchema<V>>, ValidationPolicy); 1]>);
+
+impl<V: SchemaValue> Rules<V> {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub(crate) fn validate_document(&self, document: &V) -> RedisResult<()> {
+        for (i, (schema, _)) in self.0.iter().enumerate() {
+            if self.0[..i]
+                .iter()
+                .any(|(previous, _)| Rc::ptr_eq(previous, schema))
+            {
+                continue;
+            }
+            schema.compiled.validate(document).map_err(|error| {
+                let path = view(document).error_path(&[], error.instance_path().as_str());
+                violation(&schema.name, &path, error.masked())
+            })?;
+        }
+        Ok(())
+    }
+
+    /// Sort only the borrowed edits, preserving the writer's mutation and reply order.
+    pub(crate) fn validate<'a>(
+        &self,
+        document: &V,
+        edits: impl IntoIterator<Item = Edit<'a, V>>,
+    ) -> RedisResult<()> {
+        if self.is_empty() {
+            return Ok(());
+        }
+        let mut sorted: SmallVec<[_; 4]> = edits.into_iter().collect();
+        sorted.sort_unstable_by_key(|edit| edit.path);
+        self.validate_sorted(document, &sorted)
+    }
+
+    pub(crate) fn validate_sorted(&self, document: &V, edits: &[Edit<'_, V>]) -> RedisResult<()> {
+        if edits.is_empty() {
+            return Ok(());
+        }
+        debug_assert!(edits.windows(2).all(|w| w[0].path < w[1].path));
+        if let [Edit {
+            path: [],
+            change: Change::Replace(value),
+        }] = edits
+        {
+            return self.validate_document(value);
+        }
+        for (schema, policy) in &self.0 {
+            let name = &schema.name;
+            match policy {
+                ValidationPolicy::Always => {
+                    let result = view(document)
+                        .with_updates(edits)
+                        .validate(&schema.compiled.root().validator, &[]);
+                    check_result(name, document, &[], result)?;
+                }
+                ValidationPolicy::ModifiedOnly => {
+                    for (i, edit) in edits.iter().enumerate() {
+                        let result = schema.compiled.validate_edit(Some(document), edits, i);
+                        check_result(name, document, edit.path, result)?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+fn violation(name: &str, path: &str, error: impl std::fmt::Display) -> RedisError {
+    RedisError::String(validation_message(format_args!(
+        "ERR Schema '{name}' failed at {path}: {error}"
+    )))
+}
+
+fn check_result<V: SchemaValue>(
+    name: &str,
+    document: &V,
+    path: &[PTrackerElement],
+    result: Result<(), CheckError<'_>>,
+) -> RedisResult<()> {
+    match result {
+        Ok(()) | Err(CheckError::UnknownSchemaPath) => Ok(()),
+        Err(CheckError::Violation(error, path)) => Err(violation(name, &path, error.masked())),
+        Err(CheckError::ParentViolation(keyword)) => {
+            let parent = view(document).error_path(&path[..path.len().saturating_sub(1)], "");
+            Err(violation(name, &parent, keyword))
+        }
+        Err(CheckError::MissingValue) => Err(RedisError::Str("ERR missing schema change value")),
     }
 }
