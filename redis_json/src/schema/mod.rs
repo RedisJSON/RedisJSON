@@ -7,9 +7,6 @@
  * GNU Affero General Public License v3 (AGPLv3).
  */
 
-// The write commands start consuming Rules in the next layer.
-#![expect(dead_code)]
-
 //! Compiled Draft 2020-12 checks for RedisJSON documents and prepared writes.
 
 pub(crate) mod commands;

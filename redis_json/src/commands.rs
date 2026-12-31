@@ -8,10 +8,10 @@
  */
 
 use crate::auto_create::{
-    apply_copy, attach_creations, auto_create_enabled, copy_reply, has_write_target,
-    needs_creation, nest_in_objects, nothing_to_write, prepare_copy, prepare_new_document,
-    prepare_set, root_key_chain, seed_missing_paths, seed_missing_paths_compiled,
-    validate_legacy_creation_path, validate_set_parent, PreparedSet, Seed,
+    attach_creations, auto_create_enabled, copy_reply, has_write_target, needs_creation,
+    nest_in_objects, nothing_to_write, prepare_copy, prepare_new_document, prepare_set,
+    root_key_chain, seed_missing_paths, seed_missing_paths_compiled, validate_legacy_creation_path,
+    validate_set_parent, PreparedSet, Seed,
 };
 use crate::defrag::defrag_info;
 use crate::formatter::ReplyFormatOptions;
@@ -33,19 +33,18 @@ use redis_module::{NextArg, RedisError, RedisResult, RedisString, REDIS_OK};
 use std::borrow::Borrow;
 use std::cmp::Ordering;
 use std::collections::{BTreeSet, HashSet};
-use std::mem;
 use std::ops::ControlFlow;
 use std::str::FromStr;
 
-use json_path::json_path::WriteStep;
+use crate::schema::{HasSchemaRegistry, Rules};
+use json_path::json_path::{PTracker, PTrackerElement, WriteStep};
 use json_path::{
     calc_once, calc_once_with_paths, compile, json_path::Query, json_path::UserPathTracker,
 };
 
 use serde_json::{Number, Value};
 
-use itertools::FoldWhile::{Continue, Done};
-use itertools::{EitherOrBoth, Itertools};
+use itertools::Itertools;
 use serde::{Serialize, Serializer};
 
 const CMD_ARG_NOESCAPE: &str = "NOESCAPE";
@@ -516,7 +515,7 @@ fn reply_copy_map(ctx: &Context, replies: Vec<(String, RedisValue)>) -> RedisRes
     Ok(RedisValue::NoReply)
 }
 
-pub fn json_copy_command_impl<M: Manager>(
+pub fn json_copy_command_impl<M: Manager<V: HasSchemaRegistry>>(
     manager: M,
     ctx: &Context,
     args: Vec<RedisString>,
@@ -571,6 +570,7 @@ pub fn json_copy_command_impl<M: Manager>(
             selected.path_tracker.unwrap().to_string_path(),
         )
     };
+    let rules = Rules::<M::V>::for_key(ctx, destination_key.as_slice());
     let mut destination = manager.open_key_write(ctx, destination_key)?;
     let (replies, any_written) = match destination.get_value()? {
         None if option == SetOptions::AlreadyExists => return reply_copy_map(ctx, Vec::new()),
@@ -582,6 +582,7 @@ pub fn json_copy_command_impl<M: Manager>(
                 .ok_or_else(err_invalid_path)?;
             let reply_path = KeyValue::<M::V>::format_path(selected.path_tracker.as_ref().unwrap());
             let serialized = serde_json::to_string(selected.res.as_ref())?;
+            rules.validate_document(doc.borrow())?;
             let written = destination.set_value(Vec::new(), doc)?;
             (vec![copy_reply(reply_path, serialized, written)], written)
         }
@@ -605,7 +606,8 @@ pub fn json_copy_command_impl<M: Manager>(
                 same_key.then_some(source_location.as_slice()),
                 auto_create_enabled(),
             )?;
-            apply_copy::<M::O, M::V>(&mut destination, plan, &value)?
+            plan.validate(&rules, doc, value.borrow())?;
+            plan.apply(&mut destination, &value)?
         }
     };
     if any_written {
@@ -738,7 +740,7 @@ macro_rules! json_set_command {
         $item
     };
 }
-pub fn json_set_command_impl<M: Manager>(
+pub fn json_set_command_impl<M: Manager<V: HasSchemaRegistry>>(
     manager: M,
     ctx: &Context,
     args: Vec<RedisString>,
@@ -778,6 +780,7 @@ pub fn json_set_command_impl<M: Manager>(
         };
     }
 
+    let rules = Rules::<M::V>::for_key(ctx, key.as_slice());
     let mut redis_key = manager.open_key_write(ctx, key)?;
     let current = redis_key.get_value()?;
 
@@ -787,6 +790,7 @@ pub fn json_set_command_impl<M: Manager>(
         (Some(doc), op) => {
             if path == JSON_ROOT_PATH {
                 if op != SetOptions::NotExists {
+                    rules.validate_document(val.borrow())?;
                     redis_key.set_value(vec![], val)?;
                     redis_key.notify_keyspace_event(ctx, "json.set")?;
                     manager.apply_changes(ctx);
@@ -796,35 +800,31 @@ pub fn json_set_command_impl<M: Manager>(
                 }
             } else {
                 let query = compile(path.get_path())?;
-                let PreparedSet {
-                    updates: update_info,
-                    additions,
-                    has_existing_targets,
-                } = prepare_set(&manager, doc, query.clone(), &val, op)?;
-                if update_info.is_empty() && additions.as_ref().is_ok_and(Vec::is_empty) {
+                let plan = crate::auto_create::prepare_set_with(
+                    &manager,
+                    doc,
+                    query.clone(),
+                    &val,
+                    op,
+                    auto_create_enabled(),
+                    None,
+                )?;
+                if plan.additions.is_ok() {
+                    plan.validate(&rules, doc, val.borrow())?;
+                }
+                if plan.updates.is_empty() && plan.additions.as_ref().is_ok_and(Vec::is_empty) {
                     // NX omits existing targets from the updates, so an empty
                     // creation list can mean that every target already exists.
                     let nx_has_existing_targets = op == SetOptions::NotExists
                         && auto_create_enabled()
-                        && has_existing_targets;
+                        && plan.has_existing_targets;
                     if op == SetOptions::AlreadyExists || nx_has_existing_targets {
                         Ok(RedisValue::Null)
                     } else {
                         nothing_to_write(query, doc)
                     }
                 } else {
-                    let created = attach_creations::<M>(&mut redis_key, additions)
-                        .apply_partial_changes_on_error(
-                            &manager,
-                            &mut redis_key,
-                            ctx,
-                            "json.set",
-                        )?;
-                    let result: ApplyUpdatesResult = if update_info.is_empty() {
-                        ApplyUpdatesResult::AllUpdated
-                    } else {
-                        apply_updates::<M>(&mut redis_key, val, update_info)
-                    };
+                    let (created, result) = plan.apply(&manager, &mut redis_key, ctx, val)?;
                     // If anything changed, notify the keyspace event.
                     // But only return OK if all paths are updated, otherwise return null
                     if created || result.any_updated() {
@@ -846,6 +846,7 @@ pub fn json_set_command_impl<M: Manager>(
             // the path has a segment we cannot invent.
             // prepare_new_document translates that missing chain into an error.
             let doc = prepare_new_document(&manager, &path, val)?;
+            rules.validate_document(doc.borrow())?;
             redis_key.set_value(Vec::new(), doc)?;
             redis_key.notify_keyspace_event(ctx, "json.set")?;
             manager.apply_changes(ctx);
@@ -1323,14 +1324,33 @@ impl From<bool> for ApplyUpdatesResult {
     }
 }
 
+impl<O> PreparedSet<O, crate::auto_create::SetTarget> {
+    fn apply<M: Manager<O = O>>(
+        self,
+        manager: &M,
+        key: &mut M::WriteHolder,
+        ctx: &Context,
+        value: O,
+    ) -> RedisResult<(bool, ApplyUpdatesResult)> {
+        let created = attach_creations::<M>(key, self.additions)
+            .apply_partial_changes_on_error(manager, key, ctx, "json.set")?;
+        let result = if self.updates.is_empty() {
+            ApplyUpdatesResult::AllUpdated
+        } else {
+            apply_updates::<M>(key, value, self.updates)
+        };
+        Ok((created, result))
+    }
+}
+
 fn apply_updates<M: Manager>(
     redis_key: &mut M::WriteHolder,
     value: M::O,
-    mut update_info: Vec<UpdateInfo>,
+    mut update_info: Vec<impl Into<UpdateInfo>>,
 ) -> ApplyUpdatesResult {
-    // If there is only one update info, we can avoid cloning the value
+    // Convert each target only when writing it. A single target can take the value.
     if update_info.len() == 1 {
-        match update_info.pop().unwrap() {
+        match update_info.pop().unwrap().into() {
             UpdateInfo::SUI(sui) => redis_key.set_value(sui.path, value),
             UpdateInfo::AUI(aui) => redis_key.dict_add(aui.path, &aui.key, value),
         }
@@ -1340,7 +1360,7 @@ fn apply_updates<M: Manager>(
         update_info
             .into_iter()
             .map(|ui| {
-                match ui {
+                match ui.into() {
                     UpdateInfo::SUI(sui) => redis_key.set_value(sui.path, value.clone()),
                     UpdateInfo::AUI(aui) => redis_key.dict_add(aui.path, &aui.key, value.clone()),
                 }
@@ -1492,37 +1512,26 @@ where
 ///               pop `$.a[0]` → `[1,2]`,
 ///               pop `$.a`    → `[[1,2]]`   (parent is last, indices still valid)
 fn compare_paths_for_mutation(v1: &[String], v2: &[String]) -> Ordering {
-    v1.iter()
-        .zip_longest(v2.iter())
-        .fold_while(Ordering::Equal, |_acc, v| {
-            match v {
-                EitherOrBoth::Left(_) => Done(Ordering::Less), // Shorter paths after longer paths
-                EitherOrBoth::Right(_) => Done(Ordering::Greater), // Shorter paths after longer paths
-                EitherOrBoth::Both(p1, p2) => {
-                    let i1 = p1.parse::<usize>();
-                    let i2 = p2.parse::<usize>();
-                    match (i1, i2) {
-                        (Err(_), Err(_)) => match p1.cmp(p2) {
-                            // String compare
-                            Ordering::Less => Done(Ordering::Less),
-                            Ordering::Equal => Continue(Ordering::Equal),
-                            Ordering::Greater => Done(Ordering::Greater),
-                        },
-                        (Ok(_), Err(_)) => Done(Ordering::Greater), //String before Numeric
-                        (Err(_), Ok(_)) => Done(Ordering::Less),    //String before Numeric
-                        (Ok(i1), Ok(i2)) => {
-                            // Numeric compare - higher indices before lower ones
-                            match i2.cmp(&i1) {
-                                Ordering::Greater => Done(Ordering::Greater),
-                                Ordering::Less => Done(Ordering::Less),
-                                Ordering::Equal => Continue(Ordering::Equal),
-                            }
-                        }
-                    }
-                }
-            }
-        })
-        .into_inner()
+    compare_steps(v1, v2, |s| s.parse().ok())
+}
+
+pub(crate) fn compare_steps<S: Ord>(
+    a: &[S],
+    b: &[S],
+    index: impl Fn(&S) -> Option<usize>,
+) -> Ordering {
+    for (left, right) in a.iter().zip(b) {
+        let order = match (index(left), index(right)) {
+            (None, None) => left.cmp(right),
+            (Some(_), None) => Ordering::Greater,
+            (None, Some(_)) => Ordering::Less,
+            (Some(i), Some(j)) => j.cmp(&i),
+        };
+        if !order.is_eq() {
+            return order;
+        }
+    }
+    b.len().cmp(&a.len())
 }
 
 /// Sort `(original_index, path)` pairs for safe in-place mutation.
@@ -1546,49 +1555,38 @@ pub(crate) fn sort_paths_for_mutation(indexed_paths: &mut [(usize, Vec<String>)]
 /// And longer paths precede shorter paths
 /// And if a path is a sub-path of the other, then only paths with shallower hierarchy (closer to the top-level) remain
 pub fn prepare_paths_for_updating(paths: &mut Vec<Vec<String>>) {
-    prune_update_paths(paths, Vec::as_slice);
+    prune_update_paths(paths, Vec::as_slice, |s| s.parse().ok());
 }
 
-/// Keep the typed payload attached while applying the existing string-path rules.
-/// In particular, numeric object keys retain SET's historical mutation order.
-pub(crate) fn prepare_typed_paths_for_updating(paths: &mut Vec<json_path::json_path::PTracker>) {
-    use json_path::json_path::PTrackerElement;
-
-    if paths.len() < 2 {
-        return;
+// Preserve numeric object-key ordering without converting typed paths to strings.
+pub(crate) fn typed_index(step: &PTrackerElement) -> Option<usize> {
+    match step {
+        PTrackerElement::Key(key) => key.parse().ok(),
+        PTrackerElement::Index(index) => Some(*index),
     }
-    let mut keyed: Vec<_> = mem::take(paths)
-        .into_iter()
-        .map(|tracker| {
-            let path: Vec<String> = tracker
-                .elements
-                .iter()
-                .map(|element| match element {
-                    PTrackerElement::Key(key) => key.clone(),
-                    PTrackerElement::Index(index) => index.to_string(),
-                })
-                .collect();
-            (path, tracker)
-        })
-        .collect();
-    prune_update_paths(&mut keyed, |(path, _)| path.as_slice());
-    *paths = keyed.into_iter().map(|(_, tracker)| tracker).collect();
 }
 
-fn prune_update_paths<T>(paths: &mut Vec<T>, path_of: impl Fn(&T) -> &[String]) {
+pub(crate) fn prepare_typed_paths_for_updating(paths: &mut Vec<PTracker>) {
+    prune_update_paths(paths, |p| &p.elements, typed_index);
+}
+
+pub(crate) fn prune_update_paths<T, S: Ord + std::hash::Hash>(
+    paths: &mut Vec<T>,
+    path_of: impl Fn(&T) -> &[S],
+    index: impl Fn(&S) -> Option<usize>,
+) {
     if paths.len() < 2 {
         // No need to reorder when there are less than 2 paths
         return;
     }
     // Break numeric ties so equal paths are adjacent before deduplication.
     paths.sort_by(|v1, v2| {
-        compare_paths_for_mutation(path_of(v1), path_of(v2))
-            .then_with(|| path_of(v1).cmp(path_of(v2)))
+        compare_steps(path_of(v1), path_of(v2), &index).then_with(|| path_of(v1).cmp(path_of(v2)))
     });
     paths.dedup_by(|v1, v2| path_of(v1) == path_of(v2));
     // Remove paths which are nested by others (on each sub-tree only top most ancestor should be deleted)
     // (TODO: Add a mode in which the jsonpath selector will already skip nested paths)
-    let all_paths: HashSet<&[String]> = paths.iter().map(&path_of).collect();
+    let all_paths: HashSet<&[S]> = paths.iter().map(&path_of).collect();
     let depths: BTreeSet<usize> = paths.iter().map(|value| path_of(value).len()).collect();
     let is_nested: Vec<bool> = paths
         .iter()
@@ -1602,12 +1600,8 @@ fn prune_update_paths<T>(paths: &mut Vec<T>, path_of: impl Fn(&T) -> &[String]) 
                 .any(|&prefix_len| all_paths.contains(&path[..prefix_len]))
         })
         .collect();
-    let kept: Vec<T> = mem::take(paths)
-        .into_iter()
-        .zip(is_nested)
-        .filter_map(|(path, is_nested)| (!is_nested).then_some(path))
-        .collect();
-    *paths = kept;
+    let mut nested = is_nested.into_iter();
+    paths.retain(|_| !nested.next().unwrap());
 }
 
 ///
@@ -1642,7 +1636,7 @@ macro_rules! json_del_command {
     };
 }
 
-pub fn json_del_command_impl<M: Manager>(
+pub fn json_del_command_impl<M: Manager<V: HasSchemaRegistry>>(
     manager: M,
     ctx: &Context,
     args: Vec<RedisString>,
@@ -1655,14 +1649,13 @@ pub fn json_del_command_impl<M: Manager>(
         Some(s) => Path::new(s.try_as_str()?),
     };
 
+    let rules = Rules::<M::V>::for_key(ctx, key.as_slice());
     let mut redis_key = manager.open_key_write(ctx, key)?;
     let deleted = if let Some(doc) = redis_key.get_value()? {
         if path != JSON_ROOT_PATH {
-            let mut paths = find_paths(path.get_path(), doc, |_| true)?;
-            prepare_paths_for_updating(&mut paths);
-            paths
-                .into_iter()
-                .try_fold(0, |acc, p| redis_key.delete_path(p).map(|v| acc + v as i64))?
+            let plan = crate::write_plan::prepare_delete(doc, compile_readonly(path.get_path())?);
+            plan.validate(&rules, doc)?;
+            plan.apply(&mut redis_key)?
         } else {
             1
         }
