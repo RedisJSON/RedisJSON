@@ -17,7 +17,8 @@ jobs:
           profile-region: us-east-1
           async: true
       - name: Spellcheck
-        uses: rojopolis/spellcheck-github-actions@403efe0642148e94ecb3515e89c767b85a32371a # 0.45.0
-        with:
-          config_path: .github/spellcheck-settings.yml
-          task_name: Markdown
+        # Run the spellcheck 0.45.0 image directly because the action uses a mutable tag.
+        uses: docker://jonasbn/github-action-spellcheck@sha256:8259df6c0e168a4d21d89049fd64b011f719b1b4fe3f02d95e40a4dd37587d65
+        env:
+          INPUT_CONFIG_PATH: .github/spellcheck-settings.yml
+          INPUT_TASK_NAME: Markdown
