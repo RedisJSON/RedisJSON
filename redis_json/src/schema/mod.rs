@@ -13,8 +13,10 @@
 //! Compiled Draft 2020-12 checks for RedisJSON values. Policy and path selection
 //! belong to the caller, which knows the proposed edit and its document path.
 
+pub(crate) mod commands;
 mod refs;
 mod registry;
+pub use registry::{HasSchemaRegistry, SchemaRegistry};
 #[cfg(test)]
 mod tests;
 mod value;
@@ -29,6 +31,34 @@ use smallvec::{smallvec, SmallVec};
 use value::{view, Model, SchemaValue};
 
 const DIALECT: &str = "https://json-schema.org/draft/2020-12/schema";
+
+/// Stop formatting at the byte limit instead of building an unbounded error first.
+fn validation_message(error: impl std::fmt::Display) -> String {
+    use std::fmt::{self, Write};
+
+    const LIMIT: usize = 512;
+    struct Message(String);
+
+    impl Write for Message {
+        fn write_str(&mut self, text: &str) -> fmt::Result {
+            let remaining = LIMIT - self.0.len();
+            if text.len() <= remaining {
+                self.0.push_str(text);
+                return Ok(());
+            }
+            self.0
+                .push_str(&text[..text.floor_char_boundary(remaining)]);
+            Err(fmt::Error)
+        }
+    }
+
+    let mut message = Message(String::new());
+    if write!(message, "{error}").is_err() {
+        message.0.truncate(message.0.floor_char_boundary(LIMIT - 3));
+        message.0.push_str("...");
+    }
+    message.0
+}
 
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum DefinitionError {

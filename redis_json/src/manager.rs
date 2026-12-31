@@ -7,6 +7,7 @@
  * GNU Affero General Public License v3 (AGPLv3).
  */
 
+pub use crate::schema::{HasSchemaRegistry, SchemaRegistry};
 pub use ijson::FloatType;
 use json_path::json_path::WriteStep;
 use json_path::select_value::SelectValue;
@@ -23,6 +24,8 @@ use redis_module::RedisError;
 use redis_module::{Context, RedisResult, RedisString};
 
 use crate::Format;
+
+pub type SchemaRegistryGuard<V> = redis_module::RedisGILGuard<SchemaRegistry<V>>;
 
 pub struct SetUpdateInfo<P = Vec<String>> {
     pub path: P,

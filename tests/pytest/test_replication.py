@@ -29,7 +29,7 @@ READ_K = [['JSON.GET', 'k', '$'], ['JSON.TYPE', 'k', '$']]
 # the form most likely to diverge: a mid-array index over a tail append, a
 # null-valued merge (which deletes) over a plain overwrite, a create-on-write
 # over an overwrite of an existing key.
-ROWS = [
+DOCUMENT_ROWS = [
     ('json.set', None, ['JSON.SET', 'k', '$', '{"a":1,"arr":[1,2,3]}'], READ_K),
     ('json.copy', BASE, ['JSON.COPY', 'k', '$.o', 'copy', '$', 'NX'],
      READ_K + [['JSON.GET', 'copy', '$'], ['JSON.TYPE', 'copy', '$']]),
@@ -52,6 +52,21 @@ ROWS = [
     ('json.arrpop', BASE, ['JSON.ARRPOP', 'k', '$.arr', '1'], READ_K),
     ('json.arrtrim', BASE, ['JSON.ARRTRIM', 'k', '$.arr', '1', '2'], READ_K),
     ('json.clear', BASE, ['JSON.CLEAR', 'k', '$.arr'], READ_K),
+]
+
+# Registry writes replicate but do not touch keys that BLESS can mark.
+ROWS = DOCUMENT_ROWS + [
+    ('json.schema.create', None,
+     ['JSON.SCHEMA.CREATE', 'replicated_schema', '{"type":"object"}', 'PREFIX', 1, 'user:', 'POLICY', 'ALWAYS'],
+     [['JSON.SCHEMA.GET', 'replicated_schema']]),
+    ('json.schema.bind', [['JSON.SCHEMA.CREATE', 'to_bind', 'true']],
+     ['JSON.SCHEMA.BIND', 'to_bind', 'PREFIX', 2, 'user:', 'admin:', 'POLICY', 'ALWAYS'],
+     [['JSON.SCHEMA.BINDS', 'to_bind']]),
+    ('json.schema.unbind', [['JSON.SCHEMA.CREATE', 'to_unbind', 'true', 'PREFIX', 3, 'user:', 'admin:', 'other:']],
+     ['JSON.SCHEMA.UNBIND', 'to_unbind', 'PREFIX', 2, 'user:', 'admin:'],
+     [['JSON.SCHEMA.BINDS', 'to_unbind']]),
+    ('json.schema.del', [['JSON.SCHEMA.CREATE', 'to_delete', 'true', 'PREFIX', 1, 'user:']],
+     ['JSON.SCHEMA.DEL', 'to_delete'], [['JSON.SCHEMA.GET', 'to_delete']]),
 ]
 
 # Write commands deliberately not in ROWS, with the reason. Keep this empty.
@@ -94,6 +109,10 @@ def _verify_row(env, master, slave, cmd, setup, write, reads):
     master.execute_command('FLUSHALL')
     for spec in (setup or []):
         master.execute_command(*spec)
+    if cmd == 'json.schema.del':
+        # A missing schema after DEL only proves propagation if it existed on the replica.
+        env.assertEqual(master.execute_command('WAIT', 1, WAIT_TIMEOUT_MS), 1)
+        env.assertEqual(_read_slave(slave, reads[0]), 'true')
     master.execute_command(*write)
 
     acked = master.execute_command('WAIT', 1, WAIT_TIMEOUT_MS)
@@ -102,7 +121,10 @@ def _verify_row(env, master, slave, cmd, setup, write, reads):
 
     for spec in reads:
         got = master.execute_command(*spec)
-        env.assertFalse(_is_trivial(got), message=f'{cmd}: master {spec[0]} returned a default value')
+        if cmd == 'json.schema.del':
+            env.assertEqual(got, None)
+        else:
+            env.assertFalse(_is_trivial(got), message=f'{cmd}: master {spec[0]} returned a default value')
         env.assertEqual(got, _read_slave(slave, spec), message=f'{cmd}: {spec[0]} diverged')
 
 

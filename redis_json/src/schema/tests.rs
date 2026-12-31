@@ -24,6 +24,19 @@ fn compile(schema: Value) -> Schema {
 }
 
 #[test]
+fn validation_message_respects_utf8_and_the_exact_byte_limit() {
+    let exact = "😀".repeat(128);
+    assert_eq!(validation_message(&exact), exact);
+    // Overflow in a later write must also leave room for the ellipsis.
+    let truncated = validation_message(format_args!("{exact}!"));
+    assert_eq!(truncated, format!("{}...", "😀".repeat(127)));
+    assert_eq!(
+        validation_message("x".repeat(513)),
+        format!("{}...", "x".repeat(509))
+    );
+}
+
+#[test]
 fn adapter_conforms_to_json_model() {
     conformance::assert_conformance::<Model<IValue>>(&view(&iv(conformance::document())));
     conformance::assert_conformance::<Model<Value>>(&view(&conformance::document()));
