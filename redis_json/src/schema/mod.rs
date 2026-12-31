@@ -104,6 +104,7 @@ pub(crate) struct SchemaNode<V: SchemaValue> {
     validator: Validator<Model<V>>,
     properties: HashMap<Box<str>, NodeId>,
     items: Option<NodeId>,
+    incremental_array: bool,
     additional_properties: Option<NodeId>,
     reference: Option<NodeId>,
     local_rules: Option<Box<LocalRules>>,
@@ -194,6 +195,16 @@ pub(crate) enum Change<'a, V> {
     Replace(&'a V),
     Insert { value: &'a V, final_len: usize },
     Remove { final_len: usize },
+    Array(&'a ArrayDelta<'a, V>),
+}
+
+/// Two retained ranges of the original array with borrowed operands between
+/// them. Repeated matches can append the same operands more than once.
+pub(crate) struct ArrayDelta<'a, V> {
+    pub before: std::ops::Range<usize>,
+    pub values: &'a [V],
+    pub repeats: usize,
+    pub after: std::ops::Range<usize>,
 }
 
 // Changes only borrow operands, even when V itself isn't Copy.
@@ -252,6 +263,25 @@ impl LocalRules {
 }
 
 impl<V: SchemaValue> SchemaNode<V> {
+    fn can_validate_delta(&self, delta: &ArrayDelta<'_, V>, edits: &[Edit<'_, V>]) -> bool {
+        // Descendant edits may move or disappear. Check the projected array in that case.
+        if !self.incremental_array
+            || edits
+                .get(1)
+                .is_some_and(|next| next.path.starts_with(edits[0].path))
+        {
+            return false;
+        }
+        // Delegate failing bounds to the full validator for the usual error and path.
+        self.local_rules.as_ref().is_none_or(|rules| {
+            if delta.values.is_empty() {
+                delta.len() as u64 >= rules.min_items
+            } else {
+                delta.len() as u64 <= rules.max_items
+            }
+        })
+    }
+
     /// Return the first structural keyword violated by an edit to a direct child.
     fn parent_violation(
         &self,
@@ -336,6 +366,17 @@ impl<V: SchemaValue> SchemaNode<V> {
             validator,
             properties,
             items: child("items"),
+            // Only uniform item constraints and size bounds can be checked independently.
+            incremental_array: schema != &Value::Bool(false)
+                && !has_literals
+                && schema.get("$ref").is_none()
+                && refs::branches(schema).next().is_none()
+                && schema.get("type").is_none_or(|ty| {
+                    ty == "array"
+                        || ty
+                            .as_array()
+                            .is_some_and(|types| types.iter().any(|t| t == "array"))
+                }),
             additional_properties: child("additionalProperties"),
             reference: lookup(schema).map(|node| index.intern(node, lookup)),
             local_rules: LocalRules::from_schema(schema),
@@ -420,6 +461,29 @@ impl<V: SchemaValue> Schema<V> {
             let target = match change {
                 Change::Remove { .. } => return Ok(()),
                 Change::Replace(v) | Change::Insert { value: v, .. } => view(v),
+                Change::Array(delta) if node.can_validate_delta(delta, &edits[position..]) => {
+                    if let Some(items) = node.items {
+                        // Repeated matches insert the same operands at each occurrence.
+                        for (offset, value) in delta.values.iter().enumerate() {
+                            let item = view(value);
+                            self[items]
+                                .validator
+                                .validate(item.clone())
+                                .map_err(|error| {
+                                    let mut base = path.to_vec();
+                                    base.push(PTrackerElement::Index(delta.before.len() + offset));
+                                    let path =
+                                        item.error_path(&base, error.instance_path().as_str());
+                                    CheckError::Violation(error, path)
+                                })?;
+                        }
+                    }
+                    return Ok(());
+                }
+                Change::Array(_) => path
+                    .iter()
+                    .try_fold(root()?, |node, step| node.child(step))
+                    .ok_or(CheckError::MissingValue)?,
             };
             target.validate(&node.validator, path)
         };
@@ -552,9 +616,17 @@ impl<V: SchemaValue> Rules<V> {
                     check_result(name, document, &[], result)?;
                 }
                 ValidationPolicy::ModifiedOnly => {
-                    for (i, edit) in edits.iter().enumerate() {
+                    let mut i = 0;
+                    while let Some(edit) = edits.get(i) {
                         let result = schema.compiled.validate_edit(Some(document), edits, i);
                         check_result(name, document, edit.path, result)?;
+                        i += 1;
+                        // The projected array includes its retained descendants.
+                        // Their original indices may now be shifted or gone.
+                        if matches!(edit.change, Change::Array(_)) {
+                            i += edits[i..]
+                                .partition_point(|child| child.path.starts_with(edit.path));
+                        }
                     }
                 }
             }

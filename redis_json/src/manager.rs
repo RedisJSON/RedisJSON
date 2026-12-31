@@ -61,6 +61,16 @@ pub trait WriteValue: HasSchemaRegistry + From<i32> + From<f64> {
         op: NumOp,
     ) -> impl FnMut(Self::Slot<'_>) -> RedisResult<Number> + '_;
     fn str_append_operation(json: &str) -> impl FnMut(Self::Slot<'_>) -> RedisResult<usize> + '_;
+    fn insert_values(
+        &mut self,
+        level: usize,
+        values: &[Self],
+        index: Option<i64>,
+        depth: usize,
+    ) -> RedisResult<usize>;
+    fn pop_value(&mut self, index: i64) -> RedisResult<Option<Self>>;
+    fn trim_values(&mut self, start: i64, stop: i64) -> RedisResult<usize>;
+
     fn prepare_packed<T>(
         &self,
         matches: &mut [(PTracker, usize, ValueRef<'_, Self>)],

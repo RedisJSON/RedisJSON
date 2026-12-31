@@ -16,9 +16,10 @@ use crate::auto_create::{
     attach_creations, auto_create_enabled, prepare_paths, Addition, CopyPlan, PreparedSet,
     SetTarget,
 };
-use crate::commands::prepare_typed_paths_for_updating;
-use crate::manager::{err_bad_object, Manager, WriteHolder, WriteValue};
-use crate::schema::{Change, Edit, Rules, SchemaValue};
+use crate::commands::{compare_steps, prepare_typed_paths_for_updating, typed_index};
+use crate::manager::{compile_readonly, err_bad_object, Manager, WriteHolder, WriteValue};
+use crate::redisjson::Path;
+use crate::schema::{ArrayDelta, Change, Edit, Rules, SchemaValue};
 use json_path::calc_once_with_paths;
 use json_path::json_path::{PTracker, PTrackerElement, Query, UserPathTracker};
 use json_path::select_value::{SelectValue, SelectValueType, ValueRef};
@@ -340,6 +341,7 @@ fn prepare_targets<'a, V: WriteValue, S, T>(
     doc: &'a V,
     query: Query,
     seed: Option<V>,
+    legacy_reply: Option<&mut usize>,
     select: impl Fn(ValueRef<'a, V>) -> Option<S>,
     mut create: impl FnMut(&mut V, usize) -> RedisResult<T>,
 ) -> RedisResult<PreparedTargets<V, S, T>> {
@@ -359,6 +361,19 @@ fn prepare_targets<'a, V: WriteValue, S, T>(
                 replies[index] = Some(create(leaf, matches[index].path.elements.len())?);
             }
         }
+        // Legacy array writes reply with the last target in mutation order.
+        // Compare full paths here, before a new branch loses its suffix.
+        if let Some(slot) = legacy_reply {
+            let target_type = seed.get_type();
+            *slot = matches
+                .iter()
+                .enumerate()
+                .filter(|(i, m)| replies[*i].is_some() || m.value_type == Some(target_type))
+                .max_by(|(_, a), (_, b)| {
+                    compare_steps(&a.path.elements, &b.path.elements, typed_index)
+                })
+                .map_or(0, |(i, _)| i);
+        }
         for (index, m) in matches.into_iter().enumerate() {
             if m.value_type.is_some() {
                 if let Some(value) = select(lookup(doc, &m.path.elements)?) {
@@ -375,6 +390,12 @@ fn prepare_targets<'a, V: WriteValue, S, T>(
             replies.push(None);
             std::ops::ControlFlow::<()>::Continue(())
         });
+        if let Some(slot) = legacy_reply {
+            *slot = targets
+                .iter()
+                .max_by(|a, b| compare_steps(&a.0.elements, &b.0.elements, typed_index))
+                .map_or(0, |(_, i, _)| *i);
+        }
         Vec::new()
     };
     targets.sort_unstable_by(|a, b| a.0.elements.cmp(&b.0.elements).then(a.1.cmp(&b.1)));
@@ -404,6 +425,7 @@ pub(crate) fn prepare_transform<V: WriteValue, T>(
         doc,
         query,
         seed,
+        None,
         |value| accepts(&value).then_some(value),
         |leaf, _| apply(leaf.slot()),
     )?;
@@ -443,4 +465,191 @@ pub(crate) fn prepare_transform<V: WriteValue, T>(
         additions,
         replies,
     })
+}
+
+struct ArrayPlan<V, T, A, D> {
+    prepared: PreparedTargets<V, usize, T>,
+    legacy_reply: Option<usize>,
+    apply: A,
+    delta: D,
+}
+
+impl<'a, V: WriteValue, T, A, D> WritePlan<V, T> for ArrayPlan<V, T, A, D>
+where
+    D: Fn(usize, usize, usize) -> RedisResult<Option<ArrayDelta<'a, V>>>,
+    A: Fn(&mut V, usize) -> RedisResult<T>,
+{
+    /// Validate one final array per path, preserving all occurrences for the writer.
+    fn validate(&self, rules: &Rules<V>, doc: &V) -> RedisResult<()> {
+        let plan = &self.prepared;
+        let mut changes = SmallVec::<[_; 4]>::new();
+        for group in plan.targets.chunk_by(|a, b| a.0 == b.0) {
+            let (path, _, len) = &group[0];
+            if let Some(change) = (self.delta)(*len, group.len(), path.elements.len())? {
+                changes.push((path.elements.as_slice(), change));
+            }
+        }
+        let edits = changes.iter().map(|(path, delta)| Edit {
+            path,
+            change: Change::Array(delta),
+        });
+        if plan.additions.is_empty() {
+            // Grouping preserved path order. Only new branches can interleave with it.
+            let sorted: SmallVec<[_; 4]> = edits.collect();
+            rules.validate_sorted(doc, &sorted)
+        } else {
+            rules.validate(doc, edits.chain(plan.additions.iter().map(Addition::edit)))
+        }
+    }
+
+    /// Apply descendants before their parents can shift or remove them. Within a
+    /// group, preserve match order so repeated operations return successive results.
+    fn apply<M: Manager<V = V, O = V>>(
+        self,
+        manager: &M,
+        key: &mut M::WriteHolder,
+        ctx: &Context,
+        command: &str,
+    ) -> RedisResult<Vec<Option<T>>> {
+        let Self {
+            prepared: mut plan,
+            legacy_reply,
+            apply,
+            ..
+        } = self;
+        if !plan.additions.is_empty() {
+            attach_creations::<M>(key, Ok(plan.additions))
+                .apply_partial_changes_on_error(manager, key, ctx, command)?;
+        }
+        let doc = key.get_value()?.ok_or_else(RedisError::nonexistent_key)?;
+        for group in plan.targets.chunk_by(|a, b| a.0 == b.0).rev() {
+            let path = &group[0].0.elements;
+            let leaf = doc.node_mut(path)?;
+            for (_, index, _) in group {
+                plan.replies[*index] = Some(apply(leaf, path.len())?);
+            }
+        }
+        if let Some(index) = legacy_reply.filter(|_| !plan.replies.is_empty()) {
+            plan.replies.swap(0, index);
+            plan.replies.truncate(1);
+        }
+        Ok(plan.replies)
+    }
+}
+
+fn prepare_array<'a, V: WriteValue, T: 'a>(
+    manager: &impl Manager<V = V, O = V>,
+    doc: &V,
+    path: &Path,
+    seed: Option<V>,
+    legacy: bool,
+    apply: impl Fn(&mut V, usize) -> RedisResult<T> + 'a,
+    delta: impl Fn(usize, usize, usize) -> RedisResult<Option<ArrayDelta<'a, V>>> + 'a,
+) -> RedisResult<impl WritePlan<V, T> + 'a> {
+    let mut legacy_reply = legacy.then_some(0);
+    let prepared = prepare_targets(
+        manager,
+        doc,
+        compile_readonly(path.get_path())?,
+        seed,
+        legacy_reply.as_mut(),
+        |v| if v.is_array() { v.len() } else { None },
+        &apply,
+    )?;
+    Ok(ArrayPlan {
+        prepared,
+        legacy_reply,
+        apply,
+        delta,
+    })
+}
+
+/// ARRAPPEND has no explicit insertion index.
+pub(crate) fn prepare_insert<'a, V: WriteValue>(
+    manager: &impl Manager<V = V, O = V>,
+    doc: &V,
+    path: &Path,
+    values: &'a [V],
+    index: Option<i64>,
+) -> RedisResult<impl WritePlan<V, usize> + 'a> {
+    let depth = values
+        .iter()
+        .map(SelectValue::calculate_value_depth)
+        .max()
+        .unwrap_or(0);
+    let apply = move |leaf: &mut V, level| leaf.insert_values(level, values, index, depth);
+    let seed = matches!(index, None | Some(0)).then(V::empty_array);
+    let delta = move |len: usize, repeats: usize, level: usize| {
+        let at = match index {
+            Some(i) => crate::array_index::insertion_index(i, len)?,
+            None => len,
+        };
+        crate::auto_create::validate_array_depth(level, depth)?;
+        // Repeated inserts at a fixed offset from either end stay adjacent.
+        Ok(Some(ArrayDelta {
+            before: 0..at,
+            values,
+            repeats,
+            after: at..len,
+        }))
+    };
+    prepare_array(
+        manager,
+        doc,
+        path,
+        seed,
+        index.is_some() && path.is_legacy(),
+        apply,
+        delta,
+    )
+}
+
+pub(crate) fn prepare_pop<V: WriteValue>(
+    manager: &impl Manager<V = V, O = V>,
+    doc: &V,
+    path: &Path,
+    index: i64,
+) -> RedisResult<impl WritePlan<V, Option<V>>> {
+    let apply = move |leaf: &mut V, _| leaf.pop_value(index);
+    let delta = move |len: usize, repeats: usize, _: usize| {
+        if len == 0 {
+            return Ok(None);
+        }
+        // Repeated pops remove one contiguous block. Its left edge is the
+        // normalized index on the last non-empty pop, even when clamped.
+        let count = repeats.min(len);
+        let at =
+            crate::redisjson::normalize_arr_start_index(index, (len - count + 1) as i64) as usize;
+        Ok(Some(ArrayDelta {
+            before: 0..at,
+            values: &[],
+            repeats: 0,
+            after: at + count..len,
+        }))
+    };
+    prepare_array(manager, doc, path, None, path.is_legacy(), apply, delta)
+}
+
+pub(crate) fn prepare_trim<V: WriteValue>(
+    manager: &impl Manager<V = V, O = V>,
+    doc: &V,
+    path: &Path,
+    start: i64,
+    stop: i64,
+) -> RedisResult<impl WritePlan<V, usize>> {
+    let apply = move |leaf: &mut V, _| leaf.trim_values(start, stop);
+    let delta = move |len: usize, repeats: usize, _: usize| {
+        let mut kept = 0..len;
+        for _ in 0..repeats {
+            let slice = crate::array_index::trim_range(start, stop, kept.len());
+            kept = kept.start + slice.start..kept.start + slice.end;
+        }
+        Ok(Some(ArrayDelta {
+            before: kept,
+            values: &[],
+            repeats: 0,
+            after: 0..0,
+        }))
+    };
+    prepare_array(manager, doc, path, None, path.is_legacy(), apply, delta)
 }
