@@ -928,7 +928,7 @@ macro_rules! json_merge_command {
     };
 }
 
-pub fn json_merge_command_impl<M: Manager>(
+pub fn json_merge_command_impl<M: Manager<V: WriteValue>>(
     manager: M,
     ctx: &Context,
     args: Vec<RedisString>,
@@ -950,6 +950,7 @@ pub fn json_merge_command_impl<M: Manager>(
         };
     }
 
+    let rules = Rules::<M::V>::for_key(ctx, key.as_slice());
     let mut redis_key = manager.open_key_write(ctx, key)?;
     let current = redis_key.get_value()?;
 
@@ -958,6 +959,10 @@ pub fn json_merge_command_impl<M: Manager>(
     match current {
         Some(doc) => {
             if path == JSON_ROOT_PATH {
+                if !rules.is_empty() {
+                    let plan = crate::write_plan::prepare_merge(doc, &val, None)?;
+                    plan.validate(&rules, doc)?;
+                }
                 redis_key.merge_value(Vec::new(), val)?;
                 redis_key.notify_keyspace_event(ctx, "json.merge")?;
                 manager.apply_changes(ctx);
@@ -966,17 +971,24 @@ pub fn json_merge_command_impl<M: Manager>(
                 let query = compile(path.get_path())?;
                 // Creation runs alongside the updates, not instead of them: a
                 // multi-target path can match some places and miss others.
-                let PreparedSet {
-                    updates: mut update_info,
-                    additions,
-                    ..
-                } = prepare_set(
+                let prepared = crate::auto_create::prepare_set_with(
                     &manager,
                     doc,
                     query.clone(),
                     &val,
                     SetOptions::MergeExisting,
+                    auto_create_enabled(),
+                    None,
                 )?;
+                if !rules.is_empty() && prepared.additions.is_ok() {
+                    let plan = crate::write_plan::prepare_merge(doc, &val, Some(&prepared))?;
+                    plan.validate(&rules, doc)?;
+                }
+                let PreparedSet {
+                    updates: mut update_info,
+                    additions,
+                    ..
+                } = prepared.into_concrete();
                 if update_info.is_empty() && additions.as_ref().is_ok_and(Vec::is_empty) {
                     nothing_to_write(query, doc)
                 } else {
@@ -1033,6 +1045,7 @@ pub fn json_merge_command_impl<M: Manager>(
             // we cannot invent.
             // prepare_new_document translates that missing chain into an error.
             let doc = prepare_new_document(&manager, &path, val)?;
+            rules.validate_document(doc.borrow())?;
             redis_key.set_value(Vec::new(), doc)?;
             redis_key.notify_keyspace_event(ctx, "json.merge")?;
             manager.apply_changes(ctx);
@@ -1102,7 +1115,7 @@ struct MsetTriplet {
     /// produced by earlier triplets instead.
     new_doc_keys: Vec<String>,
     value: String,
-    update_info: Option<Vec<UpdateInfo>>,
+    update_info: Option<Vec<crate::auto_create::SetTarget>>,
 }
 
 /// Reject a path `JSON.MSET` could never apply, before anything is written.
@@ -1123,7 +1136,7 @@ fn validate_mset_path<V: SelectValue>(doc: &V, mut query: Query) -> RedisResult<
     Ok(())
 }
 
-pub fn json_mset_command_impl<M: Manager>(
+pub fn json_mset_command_impl<M: Manager<V = V, O = V>, V: WriteValue>(
     manager: M,
     ctx: &Context,
     args: Vec<RedisString>,
@@ -1137,6 +1150,7 @@ pub fn json_mset_command_impl<M: Manager>(
 
     // Parse the arguments, validate the keys and the paths
     let mut parsed: Vec<MsetTriplet> = Vec::new();
+    let mut checks = std::collections::HashMap::<_, (Rules<V>, smallvec::SmallVec<[_; 1]>)>::new();
     let mut seen_keys = HashSet::new();
     while let Ok(key) = args.next_arg() {
         let mut redis_key = manager.open_key_write(ctx, key.clone())?;
@@ -1159,10 +1173,11 @@ pub fn json_mset_command_impl<M: Manager>(
             if create_intermediates {
                 validate_mset_path(existing, compile(path.get_path())?)?;
             } else {
-                update_info = Some(
-                    KeyValue::new(existing)
-                        .find_paths(compile(path.get_path())?, SetOptions::None)?,
-                );
+                update_info = Some(KeyValue::new(existing).find_typed_paths(
+                    compile(path.get_path())?,
+                    SetOptions::None,
+                    None,
+                )?);
             }
             Vec::new()
         } else {
@@ -1179,12 +1194,21 @@ pub fn json_mset_command_impl<M: Manager>(
         };
 
         let value_str = args.next_str()?.to_string();
-        // Validate the value(We deliberately do not store the created value, and recreate it again later)
+        // Only bound keys need to retain the parsed values until validation.
         let value = manager.from_str(&value_str, Format::JSON, true, None)?;
         // Building the document now also checks its depth, so the second pass
         // -- which runs once earlier triplets have been written -- cannot fail
         // on it.
-        let _ = nest_in_objects(&manager, &new_doc_keys, value)?;
+        let value = nest_in_objects(&manager, &new_doc_keys, value)?;
+        let change = (parsed.len(), value);
+        if let Some((_, changes)) = checks.get_mut(&key) {
+            changes.push(change);
+        } else {
+            let rules = Rules::<M::V>::for_key(ctx, key.as_slice());
+            if !rules.is_empty() {
+                checks.insert(key.clone(), (rules, smallvec::smallvec![change]));
+            }
+        }
         parsed.push(MsetTriplet {
             key,
             path: path_str,
@@ -1192,6 +1216,29 @@ pub fn json_mset_command_impl<M: Manager>(
             value: value_str,
             update_info,
         });
+    }
+
+    // Check each bound key once, in command order, before the first write.
+    for triplet in &parsed {
+        if checks.is_empty() {
+            break;
+        }
+        if let Some((rules, changes)) = checks.remove(&triplet.key) {
+            let key = manager.open_key_read(ctx, &triplet.key)?;
+            let original = key.get_value()?;
+            let mut plan = crate::write_plan::MutationPlan::default();
+            for (i, value) in &changes {
+                let item = &parsed[*i];
+                plan.stage_mset(
+                    &manager,
+                    original,
+                    Path::new(&item.path),
+                    item.update_info.as_deref(),
+                    value,
+                )?;
+            }
+            plan.validate(&rules, original.unwrap_or(&V::default()))?;
+        }
     }
 
     let mut all_updated = true;

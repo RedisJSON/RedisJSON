@@ -9,6 +9,8 @@ from common import *
 _SOURCE = 'source:{writes}'
 _WRITES = [
     ('SET', 1, ('2',), {'v': 2}),
+    ('MSET', 1, ('2',), {'v': 2}),
+    ('MERGE', {'x': 1}, ('{"y":2}',), {'v': {'x': 1, 'y': 2}}),
     ('COPY', 1, (), {'v': 2}),
     ('DEL', 1, (), {}),
     ('FORGET', 1, (), {}),

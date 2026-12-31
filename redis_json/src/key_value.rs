@@ -445,6 +445,7 @@ impl<'a, V: SelectValue + 'a> KeyValue<'a, V> {
 
     /// Find existing updates or final-key additions without mutating the document.
     /// Used when auto-create is off, and for XX (existing targets only).
+    #[cfg(test)]
     pub(crate) fn find_paths(
         &self,
         query: Query,
