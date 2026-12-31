@@ -9,14 +9,12 @@
 
 pub use crate::schema::{HasSchemaRegistry, SchemaRegistry};
 pub use ijson::FloatType;
-use json_path::json_path::WriteStep;
-use json_path::select_value::SelectValue;
-use json_path::{
-    compile,
-    json_path::{PTracker, Query, UserPathTracker},
-};
+use json_path::json_path::{PTracker, PTrackerElement, WriteStep};
+use json_path::select_value::{SelectValue, ValueRef};
+use json_path::{compile, json_path::Query};
 use redis_module::key::KeyFlags;
 use serde_json::Number;
+use smallvec::SmallVec;
 use std::borrow::Borrow;
 
 use redis_module::raw::RedisModuleKey;
@@ -41,26 +39,57 @@ pub enum UpdateInfo<P = Vec<String>> {
     AUI(AddUpdateInfo<P>),
 }
 
-impl UpdateInfo<PTracker> {
-    pub(crate) fn into_concrete(self) -> UpdateInfo {
-        match self {
-            Self::SUI(update) => UpdateInfo::SUI(SetUpdateInfo {
-                path: update.path.to_string_path(),
-            }),
-            Self::AUI(update) => UpdateInfo::AUI(AddUpdateInfo {
-                path: update.path.to_string_path(),
-                key: update.key,
-            }),
-        }
-    }
-}
-
 /// The arithmetic of JSON.NUMINCRBY, JSON.NUMMULTBY and JSON.NUMPOWBY.
 #[derive(Debug, Clone, Copy)]
 pub enum NumOp {
     Incr,
     Mult,
     Pow,
+}
+
+/// Storage operations needed to project and apply edits without serializing the document.
+pub trait WriteValue: HasSchemaRegistry + From<i32> + From<f64> {
+    /// A mutable scalar, which may be a slot in a packed numeric array.
+    type Slot<'a>;
+    fn slot(&mut self) -> Self::Slot<'_>;
+    fn empty_object() -> Self;
+    fn empty_array() -> Self;
+    /// Borrow patch fields without allocating a boxed iterator.
+    fn fields(&self) -> Option<impl Iterator<Item = (&str, &Self)>>;
+    fn node_mut(&mut self, path: &[PTrackerElement]) -> RedisResult<&mut Self>;
+    fn assign_below(&mut self, path: &[PTrackerElement], add: bool, value: Self)
+        -> RedisResult<()>;
+    fn can_merge(&self, patch: &Self, depth: usize) -> bool;
+    fn merge(&mut self, patch: Self);
+    /// Return false when a packed target stops the writer.
+    fn merge_at(&mut self, path: Vec<String>, patch: &Self, depth: usize) -> bool;
+
+    fn toggle(value: Self::Slot<'_>) -> RedisResult<bool>;
+    fn num_operation(
+        number: &str,
+        op: NumOp,
+    ) -> impl FnMut(Self::Slot<'_>) -> RedisResult<Number> + '_;
+    fn str_append_operation(json: &str) -> impl FnMut(Self::Slot<'_>) -> RedisResult<usize> + '_;
+    fn insert_values(
+        &mut self,
+        level: usize,
+        values: &[Self],
+        index: Option<i64>,
+        depth: usize,
+    ) -> RedisResult<usize>;
+    fn pop_value(&mut self, index: i64) -> RedisResult<Option<Self>>;
+    fn trim_values(&mut self, start: i64, stop: i64) -> RedisResult<usize>;
+
+    fn prepare_packed<T>(
+        &self,
+        matches: &mut [(PTracker, usize, ValueRef<'_, Self>)],
+        apply: &mut impl FnMut(Self::Slot<'_>) -> RedisResult<T>,
+        replies: &mut [Option<T>],
+        replacements: &mut SmallVec<[(PTracker, Self); 4]>,
+        promotions: &mut Vec<(usize, Self)>,
+    ) -> RedisResult<()>;
+    fn promote(&mut self, path: &[PTrackerElement], value: Self) -> RedisResult<()>;
+    fn store(&mut self, path: &[PTrackerElement], value: Self) -> RedisResult<()>;
 }
 
 pub trait ReadHolder<V: SelectValue> {

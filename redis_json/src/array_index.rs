@@ -33,6 +33,20 @@ impl ArrayIndex for i64 {
     }
 }
 
+/// Convert ARRTRIM's inclusive bounds to the retained slice.
+pub(crate) fn trim_range(start: i64, stop: i64, len: usize) -> std::ops::Range<usize> {
+    if len == 0 || start >= len as i64 {
+        return 0..0;
+    }
+    let start = start.normalize(len as i64);
+    let stop = stop.normalize(len as i64);
+    if start > stop {
+        0..0
+    } else {
+        start..stop + 1
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
