@@ -13,19 +13,23 @@
 pub(crate) mod packed;
 
 use crate::auto_create::{
-    attach_creations, auto_create_enabled, prepare_paths, Addition, CopyPlan, PreparedSet,
-    SetTarget,
+    attach_creations, auto_create_enabled, nest_in_objects, prepare_paths, prepare_set_with,
+    root_key_chain, Addition, CopyPlan, PreparedSet, SetTarget,
 };
 use crate::commands::{compare_steps, prepare_typed_paths_for_updating, typed_index};
-use crate::manager::{compile_readonly, err_bad_object, Manager, WriteHolder, WriteValue};
-use crate::redisjson::Path;
+use crate::manager::{
+    compile_readonly, err_bad_object, Manager, WriteHolder, WriteValue,
+    ERR_RECURSION_LIMIT_EXCEEDED,
+};
+use crate::redisjson::{Path, SetOptions, JSON_ROOT_PATH};
 use crate::schema::{ArrayDelta, Change, Edit, Rules, SchemaValue};
 use json_path::calc_once_with_paths;
 use json_path::json_path::{PTracker, PTrackerElement, Query, UserPathTracker};
-use json_path::select_value::{SelectValue, SelectValueType, ValueRef};
+use json_path::select_value::{SelectValue, SelectValueType, ValueRef, MAX_DEPTH};
 use redis_module::{Context, RedisError, RedisResult};
 use smallvec::SmallVec;
-use std::borrow::Borrow;
+use std::borrow::{Borrow, Cow};
+use std::collections::BTreeMap;
 
 impl SetTarget {
     fn edit<'a, V>(&'a self, value: &'a V) -> Option<Edit<'a, V>> {
@@ -111,6 +115,281 @@ impl<O: Clone> CopyPlan<O> {
     {
         crate::auto_create::apply_copy::<O, V>(key, self, value)
     }
+}
+
+type MutationPath<'a> = Cow<'a, [PTrackerElement]>;
+
+/// Project the final fields touched by MERGE or by all MSET triplets for one key.
+#[derive(Default)]
+pub(crate) struct MutationPlan<'a, V: Clone> {
+    // A missing value means removal. Keep the original field presence for size checks.
+    fields: BTreeMap<MutationPath<'a>, (bool, Option<Cow<'a, V>>)>,
+}
+
+pub(crate) fn prepare_merge<'a, V: WriteValue, O: Borrow<V>>(
+    doc: &V,
+    patch: &'a O,
+    prepared: Option<&'a PreparedSet<O, SetTarget>>,
+) -> RedisResult<MutationPlan<'a, V>> {
+    let mut plan = MutationPlan::default();
+    let patch = patch.borrow();
+    let Some(prepared) = prepared else {
+        if doc.can_merge(patch, 0) {
+            plan.collect(Cow::Borrowed(&[]), Some(doc), patch);
+        }
+        return Ok(plan);
+    };
+
+    // Like the writer, attach missing paths as-is before merging existing targets.
+    for addition in prepared.additions.iter().flatten() {
+        plan.fields.insert(
+            Cow::Borrowed(&addition.path.elements),
+            (false, Some(Cow::Borrowed(addition.value.borrow()))),
+        );
+    }
+    'targets: for target in &prepared.updates {
+        let path = &target.path().elements;
+        if let SetTarget::Add { final_len, .. } = target {
+            if final_len.is_some() {
+                plan.fields
+                    .insert(Cow::Borrowed(path), (false, Some(Cow::Borrowed(patch))));
+            }
+            continue;
+        }
+        // A previous target may have changed this node or one of its ancestors.
+        for depth in 0..=path.len() {
+            let Some((_, value)) = plan.fields.get_mut(&path[..depth]) else {
+                continue;
+            };
+            let Some(value) = value else {
+                continue 'targets;
+            };
+            let tail = PTracker {
+                elements: path[depth..].to_vec(),
+            };
+            if !value
+                .to_mut()
+                .merge_at(tail.to_string_path(), patch, path.len())
+            {
+                break 'targets;
+            }
+            continue 'targets;
+        }
+        // A packed element stops the writer. Preserve its error in the apply phase.
+        let ValueRef::Borrowed(node) = lookup(doc, path)? else {
+            break;
+        };
+        if node.can_merge(patch, path.len()) {
+            plan.collect(Cow::Borrowed(path), Some(node), patch);
+        }
+    }
+    Ok(plan)
+}
+
+impl<'a, V: WriteValue> MutationPlan<'a, V> {
+    /// Legacy targets were resolved against the original document. With auto-creation
+    /// enabled each selector sees what preceding triplets on this key produced.
+    pub(crate) fn stage_mset<M: Manager<V = V, O = V>>(
+        &mut self,
+        manager: &M,
+        original: Option<&V>,
+        path: Path,
+        targets: Option<&'a [SetTarget]>,
+        value: &'a V,
+    ) -> RedisResult<()> {
+        if path == JSON_ROOT_PATH || (original.is_none() && self.fields.is_empty()) {
+            self.fields.clear();
+            self.fields
+                .insert(Cow::Borrowed(&[]), (true, Some(Cow::Borrowed(value))));
+            return Ok(());
+        }
+        if let Some(targets) = targets {
+            for target in targets {
+                let path = Cow::Borrowed(target.path().elements.as_slice());
+                let (add, valid) = match target {
+                    SetTarget::Replace(_) => (false, true),
+                    SetTarget::Add { final_len, .. } => (true, final_len.is_some()),
+                };
+                self.assign(path, Cow::Borrowed(value), add, valid)?;
+            }
+            return Ok(());
+        }
+
+        let mut query = compile_readonly(path.get_path())?;
+        query.skip_admission();
+        let doc = self.mset_source(manager, original, &query)?;
+        let prepared =
+            match prepare_set_with(manager, &doc, query, value, SetOptions::None, true, None) {
+                Ok(prepared) => prepared,
+                Err(RedisError::Str(ERR_RECURSION_LIMIT_EXCEEDED)) => return Ok(()),
+                Err(error) => return Err(error),
+            };
+        // The writer skips the entire triplet on failed branch preparation.
+        let Ok(additions) = prepared.additions else {
+            return Ok(());
+        };
+        for addition in additions {
+            let path = Cow::Owned(addition.path.elements);
+            self.assign(path, Cow::Owned(addition.value), true, true)?;
+        }
+        for target in prepared.updates {
+            let SetTarget::Replace(path) = target else {
+                unreachable!("auto-creation records additions separately")
+            };
+            let path = Cow::Owned(path.elements);
+            self.assign(path, Cow::Borrowed(value), false, true)?;
+        }
+        Ok(())
+    }
+
+    /// JSONPath needs a concrete value only when resolving targets again.
+    fn mset_source<'s>(
+        &'s self,
+        manager: &impl Manager<V = V, O = V>,
+        original: Option<&'s V>,
+        query: &Query,
+    ) -> RedisResult<Cow<'s, V>> {
+        if let Some((_, Some(root))) = self.fields.get(&[][..]) {
+            return Ok(Cow::Borrowed(root));
+        }
+        let doc = original.ok_or_else(err_bad_object)?;
+        if self.fields.is_empty() {
+            return Ok(Cow::Borrowed(doc));
+        }
+        // A plain path can only observe an earlier write to one of its prefixes.
+        // Rebuild just that branch if needed, even on a large document.
+        if let Some(keys) = root_key_chain(query.clone())? {
+            let mut prefix = Vec::with_capacity(keys.len());
+            for key in &keys {
+                prefix.push(PTrackerElement::Key(key.clone()));
+                if let Some((_, Some(value))) = self.fields.get(prefix.as_slice()) {
+                    let branch =
+                        nest_in_objects(manager, &keys[..prefix.len()], value.as_ref().clone())?;
+                    return Ok(Cow::Owned(branch));
+                }
+            }
+            return Ok(Cow::Borrowed(doc));
+        }
+        // Filters, wildcards and array selectors may observe other branches.
+        let mut copy = doc.clone();
+        for (path, existed, value) in self.visible_fields() {
+            if let Some(value) = value {
+                copy.assign_below(path, !existed, value.clone())?;
+            }
+        }
+        Ok(Cow::Owned(copy))
+    }
+
+    fn assign(
+        &mut self,
+        path: MutationPath<'a>,
+        value: Cow<'a, V>,
+        add: bool,
+        valid_parent: bool,
+    ) -> RedisResult<()> {
+        if path.len() + value.calculate_value_depth() >= MAX_DEPTH {
+            return Ok(());
+        }
+        for depth in 0..=path.len() {
+            let Some((_, Some(previous))) = self.fields.get_mut(&path[..depth]) else {
+                continue;
+            };
+            if depth < path.len() {
+                // The new parent can accept a field even if the original could not.
+                previous
+                    .to_mut()
+                    .assign_below(&path[depth..], add, value.into_owned())?;
+            } else if !add {
+                // A second legacy dict_add on the same field is a no-op.
+                *previous = value;
+            }
+            return Ok(());
+        }
+        if valid_parent {
+            self.fields.insert(path, (!add, Some(value)));
+        }
+        Ok(())
+    }
+
+    fn visible_fields(&self) -> impl Iterator<Item = (&[PTrackerElement], bool, Option<&V>)> {
+        // A replacement or removal subsumes all previous edits below it.
+        let mut previous: Option<&[PTrackerElement]> = None;
+        self.fields
+            .iter()
+            .filter_map(move |(path, (existed, value))| {
+                if (!existed && value.is_none()) || previous.is_some_and(|p| path.starts_with(p)) {
+                    return None;
+                }
+                previous = Some(path);
+                Some((path.as_ref(), *existed, value.as_deref()))
+            })
+    }
+
+    fn collect(&mut self, path: MutationPath<'a>, original: Option<&V>, patch: &'a V) {
+        // Only object-to-object merges preserve siblings under MODIFIED_ONLY.
+        if let (Some(object), Some(fields)) = (
+            original.filter(|v| v.get_type() == SelectValueType::Object),
+            patch.fields(),
+        ) {
+            if !self.fields.contains_key(&path) {
+                for (key, value) in fields {
+                    let mut child_path = Vec::with_capacity(path.len() + 1);
+                    child_path.extend_from_slice(&path);
+                    child_path.push(PTrackerElement::Key(key.to_owned()));
+                    let child = object.get_key(key);
+                    if value.get_type() == SelectValueType::Null {
+                        self.fields
+                            .insert(Cow::Owned(child_path), (child.is_some(), None));
+                    } else {
+                        self.collect(Cow::Owned(child_path), child.as_deref(), value);
+                    }
+                }
+                return;
+            }
+        }
+
+        // Borrow the patch unless a nested deletion or earlier edit changes its value.
+        let previous = self.fields.remove(&path).and_then(|(_, v)| v);
+        let value = if patch.get_type() == SelectValueType::Object
+            && (previous.is_some() || has_deletion(patch))
+        {
+            let mut result = previous.map_or(V::default(), Cow::into_owned);
+            result.merge(patch.clone());
+            Cow::Owned(result)
+        } else {
+            Cow::Borrowed(patch)
+        };
+        self.fields.insert(path, (original.is_some(), Some(value)));
+    }
+
+    pub(crate) fn validate(&self, rules: &Rules<V>, doc: &V) -> RedisResult<()> {
+        let mut edits: SmallVec<[Edit<'_, V>; 4]> = SmallVec::new();
+        for (path, existed, value) in self.visible_fields() {
+            let change = match (existed, value) {
+                (true, Some(value)) => Change::Replace(value),
+                (false, Some(value)) => Change::Insert {
+                    value,
+                    final_len: 0,
+                },
+                (true, None) => Change::Remove { final_len: 0 },
+                (false, None) => continue,
+            };
+            edits.push(Edit { path, change });
+        }
+        if edits
+            .iter()
+            .any(|edit| !matches!(edit.change, Change::Replace(_)))
+        {
+            set_final_lengths(doc, &mut edits)?;
+        }
+        rules.validate_sorted(doc, &edits)
+    }
+}
+
+fn has_deletion<V: WriteValue>(patch: &V) -> bool {
+    patch.fields().is_some_and(|mut fields| {
+        fields.any(|(_, value)| value.get_type() == SelectValueType::Null || has_deletion(value))
+    })
 }
 
 fn node_at<'a, V: SelectValue>(root: &'a V, path: &[PTrackerElement]) -> RedisResult<&'a V> {

@@ -54,7 +54,16 @@ pub trait WriteValue: HasSchemaRegistry + From<i32> + From<f64> {
     fn slot(&mut self) -> Self::Slot<'_>;
     fn empty_object() -> Self;
     fn empty_array() -> Self;
+    /// Borrow patch fields without allocating a boxed iterator.
+    fn fields(&self) -> Option<impl Iterator<Item = (&str, &Self)>>;
     fn node_mut(&mut self, path: &[PTrackerElement]) -> RedisResult<&mut Self>;
+    fn assign_below(&mut self, path: &[PTrackerElement], add: bool, value: Self)
+        -> RedisResult<()>;
+    fn can_merge(&self, patch: &Self, depth: usize) -> bool;
+    fn merge(&mut self, patch: Self);
+    /// Return false when a packed target stops the writer.
+    fn merge_at(&mut self, path: Vec<String>, patch: &Self, depth: usize) -> bool;
+
     fn toggle(value: Self::Slot<'_>) -> RedisResult<bool>;
     fn num_operation(
         number: &str,

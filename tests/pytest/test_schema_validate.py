@@ -101,6 +101,20 @@ def test_validate_reports_remaining_errors_after_each_repair(env):
     env.expect('PEXPIRETIME', key).equal(deadline)
 
 
+def test_validate_recursive_reference_after_merge_and_delete(env):
+    key = 'tree:1'
+    env.expect('JSON.SET', key, '$', '{"id":1,"children":[{"id":2,"children":[{}]}]}').ok()
+    schema = '{"required":["id"],"properties":{"children":{"items":{"$ref":"#"}}}}'
+    env.expect('JSON.SCHEMA.CREATE', 'tree', schema, 'PREFIX', 1, 'tree:').ok()
+    errors = env.cmd('JSON.SCHEMA.VALIDATE', key)
+    env.assertEqual([e[1] for e in errors], ["$['children'][0]['children'][0]"])
+    env.expect('JSON.MERGE', key, '$.children[0].children[0]', '{"id":3}').ok()
+    env.expect('JSON.SCHEMA.VALIDATE', key).equal([])
+    env.expect('JSON.DEL', key, '$..id').error().contains("Schema 'tree'")
+    env.expect('JSON.SCHEMA.VALIDATE', key).equal([])
+    env.expect('JSON.GET', key, '$..id').equal('[1,2,3]')
+
+
 def test_validate_repeated_prefixes_do_not_multiply_violations(env):
     key = 'a:b:c:1'
     env.expect('JSON.SET', key, '$', '-1').ok()
