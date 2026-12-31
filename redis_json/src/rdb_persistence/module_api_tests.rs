@@ -35,6 +35,23 @@ fn io() -> *mut raw::RedisModuleIO {
     std::ptr::NonNull::dangling().as_ptr()
 }
 
+unsafe extern "C" fn save_unsigned(_: *mut raw::RedisModuleIO, value: u64) {
+    RDB.with_borrow_mut(|rdb| rdb.push_back(value.to_be_bytes().to_vec()));
+}
+
+unsafe extern "C" fn load_unsigned(_: *mut raw::RedisModuleIO) -> u64 {
+    match RDB
+        .with_borrow_mut(VecDeque::pop_front)
+        .and_then(|v| v.try_into().ok())
+    {
+        Some(bytes) => u64::from_be_bytes(bytes),
+        None => {
+            SHORT_READ.set(true);
+            0
+        }
+    }
+}
+
 unsafe extern "C" fn save_string_buffer(
     _io: *mut raw::RedisModuleIO,
     buffer: *const c_char,
@@ -119,6 +136,8 @@ impl Server {
             // unit test has no server, and no other test calls them without this lock.
             unsafe {
                 raw::RedisModule_SaveStringBuffer = Some(save_string_buffer);
+                raw::RedisModule_SaveUnsigned = Some(save_unsigned);
+                raw::RedisModule_LoadUnsigned = Some(load_unsigned);
                 raw::RedisModule_LoadStringBuffer = Some(load_string_buffer);
                 raw::RedisModule_IsIOError = Some(is_io_error);
                 raw::RedisModule_GetKeyNameFromIO = Some(key_name_from_io);
@@ -948,4 +967,70 @@ fn the_import_side_of_a_slot_migration_does_not_stop_the_stream() {
         assert!(save_session_exists());
         server.end_save();
     }
+}
+
+#[test]
+fn schema_aux_save_skips_empty_registries_and_preserves_binary_prefixes() {
+    let _server = Server::start();
+    let mut registry = crate::schema::SchemaRegistry::<IValue>::default();
+    registry.save_rdb(io());
+    assert!(drain_records().is_empty());
+
+    let definition = br#"{ "type": "object" }"#;
+    registry
+        .create(3, "user", definition, &[(b"a\0\xff", Default::default())])
+        .unwrap();
+    registry.save_rdb(io());
+    let uint = |n: u64| n.to_be_bytes().to_vec();
+    assert_eq!(
+        drain_records(),
+        vec![
+            uint(1),
+            uint(1),
+            uint(3),
+            uint(1),
+            b"user".to_vec(),
+            definition.to_vec(),
+            uint(1),
+            b"a\0\xff".to_vec(),
+            uint(0),
+        ]
+    );
+
+    registry.delete(3, "user").unwrap();
+    registry.save_rdb(io());
+    assert!(drain_records().is_empty());
+}
+
+#[test]
+fn schema_aux_load_rebuilds_each_database_and_rejects_invalid_records() {
+    let _server = Server::start();
+    type Registry = crate::schema::SchemaRegistry<IValue>;
+    let mut registry = Registry::default();
+    registry.create(0, "user", b"true", &[]).unwrap();
+    registry
+        .create(3, "user", b"false", &[(b"a\0\xff", Default::default())])
+        .unwrap();
+    registry.save_rdb(io());
+    let records = drain_records();
+    feed(records.clone());
+    let restored = Registry::load_rdb(io()).unwrap();
+    assert!(drain_records().is_empty());
+    assert!(restored
+        .get(0, "user")
+        .unwrap()
+        .schema
+        .compiled
+        .validate(&IValue::NULL)
+        .is_ok());
+    assert_eq!(restored.matching_schemas(0, b"a\0\xff:1").count(), 0);
+    let (_, schema, _) = restored.matching_schemas(3, b"a\0\xff:1").next().unwrap();
+    assert!(schema.validate(&IValue::NULL).is_err());
+
+    for end in 0..records.len() {
+        feed(records[..end].to_vec());
+        assert!(Registry::load_rdb(io()).is_none());
+    }
+    feed(vec![99_u64.to_be_bytes().to_vec()]);
+    assert!(Registry::load_rdb(io()).is_none());
 }

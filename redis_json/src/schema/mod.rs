@@ -10,8 +10,10 @@
 //! Compiled Draft 2020-12 checks for RedisJSON documents and prepared writes.
 
 pub(crate) mod commands;
+pub(crate) mod persistence;
 mod refs;
 mod registry;
+pub(crate) use registry::{flush_event, swapdb_event};
 pub use registry::{HasSchemaRegistry, SchemaRegistry};
 #[cfg(test)]
 mod tests;

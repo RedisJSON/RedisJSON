@@ -108,3 +108,60 @@ def test_same_schema_name_and_key_are_independent_across_databases(env):
         env.expect('SELECT', 0).true()
     env.expect('JSON.NUMINCRBY', 'k:1', '$', 1).error().contains("Schema 'limit'")
     env.expect('JSON.GET', 'k:1').equal('5')
+
+
+def test_schema_flush_database_scope(env):
+    if env.isCluster():
+        env.skip()
+    for mode in ('SYNC', 'ASYNC'):
+        env.expect('JSON.SCHEMA.CREATE', 'blocked', 'false', 'PREFIX', 1, 'a:').ok()
+        try:
+            env.expect('SELECT', 1).true()
+            env.expect('JSON.SCHEMA.CREATE', 'blocked', 'false', 'PREFIX', 1, 'a:').ok()
+            # A database can have schemas even when it has no keys.
+            env.expect('FLUSHDB', mode).true()
+            env.expect('JSON.SCHEMA.LIST').equal([])
+            env.expect('JSON.SET', 'a:1', '$', '1').ok()
+            env.expect('JSON.SCHEMA.CREATE', 'local', 'true').ok()
+        finally:
+            env.expect('SELECT', 0).true()
+        env.expect('JSON.SET', 'a:1', '$', '1').error().contains("Schema 'blocked'")
+        env.expect('FLUSHALL', mode).true()
+        env.expect('JSON.SCHEMA.LIST').equal([])
+        try:
+            env.expect('SELECT', 1).true()
+            env.expect('JSON.SCHEMA.LIST').equal([])
+        finally:
+            env.expect('SELECT', 0).true()
+
+
+def test_swapdb_moves_schemas_and_enforcement_with_keys(env):
+    if env.isCluster():
+        env.skip()
+    env.expect('JSON.SCHEMA.CREATE', 'min', '{"minimum":5}', 'PREFIX', 1, 'a:').ok()
+    env.expect('JSON.SET', 'a:1', '$', '8').ok()
+    try:
+        env.expect('SELECT', 1).true()
+        env.expect('JSON.SCHEMA.CREATE', 'max', '{"maximum":5}', 'PREFIX', 1, 'a:').ok()
+        env.expect('JSON.SET', 'a:1', '$', '2').ok()
+        env.expect('SWAPDB', 0, 1).true()
+        env.expect('JSON.GET', 'a:1').equal('8')
+        env.expect('JSON.SCHEMA.LIST').equal(['min'])
+        env.expect('JSON.SET', 'a:1', '$', '2').error().contains("Schema 'min'")
+    finally:
+        env.expect('SELECT', 0).true()
+    env.expect('JSON.GET', 'a:1').equal('2')
+    env.expect('JSON.SCHEMA.LIST').equal(['max'])
+    env.expect('JSON.SET', 'a:1', '$', '8').error().contains("Schema 'max'")
+
+
+def test_swapdb_with_only_one_registry(env):
+    if env.isCluster():
+        env.skip()
+    env.expect('JSON.SCHEMA.CREATE', 'blocked', 'false', 'PREFIX', 1, 'a:').ok()
+    env.expect('SWAPDB', 0, 1).true()
+    env.expect('JSON.SCHEMA.LIST').equal([])
+    env.expect('JSON.SET', 'a:1', '$', '1').ok()
+    env.expect('SWAPDB', 0, 1).true()
+    env.expect('SWAPDB', 0, 0).true()
+    env.expect('JSON.SET', 'a:1', '$', '1').error().contains("Schema 'blocked'")

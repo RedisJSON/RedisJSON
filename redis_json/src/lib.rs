@@ -99,9 +99,9 @@ pub static REDIS_JSON_TYPE: RedisType = RedisType::new(
         digest: None,
 
         // Auxiliary data (v2)
-        aux_load: None,
+        aux_load: Some(schema::persistence::load::<ijson::IValue>),
         aux_save: None,
-        aux_save_triggers: 0,
+        aux_save_triggers: redis_module::raw::REDISMODULE_AUX_BEFORE_RDB as i32,
 
         free_effort: None,
         unlink: None,
@@ -112,7 +112,8 @@ pub static REDIS_JSON_TYPE: RedisType = RedisType::new(
         unlink2: None,
         copy2: None,
         mem_usage2: None,
-        aux_save2: None,
+        // TODO: Register this callback with HDT's value type when adding schema support for HDT.
+        aux_save2: Some(schema::persistence::save::<ijson::IValue>),
     },
 );
 /////////////////////////////////////////////////////
