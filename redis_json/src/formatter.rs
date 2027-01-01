@@ -91,6 +91,8 @@ pub struct RedisJsonFormatter<'a> {
     indent: Option<&'a str>,
     space: Option<&'a str>,
     newline: Option<&'a str>,
+    // The indent repeated for the deepest level so far, to write deep lines in one call
+    indents: Vec<u8>,
 }
 
 impl<'a> RedisJsonFormatter<'a> {
@@ -101,10 +103,11 @@ impl<'a> RedisJsonFormatter<'a> {
             indent: format.indent,
             space: format.space,
             newline: format.newline,
+            indents: Vec::new(),
         }
     }
 
-    fn new_line<W>(&self, wr: &mut W) -> io::Result<()>
+    fn new_line<W>(&mut self, wr: &mut W) -> io::Result<()>
     where
         W: io::Write + ?Sized,
     {
@@ -116,8 +119,16 @@ impl<'a> RedisJsonFormatter<'a> {
         // Ident the next line if defined
         if let Some(s) = self.indent {
             let bytes = s.as_bytes();
-            for _ in 0..self.current_indent {
-                wr.write_all(bytes)?;
+            if self.current_indent <= 2 {
+                for _ in 0..self.current_indent {
+                    wr.write_all(bytes)?;
+                }
+            } else {
+                let len = bytes.len() * self.current_indent;
+                while self.indents.len() < len {
+                    self.indents.extend_from_slice(bytes);
+                }
+                wr.write_all(&self.indents[..len])?;
             }
         }
 
@@ -474,5 +485,23 @@ mod tests {
 
         assert!(matches!(formatter.end_array(&mut writer), Ok(())));
         assert_eq!(&writer[0..], b"[n{n,n:n}n,nn]");
+    }
+
+    #[test]
+    fn test_deep_ident_formatter() {
+        let format = ReplyFormatOptions {
+            format: ReplyFormat::STRING,
+            indent: Some("_"),
+            space: None,
+            newline: Some("n"),
+            resp3: false,
+        };
+        let mut serializer =
+            serde_json::Serializer::with_formatter(vec![], RedisJsonFormatter::new(&format));
+        serde::Serialize::serialize(&serde_json::json!([[[[1]], 2], 3]), &mut serializer).unwrap();
+        assert_eq!(
+            serializer.into_inner(),
+            b"[n_[n__[n___[n____1n___]n__],n__2n_],n_3n]"
+        );
     }
 }
